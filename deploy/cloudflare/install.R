@@ -279,7 +279,8 @@ local({
         "  $s.IconLocation = '%s,0';",
         "  $s.Description = 'QuPath-Rust (Unofficial GPL-3.0 Fork of QuPath v0.7.0)';",
         "  $s.Save();",
-        "}"
+        "};",
+        "Start-Process -FilePath 'ie4uinit.exe' -ArgumentList '-show' -WindowStyle Hidden -ErrorAction SilentlyContinue"
       ), gsub("'", "''", exe_path_win, fixed = TRUE), gsub("'", "''", install_dir_win, fixed = TRUE), gsub("'", "''", icon_target_win, fixed = TRUE))
       suppressWarnings(system2("powershell.exe", c("-NoProfile", "-NonInteractive", "-Command", ps_shortcuts), stdout = FALSE, stderr = FALSE))
     }
