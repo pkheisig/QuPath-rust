@@ -19,7 +19,9 @@
  * You should have received a copy of the GNU General Public License 
  * along with QuPath.  If not, see <https://www.gnu.org/licenses/>.
  * #L%
- */
+  * 
+ * Modified 2026 by Paul Heisig (QuPath-Rust unofficial fork): native Rust acceleration & performance optimizations.
+*/
 
 package qupath.lib.gui.charts;
 
@@ -393,18 +395,23 @@ public class HistogramChart extends AreaChart<Number, Number> {
 		}
 
 		private static List<Data<Number,Number>> createDataForAreaPlot(Histogram histogram, BiFunction<Histogram, Integer, Double> countFun) {
-			List<Data<Number,Number>> data = new ArrayList<>();
+			int nBins = histogram.nBins();
+			int step = nBins > 256 ? Math.max(1, nBins / 256) : 1;
+			List<Data<Number,Number>> data = new ArrayList<>((nBins / step) + 4);
 			// Add leftmost bin edge (to stop it looking cut off strangely)
 			data.add(new XYChart.Data<>(histogram.getBinLeftEdge(0), 0));
-			for (int i = 0; i < histogram.nBins(); i++) {
-				// For a 'jagged' appearance with single points use the following
-				XYChart.Data<Number, Number> dataElement = new XYChart.Data<>(
-						(histogram.getBinLeftEdge(i) / 2 + histogram.getBinRightEdge(i) / 2),
-						countFun.apply(histogram, i));
-				data.add(dataElement);
+			for (int i = 0; i < nBins; i += step) {
+				int end = Math.min(nBins, i + step);
+				double peak = countFun.apply(histogram, i);
+				for (int j = i + 1; j < end; j++) {
+					double v = countFun.apply(histogram, j);
+					if (v > peak) peak = v;
+				}
+				double xMid = 0.5 * (histogram.getBinLeftEdge(i) + histogram.getBinRightEdge(end - 1));
+				data.add(new XYChart.Data<>(xMid, peak));
 			}
 			// Add rightmost bin edge (to stop it looking cut off strangely)
-			data.add(new XYChart.Data<>(histogram.getBinRightEdge(histogram.nBins()-1), 0));
+			data.add(new XYChart.Data<>(histogram.getBinRightEdge(nBins - 1), 0));
 			return data;
 		}
 

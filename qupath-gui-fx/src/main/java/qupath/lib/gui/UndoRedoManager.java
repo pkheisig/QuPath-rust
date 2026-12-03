@@ -17,7 +17,9 @@
  * You should have received a copy of the GNU General Public License 
  * along with QuPath.  If not, see <https://www.gnu.org/licenses/>.
  * #L%
- */
+  * 
+ * Modified 2026 by Paul Heisig (QuPath-Rust unofficial fork): native Rust acceleration & performance optimizations.
+*/
 
 package qupath.lib.gui;
 
@@ -444,7 +446,8 @@ public class UndoRedoManager implements ChangeListener<QuPathViewer>, QuPathView
 			map.put(viewer, (SerializableUndoRedoStack<PathObjectHierarchy>)null);
 		} else {
 			int maxSize = maxUndoHierarchySize.get();
-			if (maxSize >= hierarchy.nObjects())
+			// Avoid eagerly materializing & Java-serializing tens of thousands of lazy Rust detections on view-only open!
+			if (hierarchy.getLazyRustBacking() == null && maxSize >= hierarchy.nObjects())
 				map.put(viewer, new SerializableUndoRedoStack<>(hierarchy));
 			else
 				map.put(viewer, new SerializableUndoRedoStack<>(null));

@@ -1,3 +1,6 @@
+/*
+ * Modified 2026 by Paul Heisig (QuPath-Rust unofficial fork): native Rust acceleration & performance optimizations.
+ */
 package qupath.lib.gui.measure;
 
 import qupath.lib.images.ImageData;
@@ -123,10 +126,17 @@ public class PathObjectListWrapper {
         boolean containsROIs = false;
         var featureNames = new LinkedHashSet<String>();
         var metadataNames = new LinkedHashSet<String>();
-        List<PathObject> pathObjectListCopy = new ArrayList<>(pathObjects);
-        for (PathObject temp : pathObjectListCopy) {
-            // Add feature names from the measurement list
-            featureNames.addAll(temp.getMeasurementList().getNames());
+        var seenNameLists = new java.util.IdentityHashMap<Object, Boolean>();
+        Object lastNameList = null;
+        for (PathObject temp : this.pathObjects) {
+            // Fast identity-dedup: RustMeasurementList and closed NumericMeasurementList share the exact same immutable names List!
+            var names = temp.getMeasurementList().getNames();
+            if (names != lastNameList && !names.isEmpty()) {
+                lastNameList = names;
+                if (seenNameLists.putIfAbsent(names, Boolean.TRUE) == null) {
+                    featureNames.addAll(names);
+                }
+            }
             // Add metadata names
             if (temp.hasMetadata())
                 metadataNames.addAll(temp.getMetadata().keySet());

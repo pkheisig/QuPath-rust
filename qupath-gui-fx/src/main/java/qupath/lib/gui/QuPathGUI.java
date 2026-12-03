@@ -19,7 +19,9 @@
  * You should have received a copy of the GNU General Public License 
  * along with QuPath.  If not, see <https://www.gnu.org/licenses/>.
  * #L%
- */
+  * 
+ * Modified 2026 by Paul Heisig (QuPath-Rust unofficial fork): native Rust acceleration & performance optimizations.
+*/
 
 package qupath.lib.gui;
 
@@ -1029,6 +1031,29 @@ public class QuPathGUI {
 	}
 	
 	
+	private volatile Runnable pendingBeforeExitHook;
+
+	/**
+	 * Attempts to quit QuPath through the normal unsaved-changes confirmation flow,
+	 * executing {@code beforeExitHook} right after all projects/viewers/servers are closed
+	 * and right before {@code Platform.exit()} / {@code System.exit(0)}.
+	 *
+	 * @param beforeExitHook callback invoked only if the quit proceeds (not cancelled by the user)
+	 * @return {@code true} if the quit proceeded, {@code false} if cancelled
+	 */
+	public boolean tryQuitWithHook(Runnable beforeExitHook) {
+		if (stage == null)
+			return false;
+		pendingBeforeExitHook = beforeExitHook;
+		WindowEvent event = new WindowEvent(stage, WindowEvent.WINDOW_CLOSE_REQUEST);
+		stage.fireEvent(event);
+		if (event.isConsumed()) {
+			pendingBeforeExitHook = null;
+			return false;
+		}
+		return true;
+	}
+
 	/**
 	 * Called when there is a close request for the entire QuPath stage
 	 * @param e
@@ -1099,9 +1124,20 @@ public class QuPathGUI {
 
 		// Shut down all our image servers
 		closeAllOpenImagesWithoutPrompts();
+		qupath.lib.rust.RustSlideCache.clear();
 
 		// Reset the instance
 		instance = null;
+
+		Runnable exitHook = pendingBeforeExitHook;
+		pendingBeforeExitHook = null;
+		if (exitHook != null) {
+			try {
+				exitHook.run();
+			} catch (Exception ex) {
+				logger.error("Error running pre-exit hook: {}", ex.getMessage(), ex);
+			}
+		}
 
 		// Exit if running as a standalone application
 		if (isStandalone()) {
@@ -1550,8 +1586,35 @@ public class QuPathGUI {
 
 		// Check if we need to rotate the image
 		try {
-			imageData = entry.readImageData();
+			imageData = qupath.lib.rust.RustSlideCache.getOrLoad(entry);
 			viewer.setImageData(imageData);
+			var activeDisplay = viewer.getImageDisplay();
+			String displaySig = activeDisplay != null ? activeDisplay.getDisplaySignature() : null;
+			if (activeDisplay != null && displaySig != null && PathPrefs.keepDisplaySettingsProperty().get()) {
+				final String sig = displaySig;
+				qupath.lib.rust.RustSlideCache.prefetchNeighbors(project, entry, sig, rustServer -> {
+					int z = rustServer.nZSlices() / 2;
+					int t = rustServer.nTimepoints() / 2;
+					int dstW = rustServer.getWidth();
+					int dstH = rustServer.getHeight();
+					if (rustServer.nResolutions() > 1) {
+						double maxDim = Math.max(dstW, dstH);
+						double minDim = Math.min(dstW, dstH);
+						double ds = minDim > 16 ? Math.max(1.0, Math.min(maxDim / 1000.0, minDim / 16.0)) : 1.0;
+						dstW = Math.max(1, (int) Math.round(dstW / ds));
+						dstH = Math.max(1, (int) Math.round(dstH / ds));
+					}
+					if (qupath.lib.rust.RustSlideCache.getPrecompositedThumbnail(rustServer.getPath(), sig, z, t, dstW, dstH) != null)
+						return null;
+					BufferedImage pre = activeDisplay.tryCompositeOverviewDirect(rustServer, z, t, dstW, dstH, null);
+					if (pre != null) {
+						qupath.lib.rust.RustSlideCache.putPrecompositedThumbnail(rustServer.getPath(), sig, z, t, dstW, dstH, pre);
+					}
+					return pre;
+				});
+			} else {
+				qupath.lib.rust.RustSlideCache.prefetchNeighbors(project, entry);
+			}
 			if (imageData != null && (imageData.getImageType() == null || imageData.getImageType() == ImageType.UNSET)) {
 				var setType = PathPrefs.imageTypeSettingProperty().get();
 				if (setType == ImageTypeSetting.AUTO_ESTIMATE || setType == ImageTypeSetting.PROMPT) {
@@ -2514,10 +2577,10 @@ public class QuPathGUI {
 	}
 	
 	private String createTitleFromCurrentImage() {
-		String name = "QuPath";
+		String name = "QuPath-Rust";
 		var versionString = getVersionString();
 		if (versionString != null)
-			name = name + " (" + versionString + ")";
+			name = name + " (unofficial fork of " + versionString + ")";
 		var imageData = imageDataProperty().get();
 		if (imageData == null || !PathPrefs.showImageNameInTitleProperty().get())
 			return name;
@@ -2659,6 +2722,9 @@ public class QuPathGUI {
 				}
 				getAvailablePathClasses().setAll(pathClasses);
 			}
+			qupath.lib.rust.RustSlideCache.preloadProject(project);
+		} else {
+			qupath.lib.rust.RustSlideCache.clear();
 		}
 		logger.info("Project set to {}", project);
 	}

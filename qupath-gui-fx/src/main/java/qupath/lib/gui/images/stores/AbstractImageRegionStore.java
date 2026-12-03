@@ -19,7 +19,9 @@
  * You should have received a copy of the GNU General Public License 
  * along with QuPath.  If not, see <https://www.gnu.org/licenses/>.
  * #L%
- */
+  * 
+ * Modified 2026 by Paul Heisig (QuPath-Rust unofficial fork): native Rust acceleration & performance optimizations.
+*/
 
 package qupath.lib.gui.images.stores;
 
@@ -161,9 +163,9 @@ abstract class AbstractImageRegionStore<T> implements ImageRegionStore<T> {
 	
 
 	RegionRequest getThumbnailRequest(final ImageServer<T> server, final int zPosition, final int tPosition) {
-		// Determine thumbnail size
+		// Determine thumbnail size (also downsample huge single-level servers like 30k-wide SparseImageServer!)
 		double downsample = 1;
-		if (isPyramidalImageServer(server)) {
+		if (isPyramidalImageServer(server) || (long) server.getWidth() * (long) server.getHeight() > 8_000_000L) {
 			downsample = calculateThumbnailDownsample(server.getWidth(), server.getHeight());
 		}
 		// Ensure we aren't accidentally upsampling (shouldn't actually happen)

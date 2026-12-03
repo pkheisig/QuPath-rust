@@ -19,7 +19,9 @@
  * You should have received a copy of the GNU General Public License 
  * along with QuPath.  If not, see <https://www.gnu.org/licenses/>.
  * #L%
- */
+  * 
+ * Modified 2026 by Paul Heisig (QuPath-Rust unofficial fork): native Rust acceleration & performance optimizations.
+*/
 
 package qupath.lib.gui.panes;
 
@@ -858,6 +860,7 @@ public class ProjectBrowser implements ChangeListener<ImageData<BufferedImage>> 
 			Platform.runLater(this::refreshProject);
 			return;
 		}
+		ProjectTreeRowCell.resetUriStatus();
 		refreshTree(null);
 	}
 
@@ -891,9 +894,13 @@ public class ProjectBrowser implements ChangeListener<ImageData<BufferedImage>> 
 
 	@Override
 	public void changed(final ObservableValue<? extends ImageData<BufferedImage>> source, final ImageData<BufferedImage> imageDataOld, final ImageData<BufferedImage> imageDataNew) {
+		if (imageDataOld != null && project != null) {
+			ProjectTreeRowCell.invalidateEntryCache(project.getEntry(imageDataOld));
+		}
 		if (imageDataNew == null || project == null)
 			return;
 		ProjectImageEntry<BufferedImage> entry = project.getEntry(imageDataNew);
+		ProjectTreeRowCell.invalidateEntryCache(entry);
 		if (entry == null) {
 			// Previously we gave a choice... now we force the image to be included in the project to avoid complications
 //			if (DisplayHelpers.showYesNoDialog("Add to project", "Add " + imageDataNew.getServer().getShortServerName() + " to project?"))
@@ -1261,12 +1268,24 @@ public class ProjectBrowser implements ChangeListener<ImageData<BufferedImage>> 
 		 * the change.
 		 */
 		private static final Map<URI, UriUpdater.UriStatus> uriStatus = new ConcurrentHashMap<>();
+		private static final Map<ProjectImageEntry<?>, Image> thumbnailFxCache = new ConcurrentHashMap<>();
+		private static final Map<ProjectImageEntry<?>, Boolean> hasDataCache = new ConcurrentHashMap<>();
+		private static final Image NO_THUMBNAIL_SENTINEL = new javafx.scene.image.WritableImage(1, 1);
 
 		/**
-		 * Reset the cache of URI statuses (called when a new project is opened).
+		 * Reset the cache of URI statuses and thumbnails (called when a new project is opened or refreshed).
 		 */
 		static void resetUriStatus() {
 			uriStatus.clear();
+			thumbnailFxCache.clear();
+			hasDataCache.clear();
+		}
+
+		static void invalidateEntryCache(ProjectImageEntry<?> entry) {
+			if (entry != null) {
+				thumbnailFxCache.remove(entry);
+				hasDataCache.remove(entry);
+			}
 		}
 
 		private final DoubleBinding viewWidth = Bindings.createDoubleBinding(
@@ -1334,7 +1353,7 @@ public class ProjectBrowser implements ChangeListener<ImageData<BufferedImage>> 
 			ProjectImageEntry<BufferedImage> entry = item.getType() == ProjectTreeRow.Type.IMAGE ? ProjectTreeRow.getEntry(item) : null;
 			if (isCurrentImage(entry))
 				getStyleClass().add("current-image");
-			if (entry != null && !entry.hasImageData())
+			if (entry != null && !hasDataCache.computeIfAbsent(entry, ProjectImageEntry::hasImageData))
 				getStyleClass().add("no-saved-data");
 
 			// Check for URIs
@@ -1373,10 +1392,19 @@ public class ProjectBrowser implements ChangeListener<ImageData<BufferedImage>> 
 					viewCanvas.getGraphicsContext2D().clearRect(0, 0, viewCanvas.getWidth(), viewCanvas.getHeight());
 				} else {
 					try {
-						// Fetch the thumbnail or generate it if not present
-						BufferedImage img = entry.getThumbnail();
-						if (img != null) {
-							Image image = SwingFXUtils.toFXImage(img, null);
+						// Fetch the FX thumbnail from in-memory cache (avoids synchronous SMB disk I/O + ImageIO.read on every slide switch!)
+						Image image = thumbnailFxCache.get(entry);
+						if (image == null) {
+							BufferedImage img = entry.getThumbnail();
+							if (img != null) {
+								image = SwingFXUtils.toFXImage(img, null);
+								thumbnailFxCache.put(entry, image);
+							} else {
+								thumbnailFxCache.put(entry, NO_THUMBNAIL_SENTINEL);
+								image = NO_THUMBNAIL_SENTINEL;
+							}
+						}
+						if (image != NO_THUMBNAIL_SENTINEL) {
 							viewTooltip.setImage(image);
 							tooltip.setGraphic(viewTooltip);
 							GuiTools.paintImage(viewCanvas, image);
@@ -1392,7 +1420,11 @@ public class ProjectBrowser implements ChangeListener<ImageData<BufferedImage>> 
 								try {
 									if (entryTemp != null && objectCell != objectTemp && entryTemp.getThumbnail() == null) {
 										try (ImageServer<BufferedImage> server = entryTemp.getServerBuilder().build()) {
-											entryTemp.setThumbnail(ProjectCommands.getThumbnailRGB(server));
+											BufferedImage thumb = ProjectCommands.getThumbnailRGB(server);
+											entryTemp.setThumbnail(thumb);
+											if (thumb != null) {
+												thumbnailFxCache.put(entryTemp, SwingFXUtils.toFXImage(thumb, null));
+											}
 											objectCell = objectTemp;
 											tree.refresh();
 										} catch (Exception ex) {

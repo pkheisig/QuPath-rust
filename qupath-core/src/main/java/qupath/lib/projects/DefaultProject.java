@@ -19,7 +19,9 @@
  * You should have received a copy of the GNU General Public License 
  * along with QuPath.  If not, see <https://www.gnu.org/licenses/>.
  * #L%
- */
+  * 
+ * Modified 2026 by Paul Heisig (QuPath-Rust unofficial fork): native Rust acceleration & performance optimizations.
+*/
 
 package qupath.lib.projects;
 
@@ -715,6 +717,7 @@ class DefaultProject implements Project<BufferedImage> {
 			
 			// Write to a temp file first
 			long timestamp = 0L;
+			qupath.lib.rust.RustSlideCache.invalidate(this);
 			try (var stream = Files.newOutputStream(pathData)) {
 				logger.debug("Saving image data to {}", pathData);
 				PathIO.writeImageData(stream, imageData);
@@ -723,6 +726,7 @@ class DefaultProject implements Project<BufferedImage> {
 				// Delete backup file if it exists
 				if (Files.exists(pathBackup))
 					Files.delete(pathBackup);
+				qupath.lib.rust.RustQpDataCodec.writeSidecarAsync(pathData, imageData);
 			} catch (IOException e) {
 				// Try to restore the backup
 				if (Files.exists(pathBackup)) {

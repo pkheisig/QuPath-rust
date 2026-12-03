@@ -17,7 +17,9 @@
  * You should have received a copy of the GNU General Public License 
  * along with QuPath.  If not, see <https://www.gnu.org/licenses/>.
  * #L%
- */
+  * 
+ * Modified 2026 by Paul Heisig (QuPath-Rust unofficial fork): native Rust acceleration & performance optimizations.
+*/
 
 package qupath.lib.images.servers;
 
@@ -277,6 +279,89 @@ public class SparseImageServer extends AbstractTileableImageServer {
 			return getEmptyTile(tileRequest.getTileWidth(), tileRequest.getTileHeight(), true);
 		}
 		return new BufferedImage(colorModel, raster, false, null);
+	}
+
+	/**
+	 * Read a bounded set of representative samples from sub-regions on plane {@code (z, t)} for display
+	 * histogram computation, avoiding full-resolution mosaic rasterization across large sparse canvases.
+	 *
+	 * @param z zero-based z-slice index in this server's coordinates
+	 * @param t zero-based timepoint index in this server's coordinates
+	 * @param maxTotalPixels approximate upper bound on total pixels across all returned samples
+	 * @return map of mosaic-coordinate region requests to sampled images
+	 * @throws IOException if reading a sub-region fails
+	 */
+	public Map<RegionRequest, BufferedImage> readHistogramSamples(int z, int t, long maxTotalPixels) throws IOException {
+		List<ImageRegion> matching = new ArrayList<>();
+		for (ImageRegion r : manager.getRegions()) {
+			if (r.getZ() == z + originZ && r.getT() == t + originT) {
+				matching.add(r);
+			}
+		}
+		if (matching.isEmpty()) {
+			return Collections.emptyMap();
+		}
+		int maxRegions = Math.min(matching.size(), 8);
+		List<ImageRegion> picked = new ArrayList<>(maxRegions);
+		if (matching.size() <= maxRegions) {
+			picked.addAll(matching);
+		} else {
+			for (int i = 0; i < maxRegions; i++) {
+				int idx = (int) Math.round((double) i * (matching.size() - 1) / (maxRegions - 1));
+				picked.add(matching.get(idx));
+			}
+		}
+
+		long budget = Math.max(65_536L, maxTotalPixels);
+		long perRegionBudget = Math.max(16_384L, budget / Math.max(1, picked.size()));
+		double baseDownsample = getDownsampleForResolution(nResolutions() - 1);
+		Map<RegionRequest, BufferedImage> samples = new LinkedHashMap<>();
+
+		for (ImageRegion sub : picked) {
+			ImageServer<BufferedImage> subServer = manager.getServer(sub, baseDownsample);
+			if (subServer == null) {
+				continue;
+			}
+			int subW = Math.min(sub.getWidth(), subServer.getWidth());
+			int subH = Math.min(sub.getHeight(), subServer.getHeight());
+			if (subW <= 0 || subH <= 0) {
+				continue;
+			}
+			long subPixels = (long) subW * subH;
+			RegionRequest subReq;
+			double reqDownsample;
+			if (subServer.nResolutions() <= 1 && subPixels > 2_097_152L) {
+				// Single-resolution sub-server > 2M px: crop a centered window at downsample=1.0
+				// so AbstractTileableImageServer never allocates a huge full-res intermediate raster.
+				double scale = Math.sqrt((double) perRegionBudget / subPixels);
+				int cw = Math.max(64, Math.min(subW, (int) Math.round(subW * scale)));
+				int ch = Math.max(64, Math.min(subH, (int) Math.round(subH * scale)));
+				int cx = (subW - cw) / 2;
+				int cy = (subH - ch) / 2;
+				reqDownsample = 1.0;
+				subReq = RegionRequest.createInstance(subServer.getPath(), 1.0, cx, cy, cw, ch, sub.getZ(), sub.getT());
+			} else {
+				reqDownsample = Math.max(1.0, Math.sqrt((double) subPixels / perRegionBudget));
+				subReq = RegionRequest.createInstance(subServer.getPath(), reqDownsample, 0, 0, subW, subH, sub.getZ(), sub.getT());
+			}
+			BufferedImage img;
+			synchronized (subServer) {
+				img = subServer.readRegion(subReq);
+			}
+			if (img != null) {
+				RegionRequest mosaicKey = RegionRequest.createInstance(
+						this.path,
+						reqDownsample,
+						sub.getX() - originX + subReq.getX(),
+						sub.getY() - originY + subReq.getY(),
+						subReq.getWidth(),
+						subReq.getHeight(),
+						z,
+						t);
+				samples.put(mosaicKey, img);
+			}
+		}
+		return samples;
 	}
 	
 	

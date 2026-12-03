@@ -19,7 +19,9 @@
  * You should have received a copy of the GNU General Public License 
  * along with QuPath.  If not, see <https://www.gnu.org/licenses/>.
  * #L%
- */
+  * 
+ * Modified 2026 by Paul Heisig (QuPath-Rust unofficial fork): native Rust acceleration & performance optimizations.
+*/
 
 package qupath.lib.gui.viewer;
 
@@ -620,14 +622,26 @@ public class QuPathViewer implements TileListener<BufferedImage>, PathObjectHier
 		}
 	};
 	
+	// Suppress redundant repainterEntire callbacks while setImageData is actively updating ImageDisplay
+	private boolean settingImageData = false;
+
 	// We need a more extensive repaint for changes to the image pixel display
 	private InvalidationListener repainterEntire = new InvalidationListener() {
 		@Override
 		public void invalidated(Observable observable) {
-			Platform.runLater(() -> {
+			if (settingImageData && imageDisplay != null && observable == imageDisplay.eventCountProperty())
+				return;
+			Runnable task = () -> {
+				if (imageDisplay != null && observable == imageDisplay.eventCountProperty()
+						&& lastDisplayChangeTimestamp == imageDisplay.getLastChangeTimestamp())
+					return;
 				background = ColorToolsAwt.getCachedColor(PathPrefs.viewerBackgroundColorProperty().get());
 				repaintEntireImage();
-			});
+			};
+			if (Platform.isFxApplicationThread())
+				task.run();
+			else
+				Platform.runLater(task);
 		}
 	};
 	
@@ -1001,6 +1015,8 @@ public class QuPathViewer implements TileListener<BufferedImage>, PathObjectHier
 
 		zPosition.set(server.nZSlices() / 2);
 		tPosition.set(0);
+		if (imageDisplay != null)
+			lastDisplayChangeTimestamp = imageDisplay.getLastChangeTimestamp();
 		updateThumbnail();
 
 //		if (thumbnailIsFullImage)
@@ -1315,6 +1331,43 @@ public class QuPathViewer implements TileListener<BufferedImage>, PathObjectHier
 		try {
 			int z = GeneralTools.clipValue(getZPosition(), 0, server.nZSlices()-1);
 			int t = GeneralTools.clipValue(getTPosition(), 0, server.nTimepoints()-1);
+
+			// Zero-copy fast path for RustTiffImageServer: composite directly from Rust off-heap overview RAM
+			// (or hit pre-composited RGB cache), eliminating 100+ MB Java float[][] allocations & FFM copies!
+			if (server instanceof qupath.lib.rust.RustTiffImageServer rustServer
+					&& getRenderer() instanceof ImageDisplay display) {
+				int dstW = server.getWidth();
+				int dstH = server.getHeight();
+				if (server.nResolutions() > 1) {
+					double maxDim = Math.max(dstW, dstH);
+					double minDim = Math.min(dstW, dstH);
+					double ds = 1.0;
+					if (minDim > 16) {
+						ds = Math.max(1.0, Math.min(maxDim / 1000.0, minDim / 16.0));
+					}
+					dstW = Math.max(1, (int) Math.round(dstW / ds));
+					dstH = Math.max(1, (int) Math.round(dstH / ds));
+				}
+				String sig = display.getDisplaySignature();
+				BufferedImage precomp = qupath.lib.rust.RustSlideCache.getPrecompositedThumbnail(
+						server.getPath(), sig, z, t, dstW, dstH);
+				if (precomp == null) {
+					precomp = display.tryCompositeOverviewDirect(rustServer, z, t, dstW, dstH, null);
+					if (precomp != null) {
+						qupath.lib.rust.RustSlideCache.putPrecompositedThumbnail(
+								server.getPath(), sig, z, t, dstW, dstH, precomp);
+					}
+				}
+				if (precomp != null) {
+					imgThumbnailRGB = precomp;
+					thumbnailIsFullImage = imgThumbnailRGB.getWidth() == server.getWidth()
+							&& imgThumbnailRGB.getHeight() == server.getHeight();
+					if (updateOverlayColor)
+						colorOverlaySuggested = null;
+					return;
+				}
+			}
+
 			BufferedImage imgThumbnail = regionStore.getThumbnail(server, z, t, true);
 //			BufferedImage imgThumbnail = regionStore.getThumbnail(server, getZPosition(), getTPosition(), true);
 			imgThumbnailRGB = createThumbnailRGB(imgThumbnail);
@@ -1525,36 +1578,42 @@ public class QuPathViewer implements TileListener<BufferedImage>, PathObjectHier
 			// This is a bit of a hack to avoid calling internal methods for ImageDisplay
 			// See https://github.com/qupath/qupath/issues/601
 			boolean displaySet = false;
-			if (imageDataNew != null && keepDisplay) {
-				if (imageDisplay.getImageData() != null && serversCompatible(imageDataNew.getServer(), imageDisplay.getImageData().getServer())) {
-					imageDisplay.setImageData(imageDataNew, keepDisplay);
-					displaySet = true;
-				} else {
-					for (var viewer : QuPathGUI.getInstance().getAllViewers()) {
-						if (this == viewer || viewer.getImageData() == null)
-							continue;
-						var tempServer = viewer.getServer();
-						var currentServer = imageDataNew.getServer();
-						if (serversCompatible(tempServer, currentServer)) {
-							var json = viewer.getImageDisplay().toJSON(false);
-							imageDataNew.setProperty(ImageDisplay.class.getName(), json);
-							imageDisplay.setImageData(imageDataNew, false);
-							displaySet = true;
-							break;
+			settingImageData = true;
+			try {
+				if (imageDataNew != null && keepDisplay) {
+					if (imageDisplay.getImageData() != null && serversCompatible(imageDataNew.getServer(), imageDisplay.getImageData().getServer())) {
+						imageDisplay.setImageData(imageDataNew, keepDisplay);
+						displaySet = true;
+					} else {
+						for (var viewer : QuPathGUI.getInstance().getAllViewers()) {
+							if (this == viewer || viewer.getImageData() == null)
+								continue;
+							var tempServer = viewer.getServer();
+							var currentServer = imageDataNew.getServer();
+							if (serversCompatible(tempServer, currentServer)) {
+								var json = viewer.getImageDisplay().toJSON(false);
+								imageDataNew.setProperty(ImageDisplay.class.getName(), json);
+								imageDisplay.setImageData(imageDataNew, false);
+								displaySet = true;
+								break;
+							}
 						}
 					}
 				}
-			}
-			if (!displaySet) {
-				try {
-					imageDisplay.setImageData(imageDataNew, keepDisplay);
-				} catch (Exception | UnsatisfiedLinkError e2) {
-					// This can fail if the image isn't actually open-able.
-					// If we don't reset, then the viewer will be in a bad state and continually through exceptions.
-					logger.warn("Caught exception setting ImageData - will reset to null ({})", e2.getMessage());
-					setImageData(null);
-					throw e2;
+				if (!displaySet) {
+					try {
+						imageDisplay.setImageData(imageDataNew, keepDisplay);
+					} catch (Exception | UnsatisfiedLinkError e2) {
+						// This can fail if the image isn't actually open-able.
+						// If we don't reset, then the viewer will be in a bad state and continually through exceptions.
+						logger.warn("Caught exception setting ImageData - will reset to null ({})", e2.getMessage());
+						settingImageData = false;
+						setImageData(null);
+						throw e2;
+					}
 				}
+			} finally {
+				settingImageData = false;
 			}
 			
 			// For non-RGB images, the channel colors in our server metadata might now be out of sync with the 
@@ -1609,8 +1668,9 @@ public class QuPathViewer implements TileListener<BufferedImage>, PathObjectHier
 
 		setSelectedObject(null);
 		
-		// TODO: Consider shifting, fixing magnification, repainting etc.
-		if (isShowing())
+		// setupCanvas()'s imageDataChanged listener already painted synchronously; only enqueue a second
+		// repaint if a listener or state change dirtied the canvas afterwards.
+		if (isShowing() && (imageUpdated || locationUpdated))
 			repaint();
 
 		if (imageDataNew == null)
@@ -2095,9 +2155,19 @@ public class QuPathViewer implements TileListener<BufferedImage>, PathObjectHier
 		int serverHeight = server.getHeight();
 
 		// Check if we require tiling the image, or if the low-resolution version does all we need
-		BufferedImage imgThumbnail = regionStore.getThumbnail(server, getZPosition(), getTPosition(), true);
-		double lowResolutionDownsample = 0.5 * ((double)serverWidth / imgThumbnail.getWidth() + (double)serverHeight / imgThumbnail.getHeight());
-		boolean requiresTiling = !thumbnailIsFullImage && lowResolutionDownsample > Math.max(downsampleFactor.get(), 1);
+		BufferedImage imgThumbnail = null;
+		boolean requiresTiling;
+		if (imgThumbnailRGB != null) {
+			double lowResolutionDownsample = 0.5 * ((double)serverWidth / imgThumbnailRGB.getWidth() + (double)serverHeight / imgThumbnailRGB.getHeight());
+			requiresTiling = !thumbnailIsFullImage && lowResolutionDownsample > Math.max(downsampleFactor.get(), 1);
+			if (requiresTiling) {
+				imgThumbnail = regionStore.getThumbnail(server, getZPosition(), getTPosition(), true);
+			}
+		} else {
+			imgThumbnail = regionStore.getThumbnail(server, getZPosition(), getTPosition(), true);
+			double lowResolutionDownsample = 0.5 * ((double)serverWidth / imgThumbnail.getWidth() + (double)serverHeight / imgThumbnail.getHeight());
+			requiresTiling = !thumbnailIsFullImage && lowResolutionDownsample > Math.max(downsampleFactor.get(), 1);
+		}
 
 		// Check if we will be painting some background beyond the image edge
 		Rectangle shapeBounds = shapeToUpdate.getBounds();

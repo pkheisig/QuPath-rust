@@ -19,7 +19,9 @@
  * You should have received a copy of the GNU General Public License 
  * along with QuPath.  If not, see <https://www.gnu.org/licenses/>.
  * #L%
- */
+  * 
+ * Modified 2026 by Paul Heisig (QuPath-Rust unofficial fork): native Rust acceleration & performance optimizations.
+*/
 
 package qupath.lib.gui.viewer.overlays;
 
@@ -64,6 +66,7 @@ import java.awt.image.BufferedImage;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.Map;
 import java.util.Set;
@@ -106,6 +109,32 @@ public class HierarchyOverlay extends AbstractOverlay {
 	 */
 	private final transient DetectionComparator comparator = new DetectionComparator();
 
+	private static final int OVERLAY_SERVER_CACHE_SIZE = 6;
+
+	private static final class CachedOverlayEntry {
+		final PathHierarchyImageServer server;
+		long hierarchyEventCount;
+
+		CachedOverlayEntry(PathHierarchyImageServer server, long hierarchyEventCount) {
+			this.server = server;
+			this.hierarchyEventCount = hierarchyEventCount;
+		}
+	}
+
+	private final Map<ImageData<BufferedImage>, CachedOverlayEntry> overlayServerCache =
+			Collections.synchronizedMap(new LinkedHashMap<>(16, 0.75f, true) {
+				@Override
+				protected boolean removeEldestEntry(Map.Entry<ImageData<BufferedImage>, CachedOverlayEntry> eldest) {
+					if (size() > OVERLAY_SERVER_CACHE_SIZE) {
+						CachedOverlayEntry old = eldest.getValue();
+						if (regionStore != null && old != null && old.server != null)
+							regionStore.clearCacheForServer(old.server);
+						return true;
+					}
+					return false;
+				}
+			});
+
 	/**
 	 * Constructor. Note that a {@link HierarchyOverlay} cannot adapt very efficient to changes in {@link ImageData}, and therefore 
 	 * should not be reused across viewers.
@@ -122,12 +151,25 @@ public class HierarchyOverlay extends AbstractOverlay {
 	
 	
 	private void updateOverlayServer() {
-		clearCachedOverlay();
-		if (imageData == null)
+		if (imageData == null) {
 			overlayServer = null;
-		else {
-			// If the image is small, don't really need a server at all...
-			overlayServer = new PathHierarchyImageServer(imageData, getOverlayOptions());
+			return;
+		}
+		long eventCount = imageData.getHierarchy() != null ? imageData.getHierarchy().getEventCount() : -1L;
+		synchronized (overlayServerCache) {
+			CachedOverlayEntry entry = overlayServerCache.get(imageData);
+			if (entry != null) {
+				if (entry.hierarchyEventCount != eventCount) {
+					if (regionStore != null)
+						regionStore.clearCacheForServer(entry.server);
+					entry.hierarchyEventCount = eventCount;
+				}
+				overlayServer = entry.server;
+			} else {
+				PathHierarchyImageServer created = new PathHierarchyImageServer(imageData, getOverlayOptions());
+				overlayServerCache.put(imageData, new CachedOverlayEntry(created, eventCount));
+				overlayServer = created;
+			}
 		}
 	}
 
@@ -139,7 +181,7 @@ public class HierarchyOverlay extends AbstractOverlay {
 	 */
 	public void resetImageData() {
 		this.imageData = null;
-		updateOverlayServer();
+		this.overlayServer = null;
 	}
 	
 
@@ -169,6 +211,7 @@ public class HierarchyOverlay extends AbstractOverlay {
 		if (overlayOptionsTimestamp != timestamp || pointRadius != lastPointRadius) {
 			lastPointRadius = pointRadius;
 			overlayOptionsTimestamp = timestamp;
+			clearAllCachedOverlays();
 		}
 		
 		int t = imageRegion.getT();
@@ -206,7 +249,17 @@ public class HierarchyOverlay extends AbstractOverlay {
 		// Without this, repainting with a large number of detections is made more sluggish by continually requesting
 		// the detections from the hierarchy, even when viewing the image at a low resolution & the only purpose of
 		// requesting them is to check if they have names (which is almost never the case).
-		Collection<PathObject> paintableDetections = showDetections && downsampleFactor <= 1.0 ?
+		var lazyBacking = hierarchy.getLazyRustBacking();
+		boolean useLazyRustOverlay = lazyBacking != null
+				&& overlayServer != null
+				&& regionStore != null
+				&& !overlayOptions.getShowConnections()
+				&& overlayOptions.getMeasurementMapper() == null
+				&& overlayOptions.getShowObjectPredicate() == null
+				&& overlayOptions.getDetectionDisplayMode() != OverlayOptions.DetectionDisplayMode.CENTROIDS
+				&& (!overlayOptions.getShowNames() || !lazyBacking.hasNamedDetections());
+
+		Collection<PathObject> paintableDetections = (showDetections && downsampleFactor <= 1.0 && !useLazyRustOverlay) ?
 				hierarchy.getAllDetectionsForRegion(region) :
 				Collections.emptyList();
 
@@ -490,6 +543,33 @@ public class HierarchyOverlay extends AbstractOverlay {
 	public void clearCachedOverlay() {
 		if (regionStore != null && overlayServer != null)
 			regionStore.clearCacheForServer(overlayServer);
+		syncCurrentEventCount();
+	}
+
+	private void clearAllCachedOverlays() {
+		if (regionStore != null) {
+			synchronized (overlayServerCache) {
+				for (CachedOverlayEntry entry : overlayServerCache.values()) {
+					if (entry != null && entry.server != null)
+						regionStore.clearCacheForServer(entry.server);
+				}
+			}
+		}
+		if (regionStore != null && overlayServer != null)
+			regionStore.clearCacheForServer(overlayServer);
+		syncCurrentEventCount();
+	}
+
+	private void syncCurrentEventCount() {
+		ImageData<BufferedImage> current = this.imageData;
+		if (current == null || current.getHierarchy() == null)
+			return;
+		synchronized (overlayServerCache) {
+			CachedOverlayEntry entry = overlayServerCache.get(current);
+			if (entry != null) {
+				entry.hierarchyEventCount = current.getHierarchy().getEventCount();
+			}
+		}
 	}
 	
 	/**
@@ -499,6 +579,7 @@ public class HierarchyOverlay extends AbstractOverlay {
 	public void clearCachedOverlayForRegion(ImageRegion region) {
 		if (regionStore != null && overlayServer != null)
 			regionStore.clearCacheForRequestOverlap(RegionRequest.createInstance(overlayServer.getPath(), 1, region));
+		syncCurrentEventCount();
 	}
 
 	

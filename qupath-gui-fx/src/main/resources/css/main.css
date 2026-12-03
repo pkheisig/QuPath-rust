@@ -1,6 +1,8 @@
 /*
  * Some CSS that should be applied in QuPath.
- */
+  * 
+ * Modified 2026 by Paul Heisig (QuPath-Rust unofficial fork): native Rust acceleration & performance optimizations.
+*/
 
 /* Define colors that may be used by script editors and log viewers */
 .root {
@@ -43,6 +45,10 @@
 
   -qp-script-tag-color: -qp-script-text-color;
 
+  -qp-update-color: #0b76a6;
+
+  -qp-update-progress-color: ladder(-fx-background, #4db4e3 49%, -qp-update-color 50%);
+
 }
 
 /* Location text, slider backgrounds to show on the viewer */
@@ -69,6 +75,36 @@
 /* Soften the main toolbar icons */
 .tool-bar .qupath-icon * {
   -fx-opacity: 0.8;
+}
+
+/* Button to update QuPath, at the end of the main toolbar */
+.update-button:checking {
+  -fx-opacity: 0.6;
+}
+
+.update-button:available {
+  -fx-base: -qp-update-color;
+  -fx-light-text-color: white;
+}
+
+.tool-bar .update-button:available .qupath-icon * {
+  -fx-opacity: 1;
+}
+
+.update-progress-track,
+.update-progress-arc {
+  -fx-fill: null;
+  -fx-stroke-width: 2;
+}
+
+.update-progress-track {
+  -fx-stroke: -fx-text-base-color;
+  -fx-opacity: 0.25;
+}
+
+.update-progress-arc {
+  -fx-stroke: -qp-update-progress-color;
+  -fx-stroke-line-cap: butt;
 }
 
 /* Adapt menu icon colors */

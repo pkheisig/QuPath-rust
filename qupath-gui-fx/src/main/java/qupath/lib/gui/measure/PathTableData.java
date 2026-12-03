@@ -19,7 +19,9 @@
  * You should have received a copy of the GNU General Public License 
  * along with QuPath.  If not, see <https://www.gnu.org/licenses/>.
  * #L%
- */
+  * 
+ * Modified 2026 by Paul Heisig (QuPath-Rust unofficial fork): native Rust acceleration & performance optimizations.
+*/
 
 package qupath.lib.gui.measure;
 
@@ -215,6 +217,33 @@ public interface PathTableData<T> {
 		}
 		rows.add(sb.toString());
 		sb.setLength(0);
+
+		if (items.size() >= 1024) {
+			List<? extends T> itemList = (items instanceof List<? extends T> l) ? l : new ArrayList<>(items);
+			int n = itemList.size();
+			String[] colArr = names.toArray(String[]::new);
+			String[] rowArr = new String[n];
+			java.util.stream.IntStream.range(0, n).parallel().forEach(r -> {
+				T object = itemList.get(r);
+				StringBuilder localSb = new StringBuilder(Math.max(64, nColumns * 10));
+				for (int col = 0; col < nColumns; col++) {
+					String val = getStringValue(object, colArr[col], nDecimalPlaces);
+					if (val != null) {
+						if (val.contains("\""))
+							logger.warn("Syntax is ambiguous (i.e. misuse of '\"'), which might result in inconsistencies/errors.");
+						if (val.contains(delim))
+							localSb.append("\"").append(val).append("\"");
+						else
+							localSb.append(val);
+					}
+					if (col < nColumns - 1)
+						localSb.append(delim);
+				}
+				rowArr[r] = localSb.toString();
+			});
+			java.util.Collections.addAll(rows, rowArr);
+			return rows;
+		}
 
 		for (T object : items) {
 			for (int col = 0; col < nColumns; col++) {

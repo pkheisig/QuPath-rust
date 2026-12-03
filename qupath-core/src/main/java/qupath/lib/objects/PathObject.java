@@ -19,7 +19,9 @@
  * You should have received a copy of the GNU General Public License 
  * along with QuPath.  If not, see <https://www.gnu.org/licenses/>.
  * #L%
- */
+  * 
+ * Modified 2026 by Paul Heisig (QuPath-Rust unofficial fork): native Rust acceleration & performance optimizations.
+*/
 
 package qupath.lib.objects;
 
@@ -65,7 +67,10 @@ public abstract class PathObject implements Externalizable, MinimalMetadataStore
 	
 	private static final String METADATA_KEY_ID = "Object ID";
 	
-	private UUID id = UUID.randomUUID();
+	private volatile UUID id = null;
+	private long idMostSig = 0L;
+	private long idLeastSig = 0L;
+	private boolean hasIdBits = false;
 	
 	private PathObject parent = null;
 	private Collection<PathObject> childList = null; // Collections.synchronizedList(new ArrayList<>(0));
@@ -77,6 +82,8 @@ public abstract class PathObject implements Externalizable, MinimalMetadataStore
 	private Integer color;
 
 	private transient Collection<PathObject> cachedUnmodifiableChildren = null;
+	private transient volatile int lazyDetectionChildCount = 0;
+	private transient volatile Runnable lazyMaterializer = null;
 	
 
 	/**
@@ -302,6 +309,7 @@ public abstract class PathObject implements Externalizable, MinimalMetadataStore
 
 	
 	private synchronized void addChildObjectImpl(PathObject pathObject) {
+		ensureLazyMaterialized();
 		ensureChildList(nChildObjects() + 1);
 		// Make sure the object is removed from any other parent
 		if (pathObject.parent != this) {
@@ -319,6 +327,7 @@ public abstract class PathObject implements Externalizable, MinimalMetadataStore
 	private synchronized void addChildObjectsImpl(Collection<? extends PathObject> pathObjects) {
 		if (pathObjects == null || pathObjects.isEmpty())
 			return;
+		ensureLazyMaterialized();
 		ensureChildList(nChildObjects() + pathObjects.size());
 		// Make sure the object is removed from any other parent
 		Iterator<? extends PathObject> iter = pathObjects.iterator();
@@ -384,8 +393,14 @@ public abstract class PathObject implements Externalizable, MinimalMetadataStore
 	 * @param toRemove
 	 */
 	private static <T> void removeAllQuickly(Collection<T> list, Collection<T> toRemove) {
+		if (list instanceof Set) {
+			for (T item : toRemove) {
+				list.remove(item);
+			}
+			return;
+		}
 		int size = 10;
-		if (!(toRemove instanceof Set)  && toRemove.size() > size) {
+		if (!(toRemove instanceof Set) && toRemove.size() > size) {
 			toRemove = new HashSet<>(toRemove);
 		}
 		list.removeAll(toRemove);
@@ -407,6 +422,7 @@ public abstract class PathObject implements Externalizable, MinimalMetadataStore
 	 * @since v0.4.0
 	 */
 	public void removeChildObject(PathObject pathObject) {
+		ensureLazyMaterialized();
 		if (!hasChildObjects())
 			return;
 		if (pathObject.parent == this)
@@ -421,6 +437,7 @@ public abstract class PathObject implements Externalizable, MinimalMetadataStore
 	 * @since v0.4.0
 	 */
 	public synchronized void removeChildObjects(Collection<PathObject> pathObjects) {
+		ensureLazyMaterialized();
 		if (!hasChildObjects())
 			return;
 		for (PathObject pathObject : pathObjects) {
@@ -438,7 +455,8 @@ public abstract class PathObject implements Externalizable, MinimalMetadataStore
 	 * @since v0.4.0
 	 */
 	public void clearChildObjects() {
-		if (!hasChildObjects())
+		clearLazyDetectionChildren();
+		if (childList == null || childList.isEmpty())
 			return;
 		synchronized (childList) {
 			for (PathObject pathObject : childList) {
@@ -450,6 +468,47 @@ public abstract class PathObject implements Externalizable, MinimalMetadataStore
 	}
 
 	
+	private void ensureLazyMaterialized() {
+		Runnable m = lazyMaterializer;
+		if (m != null) {
+			m.run();
+		}
+	}
+
+	/**
+	 * Register a count of unmaterialized Rust-backed detection children on this parent object.
+	 */
+	public void setLazyDetectionChildren(int count, Runnable materializer) {
+		this.lazyDetectionChildCount = count;
+		this.lazyMaterializer = count > 0 ? materializer : null;
+	}
+
+	/**
+	 * Clear lazy detection hooks (called right before materializing detections into {@code childList}).
+	 */
+	public void clearLazyDetectionChildren() {
+		this.lazyDetectionChildCount = 0;
+		this.lazyMaterializer = null;
+	}
+
+	public int getLazyDetectionChildCount() {
+		return lazyDetectionChildCount;
+	}
+
+	/**
+	 * Return currently materialized child objects without triggering lazy detection materialization.
+	 */
+	public Collection<PathObject> getMaterializedChildObjects() {
+		return (childList == null || childList.isEmpty()) ? Collections.emptyList() : cachedUnmodifiableChildren;
+	}
+
+	/**
+	 * Return currently materialized child objects as an array without triggering lazy detection materialization.
+	 */
+	public PathObject[] getMaterializedChildObjectsAsArray() {
+		return childList == null ? new PathObject[0] : childList.toArray(PathObject[]::new);
+	}
+
 	/**
 	 * Total number of child objects.
 	 * Note that this is the size of the child object list - it does not check descendants recursively.
@@ -458,7 +517,7 @@ public abstract class PathObject implements Externalizable, MinimalMetadataStore
 	 * @see #nDescendants()
 	 */
 	public int nChildObjects() {
-		return childList == null ? 0 : childList.size();
+		return (childList == null ? 0 : childList.size()) + lazyDetectionChildCount;
 	}
 	
 	/**
@@ -470,9 +529,9 @@ public abstract class PathObject implements Externalizable, MinimalMetadataStore
 	 * @see #nChildObjects()
 	 */
 	public int nDescendants() {
-		if (!hasChildObjects())
-			return 0;
-		int total = 0;
+		int total = lazyDetectionChildCount;
+		if (childList == null || childList.isEmpty())
+			return total;
 		synchronized (childList) {
 			for (var child : childList) {
 				total += 1 + child.nDescendants();
@@ -487,7 +546,7 @@ public abstract class PathObject implements Externalizable, MinimalMetadataStore
 	 * @since v0.4.0
 	 */
 	public boolean hasChildObjects() {
-		return childList != null && !childList.isEmpty();
+		return lazyDetectionChildCount > 0 || (childList != null && !childList.isEmpty());
 	}
 
 	
@@ -588,6 +647,7 @@ public abstract class PathObject implements Externalizable, MinimalMetadataStore
 	 * @return
 	 */
 	public Collection<PathObject> getChildObjects() {
+		ensureLazyMaterialized();
 		if (!hasChildObjects())
 			return Collections.emptyList();
 		return cachedUnmodifiableChildren;
@@ -600,6 +660,7 @@ public abstract class PathObject implements Externalizable, MinimalMetadataStore
 	 * @return collection containing all child object (the same as {@code children} if provided)
 	 */
 	public Collection<PathObject> getChildObjects(Collection<PathObject> children) {
+		ensureLazyMaterialized();
 		if (children == null)
 			return getChildObjects();
 		if (!hasChildObjects())
@@ -615,6 +676,7 @@ public abstract class PathObject implements Externalizable, MinimalMetadataStore
 	 * @return collection containing all descendant object (the same as {@code descendants} if provided)
 	 */
 	public Collection<PathObject> getDescendantObjects(Collection<PathObject> descendants) {
+		ensureLazyMaterialized();
 		if (!hasChildObjects())
 			return Collections.emptyList();
 		if (descendants == null)
@@ -639,6 +701,7 @@ public abstract class PathObject implements Externalizable, MinimalMetadataStore
 	 * @return
 	 */
 	public PathObject[] getChildObjectsAsArray() {
+		ensureLazyMaterialized();
 		return childList == null ? new PathObject[0] : childList.toArray(PathObject[]::new);
 	}
 	
@@ -927,15 +990,183 @@ public abstract class PathObject implements Externalizable, MinimalMetadataStore
 	 */
 	public UUID getID() {
 		// Make extra sure we always have an ID when requested
-		if (id == null) {
+		UUID cur = id;
+		if (cur == null) {
 			synchronized (this) {
-				if (id == null) {
-					logger.debug("Generating a new UUID on request");
-					id = UUID.randomUUID();
+				cur = id;
+				if (cur == null) {
+					if (hasIdBits) {
+						cur = new UUID(idMostSig, idLeastSig);
+					} else {
+						logger.debug("Generating a new UUID on request");
+						cur = UUID.randomUUID();
+					}
+					id = cur;
 				}
 			}
 		}
-		return id;
+		return cur;
+	}
+
+	/**
+	 * Store UUID bits without allocating a {@link UUID} object until {@link #getID()} is called.
+	 */
+	public void setIDBits(long mostSigBits, long leastSigBits) {
+		this.idMostSig = mostSigBits;
+		this.idLeastSig = leastSigBits;
+		this.hasIdBits = true;
+		this.id = null;
+	}
+
+	/**
+	 * Fast bulk attachment for freshly deserialized, unique, unparented children (used by Rust .qprust loader).
+	 * Uses a zero-hash-allocation array-backed Set that lazily promotes to LinkedHashSet on first mutation or lookup.
+	 */
+	public void attachChildrenFast(PathObject[] children) {
+		if (children == null || children.length == 0)
+			return;
+		for (PathObject child : children) {
+			child.parent = this;
+		}
+		synchronized (this) {
+			if (childList == null || childList.isEmpty()) {
+				childList = new FastChildSet(children);
+				cachedUnmodifiableChildren = Collections.unmodifiableCollection(childList);
+				return;
+			}
+			// Merge existing children + new bulk array into one zero-hash FastChildSet
+			PathObject[] existing = childList.toArray(PathObject[]::new);
+			PathObject[] merged = new PathObject[existing.length + children.length];
+			System.arraycopy(existing, 0, merged, 0, existing.length);
+			System.arraycopy(children, 0, merged, existing.length, children.length);
+			childList = new FastChildSet(merged);
+			cachedUnmodifiableChildren = Collections.unmodifiableCollection(childList);
+		}
+	}
+
+	private static final class FastChildSet extends java.util.AbstractSet<PathObject> {
+		private PathObject[] arr;
+		private volatile LinkedHashSet<PathObject> promoted;
+
+		FastChildSet(PathObject[] arr) {
+			this.arr = arr;
+		}
+
+		private LinkedHashSet<PathObject> promote() {
+			LinkedHashSet<PathObject> p = promoted;
+			if (p != null)
+				return p;
+			PathObject[] a = arr;
+			int cap = Math.max(16, (int) Math.ceil(a.length / 0.75f) + 1);
+			LinkedHashSet<PathObject> set = new LinkedHashSet<>(cap, 0.75f);
+			Collections.addAll(set, a);
+			arr = null;
+			promoted = set;
+			return set;
+		}
+
+		@Override
+		public int size() {
+			LinkedHashSet<PathObject> p = promoted;
+			if (p != null) {
+				synchronized (this) { return p.size(); }
+			}
+			PathObject[] a = arr;
+			return a != null ? a.length : 0;
+		}
+
+		@Override
+		public boolean isEmpty() {
+			return size() == 0;
+		}
+
+		@Override
+		public java.util.Iterator<PathObject> iterator() {
+			LinkedHashSet<PathObject> p = promoted;
+			if (p != null)
+				return p.iterator();
+			final PathObject[] a = arr;
+			if (a == null)
+				return promoted.iterator();
+			return new java.util.Iterator<>() {
+				int idx = 0;
+				@Override public boolean hasNext() { return idx < a.length; }
+				@Override public PathObject next() {
+					if (idx >= a.length) throw new java.util.NoSuchElementException();
+					return a[idx++];
+				}
+				@Override public void remove() {
+					throw new UnsupportedOperationException("Use PathObject.removeChildObject");
+				}
+			};
+		}
+
+		@Override
+		public Object[] toArray() {
+			LinkedHashSet<PathObject> p = promoted;
+			if (p != null) {
+				synchronized (this) { return p.toArray(); }
+			}
+			PathObject[] a = arr;
+			return a != null ? java.util.Arrays.copyOf(a, a.length, Object[].class) : new Object[0];
+		}
+
+		@Override
+		@SuppressWarnings("unchecked")
+		public <T> T[] toArray(T[] dest) {
+			LinkedHashSet<PathObject> p = promoted;
+			if (p != null) {
+				synchronized (this) { return p.toArray(dest); }
+			}
+			PathObject[] a = arr;
+			if (a == null) return dest;
+			if (dest.length < a.length)
+				return (T[]) java.util.Arrays.copyOf(a, a.length, dest.getClass());
+			System.arraycopy(a, 0, dest, 0, a.length);
+			if (dest.length > a.length)
+				dest[a.length] = null;
+			return dest;
+		}
+
+		@Override
+		public synchronized boolean contains(Object o) {
+			return promote().contains(o);
+		}
+
+		@Override
+		public synchronized boolean add(PathObject e) {
+			return promote().add(e);
+		}
+
+		@Override
+		public synchronized boolean remove(Object o) {
+			return promote().remove(o);
+		}
+
+		@Override
+		public synchronized boolean addAll(Collection<? extends PathObject> c) {
+			return promote().addAll(c);
+		}
+
+		@Override
+		public synchronized boolean removeAll(Collection<?> c) {
+			return promote().removeAll(c);
+		}
+
+		@Override
+		public synchronized boolean retainAll(Collection<?> c) {
+			return promote().retainAll(c);
+		}
+
+		@Override
+		public synchronized void clear() {
+			if (promoted != null) {
+				promoted.clear();
+			} else {
+				arr = null;
+				promoted = new LinkedHashSet<>(8);
+			}
+		}
 	}
 	
 	/**
@@ -1112,7 +1343,7 @@ public abstract class PathObject implements Externalizable, MinimalMetadataStore
 		// This is not currently used, but exists in case future QuPath versions need 
 		// improved flexibility while wanting v0.4.0 to still be able to open the data files.
 		if (PathIO.getRequestedDataFileVersion() >= 4) {
-			out.writeObject(id);
+			out.writeObject(getID());
 			// Number of additional fields to write as objects
 			int nFields = 1;
 			if (metadata != null) {
@@ -1129,8 +1360,9 @@ public abstract class PathObject implements Externalizable, MinimalMetadataStore
 			if (metadata != null) {
 				tempMetadata.putAll(metadata);
 			}
-			if (id != null && !tempMetadata.containsKey(METADATA_KEY_ID))
-				tempMetadata.put(METADATA_KEY_ID, id.toString());
+			UUID objId = getID();
+			if (objId != null && !tempMetadata.containsKey(METADATA_KEY_ID))
+				tempMetadata.put(METADATA_KEY_ID, objId.toString());
 			
 			// We always have metadata now
 			out.writeObject(tempMetadata);
@@ -1145,6 +1377,7 @@ public abstract class PathObject implements Externalizable, MinimalMetadataStore
 		}
 
 		// Write number of child objects, followed by those objects
+		ensureLazyMaterialized();
 		int n = nChildObjects();
 		out.writeInt(n);
 		if (n > 0) {

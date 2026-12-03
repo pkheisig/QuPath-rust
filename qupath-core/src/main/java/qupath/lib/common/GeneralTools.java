@@ -19,7 +19,9 @@
  * You should have received a copy of the GNU General Public License 
  * along with QuPath.  If not, see <https://www.gnu.org/licenses/>.
  * #L%
- */
+  * 
+ * Modified 2026 by Paul Heisig (QuPath-Rust unofficial fork): native Rust acceleration & performance optimizations.
+*/
 
 package qupath.lib.common;
 
@@ -571,9 +573,9 @@ public final class GeneralTools {
 	}
 	
 	/**
-	 * Cache of NumberFormat objects
+	 * Thread-local cache of NumberFormat objects (eliminates global synchronized lock contention during parallel export!).
 	 */
-	private static final Map<Locale, NumberFormat> formatters = new HashMap<>();
+	private static final ThreadLocal<Map<Locale, NumberFormat>> formatters = ThreadLocal.withInitial(HashMap::new);
 	
 	/**
 	 * Format a value with a maximum number of decimal places, using the default Locale.
@@ -582,7 +584,7 @@ public final class GeneralTools {
 	 * @param maxDecimalPlaces
 	 * @return
 	 */
-	public static synchronized String formatNumber(final double value, final int maxDecimalPlaces) {
+	public static String formatNumber(final double value, final int maxDecimalPlaces) {
 		return formatNumber(Locale.getDefault(Category.FORMAT), value, maxDecimalPlaces);
 	}
 	
@@ -594,14 +596,15 @@ public final class GeneralTools {
 	 * @param maxDecimalPlaces
 	 * @return
 	 */
-	public static synchronized String formatNumber(Locale locale, final double value, final int maxDecimalPlaces) {
+	public static String formatNumber(Locale locale, final double value, final int maxDecimalPlaces) {
 		if (locale == null)
 			locale = Locale.getDefault(Category.FORMAT);
-		NumberFormat nf = formatters.get(locale);
+		Map<Locale, NumberFormat> localMap = formatters.get();
+		NumberFormat nf = localMap.get(locale);
 		if (nf == null) {
 			nf = NumberFormat.getInstance(locale);
 			nf.setGroupingUsed(false);
-			formatters.put(locale, nf);
+			localMap.put(locale, nf);
 		}
 		nf.setMaximumFractionDigits(maxDecimalPlaces);
 		return nf.format(value);

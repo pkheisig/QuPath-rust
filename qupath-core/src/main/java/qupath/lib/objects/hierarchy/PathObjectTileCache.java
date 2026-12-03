@@ -19,7 +19,9 @@
  * You should have received a copy of the GNU General Public License 
  * along with QuPath.  If not, see <https://www.gnu.org/licenses/>.
  * #L%
- */
+  * 
+ * Modified 2026 by Paul Heisig (QuPath-Rust unofficial fork): native Rust acceleration & performance optimizations.
+*/
 
 package qupath.lib.objects.hierarchy;
 
@@ -90,7 +92,128 @@ class PathObjectTileCache implements PathObjectHierarchyListener {
 	private static final Map<ROI, RoiRelate> relateMap = Collections.synchronizedMap(new WeakHashMap<>());
 
 	private final PathObjectHierarchy hierarchy;
-	private boolean isActive = false;
+	private volatile boolean isActive = false;
+
+	// Off-heap Rust R*-tree spatial index (replaces JTS Quadtree when RustCore is available)
+	private static final java.lang.ref.Cleaner RUST_CLEANER = java.lang.ref.Cleaner.create();
+	private static final class RustTreeHolder {
+		final long handle;
+		final PathObject[] objects;
+		final Map<Integer, PathObject> sparseObjects;
+		final boolean isStoreHandle;
+		final Object keepAlive;
+		private final java.lang.ref.Cleaner.Cleanable cleanable;
+		RustTreeHolder(long handle, PathObject[] objects) {
+			this.handle = handle;
+			this.objects = objects;
+			this.sparseObjects = null;
+			this.isStoreHandle = false;
+			this.keepAlive = null;
+			long h = handle;
+			this.cleanable = RUST_CLEANER.register(this, () -> qupath.lib.rust.RustCore.spatialFree(h));
+		}
+		RustTreeHolder(Object keepAlive, long storeHandle, PathObject[] objects) {
+			this.handle = storeHandle;
+			this.objects = objects;
+			this.sparseObjects = null;
+			this.isStoreHandle = true;
+			this.keepAlive = keepAlive;
+			this.cleanable = null;
+		}
+		RustTreeHolder(Object keepAlive, long storeHandle, Map<Integer, PathObject> sparseObjects) {
+			this.handle = storeHandle;
+			this.objects = null;
+			this.sparseObjects = sparseObjects;
+			this.isStoreHandle = true;
+			this.keepAlive = keepAlive;
+			this.cleanable = null;
+		}
+		PathObject objectAt(int idx) {
+			return objects != null ? objects[idx] : (sparseObjects != null ? sparseObjects.get(idx) : null);
+		}
+		int[] query(float minX, float minY, float maxX, float maxY, int z, int t, int mask) {
+			return isStoreHandle
+					? qupath.lib.rust.RustCore.storeQuery(handle, minX, minY, maxX, maxY, z, t, mask)
+					: qupath.lib.rust.RustCore.spatialQuery(handle, minX, minY, maxX, maxY, z, t, mask);
+		}
+		void close() {
+			if (cleanable != null) cleanable.clean();
+		}
+	}
+	private volatile RustTreeHolder rustTree = null;
+
+	public boolean hasRustTree() {
+		return rustTree != null;
+	}
+
+	/**
+	 * Direct Rust R*-tree + Rayon point-in-polygon query on mmap'd store objects (zero Java centroid extraction).
+	 * Returns null if not store-backed or not applicable (caller falls back to general path).
+	 */
+	public List<PathObject> getDetectionsForPolygonFast(
+			Class<? extends PathObject> cls, qupath.lib.roi.PolygonROI poly, boolean includeSubclasses) {
+		if (cls == null || !qupath.lib.objects.PathDetectionObject.class.isAssignableFrom(cls))
+			return null;
+		hierarchy.ensureMaterialized();
+		ensureCacheConstructed();
+		r.lock();
+		try {
+			var rt = rustTree;
+			if (rt == null || !rt.isStoreHandle)
+				return null;
+			int mask = classKindMask(cls, includeSubclasses);
+			if (mask == 0)
+				return null;
+			int nv = poly.getNumPoints();
+			if (nv < 3)
+				return Collections.emptyList();
+			float[] polyVerts = new float[nv * 2];
+			poly.copyCoordinatesInterleaved(polyVerts, 0);
+			int[] hits = qupath.lib.rust.RustCore.storeFilterPolygon(
+					rt.handle, poly.getZ(), poly.getT(), mask, polyVerts);
+			if (hits == null)
+				return null;
+			if (hits.length == 0)
+				return Collections.emptyList();
+			List<PathObject> result = new java.util.ArrayList<>(hits.length);
+			PathObject[] arr = rt.objects;
+			for (int idx : hits) {
+				PathObject po = arr[idx];
+				if (po.getParent() != null || po.isRootObject()) {
+					result.add(po);
+				}
+			}
+			return result;
+		} finally {
+			r.unlock();
+		}
+	}
+
+	public void attachRustStoreSparse(Object keepAlive, long storeHandle, Map<Integer, PathObject> sparseObjects) {
+		w.lock();
+		try {
+			var old = rustTree;
+			rustTree = new RustTreeHolder(keepAlive, storeHandle, sparseObjects);
+			map.clear();
+			if (old != null) old.close();
+			isActive = true;
+		} finally {
+			w.unlock();
+		}
+	}
+
+	public void attachRustStore(Object keepAlive, long storeHandle, PathObject[] objects) {
+		w.lock();
+		try {
+			var old = rustTree;
+			rustTree = new RustTreeHolder(keepAlive, storeHandle, objects);
+			map.clear();
+			isActive = true;
+			if (old != null) old.close();
+		} finally {
+			w.unlock();
+		}
+	}
 	
 	private final ReentrantReadWriteLock rwl = new ReentrantReadWriteLock();
     private final Lock r = rwl.readLock();
@@ -105,7 +228,43 @@ class PathObjectTileCache implements PathObjectHierarchyListener {
 	
 	public void resetCache() {
 		isActive = false;
+		var old = rustTree;
+		rustTree = null;
+		if (old != null)
+			old.close();
 		logger.trace("Cache reset!");
+	}
+
+	private static byte objectKindCode(PathObject obj) {
+		if (obj instanceof qupath.lib.objects.PathAnnotationObject) return 1;
+		if (obj instanceof qupath.lib.objects.PathCellObject) return 3;
+		if (obj instanceof qupath.lib.objects.PathTileObject) return 4;
+		if (obj instanceof qupath.lib.objects.TMACoreObject) return 5;
+		if (obj instanceof qupath.lib.objects.PathDetectionObject) return 2;
+		return 6;
+	}
+
+	private static int classKindMask(Class<? extends PathObject> cls, boolean includeSubclasses) {
+		if (cls == null) return 0; // all
+		if (cls == qupath.lib.objects.PathAnnotationObject.class) return 1 << 1;
+		if (cls == qupath.lib.objects.PathCellObject.class) return 1 << 3;
+		if (cls == qupath.lib.objects.PathTileObject.class) return 1 << 4;
+		if (cls == qupath.lib.objects.TMACoreObject.class) return 1 << 5;
+		if (cls == qupath.lib.objects.PathDetectionObject.class) {
+			return includeSubclasses ? ((1 << 2) | (1 << 3) | (1 << 4)) : (1 << 2);
+		}
+		return 0; // filter in Java for custom subclasses
+	}
+
+	private static void collectRoiObjects(PathObject node, java.util.List<PathObject> out) {
+		if (node.hasROI()) {
+			out.add(node);
+		}
+		if (!(node instanceof TemporaryObject) && node.hasChildObjects()) {
+			for (PathObject child : node.getChildObjectsAsArray()) {
+				collectRoiObjects(child, out);
+			}
+		}
 	}
 	
 //	int cacheCounter = 0;
@@ -116,6 +275,43 @@ class PathObjectTileCache implements PathObjectHierarchyListener {
 	//		logger.info("Skipping cache reconstruction...");
 			long startTime = System.currentTimeMillis();
 			isActive = true;
+			if (limitToClass == null && qupath.lib.rust.RustCore.isAvailable()) {
+				var old = rustTree;
+				rustTree = null;
+				if (old != null) old.close();
+				map.clear();
+				java.util.ArrayList<PathObject> list = new java.util.ArrayList<>(4096);
+				collectRoiObjects(hierarchy.getRootObject(), list);
+				int n = list.size();
+				PathObject[] arr = list.toArray(new PathObject[0]);
+				int[] ids = new int[n];
+				byte[] kinds = new byte[n];
+				int[] zs = new int[n];
+				int[] ts = new int[n];
+				float[] bounds = new float[n * 4];
+				for (int i = 0; i < n; i++) {
+					PathObject p = arr[i];
+					ROI roi = p.getROI();
+					ids[i] = i;
+					kinds[i] = objectKindCode(p);
+					zs[i] = roi.getZ();
+					ts[i] = roi.getT();
+					int b = i * 4;
+					double bx = roi.getBoundsX();
+					double by = roi.getBoundsY();
+					bounds[b] = (float) bx;
+					bounds[b + 1] = (float) by;
+					bounds[b + 2] = (float) (bx + roi.getBoundsWidth());
+					bounds[b + 3] = (float) (by + roi.getBoundsHeight());
+				}
+				long handle = qupath.lib.rust.RustCore.spatialBuild(ids, kinds, zs, ts, bounds);
+				if (handle != 0L) {
+					rustTree = new RustTreeHolder(handle, arr);
+					long endTime = System.currentTimeMillis();
+					logger.debug("Rust R*-tree built for {} objects in {} ms", n, endTime - startTime);
+					return;
+				}
+			}
 			if (limitToClass == null)
 				map.clear();
 			else
@@ -286,6 +482,9 @@ class PathObjectTileCache implements PathObjectHierarchyListener {
 	 * @return
 	 */
 	public Collection<PathObject> getObjectsForRegion(Class<? extends PathObject> cls, ImageRegion region, Collection<PathObject> pathObjects, boolean includeSubclasses) {
+		if (cls != qupath.lib.objects.PathAnnotationObject.class && cls != qupath.lib.objects.TMACoreObject.class) {
+			hierarchy.ensureMaterialized();
+		}
 		ensureCacheConstructed();
 		
 		var envelope = region == null ? MAX_ENVELOPE : getEnvelope(region);
@@ -294,6 +493,33 @@ class PathObjectTileCache implements PathObjectHierarchyListener {
 		int t = region == null ? -1 : region.getT();
 		r.lock();
 		try {
+			var rt = rustTree;
+			if (rt != null) {
+				int mask = classKindMask(cls, includeSubclasses);
+				float minX = region == null ? -Float.MAX_VALUE : region.getMinX();
+				float minY = region == null ? -Float.MAX_VALUE : region.getMinY();
+				float maxX = region == null ? Float.MAX_VALUE : region.getMaxX();
+				float maxY = region == null ? Float.MAX_VALUE : region.getMaxY();
+				int[] hits = rt.query(minX, minY, maxX, maxY, z, t, mask);
+				if (hits != null) {
+					if (hits.length == 0)
+						return pathObjects == null ? Collections.emptySet() : pathObjects;
+					if (pathObjects == null)
+						pathObjects = new HashSet<>(Math.max(16, hits.length * 2));
+					for (int idx : hits) {
+						PathObject po = rt.objectAt(idx);
+						if (po == null) continue;
+						if (cls != null) {
+							if (includeSubclasses ? !cls.isInstance(po) : po.getClass() != cls)
+								continue;
+						}
+						if (po.getParent() != null || po.isRootObject()) {
+							pathObjects.add(po);
+						}
+					}
+					return pathObjects;
+				}
+			}
 			// Iterate through all the classes, getting objects of the specified class or subclasses thereof
 			for (Entry<Class<? extends PathObject>, SpatialIndex> entry : map.entrySet()) {
 				if (cls == null || (includeSubclasses && cls.isAssignableFrom(entry.getKey())) || Objects.equals(cls, entry.getKey())) {
@@ -335,6 +561,28 @@ class PathObjectTileCache implements PathObjectHierarchyListener {
 		int t = region == null ? -1 : region.getT();
 		r.lock();
 		try {
+			var rt = rustTree;
+			if (rt != null) {
+				int mask = classKindMask(cls, includeSubclasses);
+				float minX = region == null ? -Float.MAX_VALUE : region.getMinX();
+				float minY = region == null ? -Float.MAX_VALUE : region.getMinY();
+				float maxX = region == null ? Float.MAX_VALUE : region.getMaxX();
+				float maxY = region == null ? Float.MAX_VALUE : region.getMaxY();
+				int[] hits = rt.query(minX, minY, maxX, maxY, z, t, mask);
+				if (hits != null) {
+					if (hits.length == 0)
+						return false;
+					if (cls == null || mask != 0)
+						return true;
+					PathObject[] arr = rt.objects;
+					for (int idx : hits) {
+						PathObject po = arr[idx];
+						if (includeSubclasses ? cls.isInstance(po) : po.getClass() == cls)
+							return true;
+					}
+					return false;
+				}
+			}
 			// Iterate through all the classes, getting objects of the specified class or subclasses thereof
 			for (Entry<Class<? extends PathObject>, SpatialIndex> entry : map.entrySet()) {
 				if (cls == null || Objects.equals(cls, entry.getKey()) || (includeSubclasses && cls.isAssignableFrom(entry.getKey()))) {
@@ -366,6 +614,11 @@ class PathObjectTileCache implements PathObjectHierarchyListener {
 	public void hierarchyChanged(final PathObjectHierarchyEvent event) {
 		w.lock();
 		try {
+			if (rustTree != null) {
+				if (!event.isChanging())
+					resetCache();
+				return;
+			}
 			boolean singleChange = event.getChangedObjects().size() == 1;
 			PathObject singleObject = singleChange ? event.getChangedObjects().getFirst() : null;
 			if (singleChange && event.getEventType() == HierarchyEventType.ADDED) {

@@ -19,7 +19,9 @@
  * You should have received a copy of the GNU General Public License 
  * along with QuPath.  If not, see <https://www.gnu.org/licenses/>.
  * #L%
- */
+  * 
+ * Modified 2026 by Paul Heisig (QuPath-Rust unofficial fork): native Rust acceleration & performance optimizations.
+*/
 
 package qupath.lib.io;
 
@@ -44,6 +46,7 @@ import qupath.lib.plugins.workflow.Workflow;
 
 import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.EOFException;
 import java.io.File;
 import java.io.FileInputStream;
@@ -60,6 +63,7 @@ import java.io.ObjectOutputStream;
 import java.io.OutputStream;
 import java.io.OutputStreamWriter;
 import java.io.Serializable;
+import java.io.UncheckedIOException;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.FileSystems;
@@ -278,10 +282,15 @@ public class PathIO {
 
 
 	private static <T> ImageData<T> readImageDataSerialized(final Path path, ImageServer<T> server) throws IOException {
+		var fast = qupath.lib.rust.RustQpDataCodec.tryReadSidecar(path, server, null);
+		if (fast != null) {
+			return fast;
+		}
 		try (var stream = new BufferedInputStream(Files.newInputStream(path))) {
 			var imageData = readImageDataSerialized(stream, server);
 			// Set the last saved path (actually the path from which this was opened)
 			imageData.setLastSavedPath(path.toAbsolutePath().toString(), true);
+			qupath.lib.rust.RustQpDataCodec.writeSidecarAsync(path, imageData);
 			return imageData;
 		}
 	}
@@ -522,10 +531,15 @@ public class PathIO {
 	 * @throws IOException
 	 */
 	public static <T> ImageData<T> readImageData(final Path path, ServerBuilder<T> serverBuilder) throws IOException {
+		var fast = qupath.lib.rust.RustQpDataCodec.tryReadSidecar(path, null, serverBuilder);
+		if (fast != null) {
+			return fast;
+		}
 		try (var stream = new BufferedInputStream(Files.newInputStream(path))) {
 			var imageData = readImageDataSerialized(stream, null, serverBuilder);
 			// Set the last saved path (actually the path from which this was opened)
 			imageData.setLastSavedPath(path.toAbsolutePath().toString(), true);
+			qupath.lib.rust.RustQpDataCodec.writeSidecarAsync(path, imageData);
 			return imageData;
 		}
 	}
@@ -651,7 +665,7 @@ public class PathIO {
 
 	private static void writeImageDataSerialized(final OutputStream stream, final ImageData<?> imageData) throws IOException {
 				
-		try (OutputStream outputStream = new BufferedOutputStream(stream)) {
+		try (OutputStream outputStream = new BufferedOutputStream(stream, 1 << 20)) {
 			long startTime = System.currentTimeMillis();
 			
 			ObjectOutputStream outStream = new ObjectOutputStream(outputStream);
@@ -992,10 +1006,88 @@ public class PathIO {
 		if (optionList.contains(GeoJsonExportOptions.EXCLUDE_MEASUREMENTS))
 			pathObjects = pathObjects.stream().map(e -> PathObjectTools.transformObject(e, null, false)).toList();
 		
-		var writer = new OutputStreamWriter(new BufferedOutputStream(stream), StandardCharsets.UTF_8);
-		var gson = GsonTools.getInstance(optionList.contains(GeoJsonExportOptions.PRETTY_JSON));
+		boolean pretty = optionList.contains(GeoJsonExportOptions.PRETTY_JSON);
+		boolean featureCollection = optionList.contains(GeoJsonExportOptions.FEATURE_COLLECTION);
+		var gson = GsonTools.getInstance(pretty);
+
+		// Parallel chunked GeoJSON serialization for large collections (100% identical Gson output, low-RAM streaming)
+		if (!pretty && pathObjects.size() >= 1000) {
+			List<? extends PathObject> list = (pathObjects instanceof List<? extends PathObject> l)
+					? l
+					: new ArrayList<>(pathObjects);
+			int n = list.size();
+			long maxHeapMb = Runtime.getRuntime().maxMemory() / (1024L * 1024L);
+			int procs = Runtime.getRuntime().availableProcessors();
+			int chunkSize;
+			int wave;
+			if (maxHeapMb <= 4200L) {
+				chunkSize = 128;
+				wave = Math.max(2, Math.min(6, procs));
+			} else if (maxHeapMb <= 8400L) {
+				chunkSize = 256;
+				wave = Math.max(4, Math.min(12, procs));
+			} else {
+				chunkSize = 512;
+				wave = Math.max(8, procs * 2);
+			}
+			int nChunks = (n + chunkSize - 1) / chunkSize;
+			var listType = new TypeToken<List<PathObject>>() {}.getType();
+			var bos = new BufferedOutputStream(stream, 262144);
+			if (featureCollection) {
+				bos.write("{\"type\":\"FeatureCollection\",\"features\":[".getBytes(StandardCharsets.UTF_8));
+			} else {
+				bos.write('[');
+			}
+			// Process in RAM-bounded waves of parallel chunks, writing directly to UTF-8 byte buffers (no String+substring+getBytes copies)
+			final class DirectBaos extends ByteArrayOutputStream {
+				DirectBaos(int cap) { super(cap); }
+				byte[] rawBuf() { return buf; }
+				int rawCount() { return count; }
+			}
+			boolean wroteAny = false;
+			for (int startChunk = 0; startChunk < nChunks; startChunk += wave) {
+				final int baseChunk = startChunk;
+				int endChunk = Math.min(nChunks, baseChunk + wave);
+				DirectBaos[] encoded = new DirectBaos[endChunk - baseChunk];
+				java.util.stream.IntStream.range(baseChunk, endChunk).parallel().forEach(ci -> {
+					int from = ci * chunkSize;
+					int to = Math.min(n, from + chunkSize);
+					DirectBaos baos = new DirectBaos(Math.max(4096, (to - from) * 512));
+					try (var osw = new OutputStreamWriter(baos, StandardCharsets.UTF_8)) {
+						gson.toJson(list.subList(from, to), listType, osw);
+					} catch (IOException ioe) {
+						throw new UncheckedIOException(ioe);
+					}
+					encoded[ci - baseChunk] = baos;
+				});
+				for (int i = 0; i < encoded.length; i++) {
+					DirectBaos baos = encoded[i];
+					encoded[i] = null;
+					byte[] raw = baos.rawBuf();
+					int len = baos.rawCount();
+					// Strip outer '[' and ']' from the serialized JSON array chunk without allocating a copy
+					if (len >= 2 && raw[0] == '[' && raw[len - 1] == ']') {
+						int innerLen = len - 2;
+						if (innerLen > 0) {
+							if (wroteAny) bos.write(',');
+							bos.write(raw, 1, innerLen);
+							wroteAny = true;
+						}
+					}
+				}
+			}
+			if (featureCollection) {
+				bos.write("]}".getBytes(StandardCharsets.UTF_8));
+			} else {
+				bos.write(']');
+			}
+			bos.flush();
+			return;
+		}
+
+		var writer = new OutputStreamWriter(new BufferedOutputStream(stream, 262144), StandardCharsets.UTF_8);
 		
-		if (optionList.contains(GeoJsonExportOptions.FEATURE_COLLECTION))
+		if (featureCollection)
 			gson.toJson(FeatureCollection.wrap(pathObjects), writer);
 		else if (pathObjects.size() == 1) {
 			gson.toJson(pathObjects.iterator().next(), writer);

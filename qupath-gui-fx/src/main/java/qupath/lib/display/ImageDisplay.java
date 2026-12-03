@@ -19,7 +19,9 @@
  * You should have received a copy of the GNU General Public License 
  * along with QuPath.  If not, see <https://www.gnu.org/licenses/>.
  * #L%
- */
+  * 
+ * Modified 2026 by Paul Heisig (QuPath-Rust unofficial fork): native Rust acceleration & performance optimizations.
+*/
 
 package qupath.lib.display;
 
@@ -634,6 +636,86 @@ public class ImageDisplay extends AbstractImageRenderer {
 
 
 	/**
+	 * Compact signature describing the currently selected channels, ranges, colors, and display mode,
+	 * used to key pre-composited RGB overview frames for instant slide switching.
+	 */
+	public String getDisplaySignature() {
+		ChannelDisplayMode mode = displayMode().getValue();
+		StringBuilder sb = new StringBuilder(128);
+		sb.append(mode == null ? "COLOR" : mode.name());
+		for (ChannelDisplayInfo info : selectedChannels) {
+			if (info instanceof DirectServerChannelInfo direct) {
+				sb.append('|')
+						.append(direct.getChannel()).append(':')
+						.append(Float.floatToIntBits(direct.getMinDisplay())).append(':')
+						.append(Float.floatToIntBits(direct.getMaxDisplay())).append(':')
+						.append(direct.getColor());
+			} else if (info != null) {
+				sb.append('|').append(info.getClass().getSimpleName()).append(':').append(info.getName());
+			}
+		}
+		return sb.toString();
+	}
+
+	/**
+	 * Zero-copy composite directly from a {@link qupath.lib.rust.RustTiffImageServer}'s off-heap resident
+	 * overview planes into an RGB {@link BufferedImage} of size {@code dstW x dstH}.
+	 * Returns {@code null} if this display uses non-direct channels (caller falls back to standard path).
+	 */
+	public BufferedImage tryCompositeOverviewDirect(
+			qupath.lib.rust.RustTiffImageServer rustServer, int z, int t,
+			int dstW, int dstH, BufferedImage reuse) {
+		if (!qupath.lib.rust.RustCore.isAvailable() || rustServer == null)
+			return null;
+		ChannelDisplayMode mode = displayMode().getValue();
+		if (mode == null)
+			mode = ChannelDisplayMode.COLOR;
+		List<ChannelDisplayInfo> sel = new ArrayList<>(selectedChannels);
+		if (sel.isEmpty()) {
+			BufferedImage out = (reuse != null && reuse.getType() == BufferedImage.TYPE_INT_RGB
+					&& reuse.getWidth() == dstW && reuse.getHeight() == dstH)
+					? reuse : new BufferedImage(dstW, dstH, BufferedImage.TYPE_INT_RGB);
+			int fill = mode.invertColors() ? 0xFFFFFFFF : 0xFF000000;
+			java.util.Arrays.fill(((java.awt.image.DataBufferInt) out.getRaster().getDataBuffer()).getData(), fill);
+			return out;
+		}
+		int nc = sel.size();
+		int serverCh = rustServer.nChannels();
+		int[] chIdx = new int[nc];
+		float[] mins = new float[nc];
+		float[] maxs = new float[nc];
+		int[] colors = new int[nc];
+		boolean isGray = mode == ChannelDisplayMode.GRAYSCALE || mode == ChannelDisplayMode.INVERTED_GRAYSCALE;
+		boolean isInv = mode.invertColors();
+		for (int i = 0; i < nc; i++) {
+			ChannelDisplayInfo info = sel.get(i);
+			if (!(info instanceof DirectServerChannelInfo direct))
+				return null;
+			int c = direct.getChannel();
+			if (c < 0 || c >= serverCh)
+				return null;
+			chIdx[i] = c;
+			mins[i] = direct.getMinDisplay();
+			maxs[i] = direct.getMaxDisplay();
+			if (isGray) {
+				colors[i] = 0x00FFFFFF;
+			} else {
+				Integer col = direct.getColor();
+				int rgb = col == null ? 0x00FFFFFF : col;
+				if (isInv) {
+					int r = 255 - ColorTools.red(rgb);
+					int g = 255 - ColorTools.green(rgb);
+					int b = 255 - ColorTools.blue(rgb);
+					colors[i] = (r << 16) | (g << 8) | b;
+				} else {
+					colors[i] = rgb & 0x00FFFFFF;
+				}
+			}
+		}
+		return rustServer.compositeOverviewDirect(z, t, chIdx, mins, maxs, colors, isInv, 1.0f, dstW, dstH, reuse);
+	}
+
+	/**
 	 * Apply the required transforms to a BufferedImage to get the appropriate display.
 	 * <p>
 	 * Warning: This is not thread-safe.
@@ -687,6 +769,12 @@ public class ImageDisplay extends AbstractImageRenderer {
 			return imgOutput;
 		}
 
+		// Fast Rust SIMD/Rayon path for multi-channel DirectServerChannelInfo compositing
+		if (qupath.lib.rust.RustCore.isAvailable() && !selectedChannels.isEmpty()
+				&& tryRustComposite(imgInput, imgOutput, selectedChannels, mode)) {
+			return imgOutput;
+		}
+
 		// Loop through the channels & build up an image as needed
 		boolean firstChannel = true;
 
@@ -732,6 +820,88 @@ public class ImageDisplay extends AbstractImageRenderer {
 			int b = ColorTools.blue(val);
 			pixels[i] = ColorTools.packRGB(255 - r, 255 - g, 255 - b);
 		}
+	}
+
+	private static boolean tryRustComposite(
+			BufferedImage imgInput, BufferedImage imgOutput,
+			List<? extends ChannelDisplayInfo> selectedChannels,
+			ChannelDisplayMode mode) {
+		var raster = imgInput.getRaster();
+		var db = raster.getDataBuffer();
+		var outDb = imgOutput.getRaster().getDataBuffer();
+		if (!(outDb instanceof java.awt.image.DataBufferInt outIntDb))
+			return false;
+		if (!(raster.getSampleModel() instanceof java.awt.image.BandedSampleModel))
+			return false;
+
+		int nPixels = imgInput.getWidth() * imgInput.getHeight();
+		int nc = selectedChannels.size();
+		int[] chIdx = new int[nc];
+		float[] mins = new float[nc];
+		float[] maxs = new float[nc];
+		int[] colors = new int[nc];
+		boolean isGray = mode == ChannelDisplayMode.GRAYSCALE || mode == ChannelDisplayMode.INVERTED_GRAYSCALE;
+		boolean isInv = mode.invertColors();
+
+		for (int i = 0; i < nc; i++) {
+			ChannelDisplayInfo info = selectedChannels.get(i);
+			if (!(info instanceof DirectServerChannelInfo direct))
+				return false;
+			int c = direct.getChannel();
+			if (c < 0 || c >= db.getNumBanks())
+				return false;
+			chIdx[i] = c;
+			mins[i] = direct.getMinDisplay();
+			maxs[i] = direct.getMaxDisplay();
+			if (isGray) {
+				colors[i] = 0x00FFFFFF;
+			} else {
+				Integer col = direct.getColor();
+				int rgb = col == null ? 0x00FFFFFF : col;
+				if (isInv) {
+					int r = 255 - ColorTools.red(rgb);
+					int g = 255 - ColorTools.green(rgb);
+					int b = 255 - ColorTools.blue(rgb);
+					colors[i] = (r << 16) | (g << 8) | b;
+				} else {
+					colors[i] = rgb & 0x00FFFFFF;
+				}
+			}
+		}
+
+		int[] outPixels = outIntDb.getData();
+		if (outPixels.length < nPixels)
+			return false;
+
+		if (db instanceof java.awt.image.DataBufferFloat dbf) {
+			float[][] allBanks = dbf.getBankData();
+			float[][] sel = new float[nc][];
+			for (int i = 0; i < nc; i++) {
+				float[] bank = allBanks[chIdx[i]];
+				if (bank.length < nPixels) return false;
+				sel[i] = bank;
+			}
+			return qupath.lib.rust.RustCore.compositeF32(sel, nPixels, mins, maxs, colors, isInv, 1.0f, outPixels);
+		} else if (db instanceof java.awt.image.DataBufferUShort dbu) {
+			short[][] allBanks = dbu.getBankData();
+			short[][] sel = new short[nc][];
+			for (int i = 0; i < nc; i++) {
+				short[] bank = allBanks[chIdx[i]];
+				if (bank.length < nPixels) return false;
+				sel[i] = bank;
+			}
+			return qupath.lib.rust.RustCore.compositeU16(sel, nPixels, mins, maxs, colors, isInv, 1.0f, outPixels);
+		} else if (db instanceof java.awt.image.DataBufferByte dbb) {
+			byte[][] allBanks = dbb.getBankData();
+			byte[][] sel = new byte[nc][];
+			for (int i = 0; i < nc; i++) {
+				byte[] bank = allBanks[chIdx[i]];
+				if (bank.length < nPixels) return false;
+				sel[i] = bank;
+			}
+			return qupath.lib.rust.RustCore.compositeU8(sel, nPixels, mins, maxs, colors, isInv, 1.0f, outPixels);
+		}
+		return false;
 	}
 
 
@@ -793,12 +963,65 @@ public class ImageDisplay extends AbstractImageRenderer {
 	private Map<RegionRequest, BufferedImage> getImagesForHistogram(final ImageServer<BufferedImage> server) throws IOException {
 		if (server == null)
 			return Collections.emptyMap();
+		// Fast path: RustTiffImageServer computes all channel histograms natively in parallel without reading a full BufferedImage here!
+		if (server instanceof qupath.lib.rust.RustTiffImageServer rustServer) {
+			double downsample = server.getDownsampleForResolution(getPreferredHistogramPyramidLevel(server));
+			var request = RegionRequest.createInstance(server.getPath(), downsample, 0, 0, server.getWidth(), server.getHeight(),
+					server.nZSlices()/2, server.nTimepoints()/2);
+			var stats = rustServer.getOrComputeChannelStats(server.nZSlices()/2, server.nTimepoints()/2, getDefaultSaturationProportion());
+			if (stats != null && stats.size() == server.nChannels()) {
+				Map<RegionRequest, BufferedImage> map = new TreeMap<>(regionComparator);
+				map.put(request, new BufferedImage(1, 1, BufferedImage.TYPE_INT_RGB));
+				return map;
+			}
+		}
 		// Try to get the first image 'normally', so that if there is an exception it can be handled
 		Map<RegionRequest, BufferedImage> map = new TreeMap<>(regionComparator);
+		int z = server.nZSlices() / 2;
+		int t = server.nTimepoints() / 2;
+		int level = getPreferredHistogramPyramidLevel(server);
+		var levelInfo = server.getMetadata().getLevel(level);
+		long levelPixels = (long) levelInfo.getWidth() * levelInfo.getHeight();
+		long maxHeapMb = Runtime.getRuntime().maxMemory() / (1024L * 1024L);
+		long maxHistPixels = maxHeapMb <= 4200L ? 1_048_576L : 2_097_152L;
+
+		// Sparse mosaics (e.g. multi-tile training strips) often have only 1 pyramid level with tens of millions
+		// of pixels; reading the whole canvas allocates a multi-GB raster and OOMs on 8 GB PCs.
+		if (server instanceof qupath.lib.images.servers.SparseImageServer sparse && levelPixels > maxHistPixels) {
+			var samples = sparse.readHistogramSamples(z, t, maxHistPixels);
+			if (!samples.isEmpty()) {
+				map.putAll(samples);
+				return map;
+			}
+		}
+
+		// Any other huge single-level server (> 4M px at lowest resolution): sample evenly spaced single tiles
+		if (levelPixels > 4_000_000L) {
+			var levelTiles = server.getTileRequestManager().getTileRequestsForLevel(level).stream()
+					.filter(tr -> tr.getZ() == z && tr.getT() == t)
+					.toList();
+			if (levelTiles.size() > 1) {
+				long tilePixels = Math.max(1L, (long) levelTiles.getFirst().getTileWidth() * levelTiles.getFirst().getTileHeight());
+				int maxTiles = (int) Math.max(1L, Math.min(levelTiles.size(), Math.max(1L, maxHistPixels / tilePixels)));
+				for (int i = 0; i < maxTiles; i++) {
+					int idx = maxTiles == 1
+							? levelTiles.size() / 2
+							: (int) Math.round((double) i * (levelTiles.size() - 1) / (maxTiles - 1));
+					var tileReq = levelTiles.get(idx).getRegionRequest();
+					BufferedImage tileImg = server.readRegion(tileReq);
+					if (tileImg != null) {
+						map.put(tileReq, tileImg);
+					}
+				}
+				if (!map.isEmpty()) {
+					return map;
+				}
+			}
+		}
+
 		// Request the central slice at the preferred resolution
-		double downsample = server.getDownsampleForResolution(getPreferredHistogramPyramidLevel(server));
-		var request = RegionRequest.createInstance(server.getPath(), downsample, 0, 0, server.getWidth(), server.getHeight(),
-				server.nZSlices()/2, server.nTimepoints()/2);
+		double downsample = server.getDownsampleForResolution(level);
+		var request = RegionRequest.createInstance(server.getPath(), downsample, 0, 0, server.getWidth(), server.getHeight(), z, t);
 		map.put(request, server.readRegion(request));
 		// Before v0.6.0 we tried to read all z-slices and time points - but this could be much too expensive
 		// (and also require too much memory)

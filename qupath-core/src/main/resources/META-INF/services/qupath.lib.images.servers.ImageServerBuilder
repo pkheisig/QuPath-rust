@@ -1,1 +1,3 @@
+# Modified 2026 by Paul Heisig (QuPath-Rust unofficial fork): native Rust acceleration & performance optimizations.
+qupath.lib.rust.RustTiffServerBuilder
 qupath.lib.images.servers.JsonImageServerBuilder

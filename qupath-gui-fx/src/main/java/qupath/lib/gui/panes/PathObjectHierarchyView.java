@@ -19,7 +19,9 @@
  * You should have received a copy of the GNU General Public License 
  * along with QuPath.  If not, see <https://www.gnu.org/licenses/>.
  * #L%
- */
+  * 
+ * Modified 2026 by Paul Heisig (QuPath-Rust unofficial fork): native Rust acceleration & performance optimizations.
+*/
 
 package qupath.lib.gui.panes;
 
@@ -478,13 +480,15 @@ public class PathObjectHierarchyView implements ChangeListener<ImageData<Buffere
 			var value = getValue();
 			if (!childrenSet && children.isEmpty()) {
 				childrenSet = true;
-				var childArray = value.getChildObjectsAsArray();
+				boolean includeDetections = PathPrefs.detectionTreeDisplayModeProperty().get() != DetectionTreeDisplayModes.NONE;
+				var childArray = includeDetections
+						? value.getChildObjectsAsArray()
+						: value.getMaterializedChildObjectsAsArray();
 				if (childArray.length > 0) {
 					// We want annotations first, then TMA cores, then everything else
 					// We should sort the annotations, but not the rest (because TMA cores are already ordered, and detections may be numerous)
 					List<PathObject> sortable = new ArrayList<>();
 					List<PathObject> tmaCores = new ArrayList<>();
-					boolean includeDetections = PathPrefs.detectionTreeDisplayModeProperty().get() != DetectionTreeDisplayModes.NONE;
 					List<PathObject> others = new ArrayList<>();
 					for (var child : childArray) {
 						assert child != value;
@@ -522,7 +526,7 @@ public class PathObjectHierarchyView implements ChangeListener<ImageData<Buffere
 				else if (PathPrefs.detectionTreeDisplayModeProperty().get() != DetectionTreeDisplayModes.NONE) {
 					isLeaf = false;
 				} else {
-					isLeaf = Arrays.stream(pathObject.getChildObjectsAsArray()).allMatch(p -> p.isDetection());
+					isLeaf = Arrays.stream(pathObject.getMaterializedChildObjectsAsArray()).allMatch(p -> p.isDetection());
 				}
 //				isLeaf = !getValue().hasChildren() || getChildren().isEmpty();
 			}

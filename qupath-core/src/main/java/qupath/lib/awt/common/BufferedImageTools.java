@@ -19,7 +19,9 @@
  * You should have received a copy of the GNU General Public License 
  * along with QuPath.  If not, see <https://www.gnu.org/licenses/>.
  * #L%
- */
+  * 
+ * Modified 2026 by Paul Heisig (QuPath-Rust unofficial fork): native Rust acceleration & performance optimizations.
+*/
 
 package qupath.lib.awt.common;
 
@@ -225,9 +227,56 @@ public final class BufferedImageTools {
 	 * @return
 	 */
 	public static BufferedImage duplicate(BufferedImage img) {
+		var raster = img.getRaster();
+		var sm = raster.getSampleModel();
+		var db = raster.getDataBuffer();
+		// Fast path: clone primitive bank arrays directly via SIMD arraycopy instead of AWT pixel-by-pixel copyData
+		if (raster.getMinX() == 0 && raster.getMinY() == 0 && raster.getParent() == null
+				&& db.getOffset() == 0 && sm instanceof java.awt.image.BandedSampleModel) {
+			java.awt.image.DataBuffer copyDb = null;
+			if (db instanceof java.awt.image.DataBufferFloat dbf) {
+				float[][] src = dbf.getBankData();
+				float[][] dst = new float[src.length][];
+				for (int i = 0; i < src.length; i++) dst[i] = src[i].clone();
+				copyDb = new java.awt.image.DataBufferFloat(dst, dbf.getSize());
+			} else if (db instanceof java.awt.image.DataBufferUShort dbu) {
+				short[][] src = dbu.getBankData();
+				short[][] dst = new short[src.length][];
+				for (int i = 0; i < src.length; i++) dst[i] = src[i].clone();
+				copyDb = new java.awt.image.DataBufferUShort(dst, dbu.getSize());
+			} else if (db instanceof java.awt.image.DataBufferShort dbs) {
+				short[][] src = dbs.getBankData();
+				short[][] dst = new short[src.length][];
+				for (int i = 0; i < src.length; i++) dst[i] = src[i].clone();
+				copyDb = new java.awt.image.DataBufferShort(dst, dbs.getSize());
+			} else if (db instanceof java.awt.image.DataBufferByte dbb) {
+				byte[][] src = dbb.getBankData();
+				byte[][] dst = new byte[src.length][];
+				for (int i = 0; i < src.length; i++) dst[i] = src[i].clone();
+				copyDb = new java.awt.image.DataBufferByte(dst, dbb.getSize());
+			} else if (db instanceof java.awt.image.DataBufferInt dbi) {
+				int[][] src = dbi.getBankData();
+				int[][] dst = new int[src.length][];
+				for (int i = 0; i < src.length; i++) dst[i] = src[i].clone();
+				copyDb = new java.awt.image.DataBufferInt(dst, dbi.getSize());
+			} else if (db instanceof java.awt.image.DataBufferDouble dbd) {
+				double[][] src = dbd.getBankData();
+				double[][] dst = new double[src.length][];
+				for (int i = 0; i < src.length; i++) dst[i] = src[i].clone();
+				copyDb = new java.awt.image.DataBufferDouble(dst, dbd.getSize());
+			}
+			if (copyDb != null) {
+				var copyRaster = java.awt.image.Raster.createWritableRaster(sm, copyDb, null);
+				return new BufferedImage(
+						img.getColorModel(),
+						copyRaster,
+						img.isAlphaPremultiplied(),
+						extractProperties(img));
+			}
+		}
 		return new BufferedImage(
 				img.getColorModel(),
-				img.copyData(img.getRaster().createCompatibleWritableRaster()),
+				img.copyData(raster.createCompatibleWritableRaster()),
 				img.isAlphaPremultiplied(),
 				extractProperties(img));
 	}

@@ -1,72 +1,65 @@
-[![Image.sc forum](https://img.shields.io/badge/dynamic/json.svg?label=forum&url=https%3A%2F%2Fforum.image.sc%2Ftags%2Fqupath.json&query=%24.topic_list.tags.0.topic_count&colorB=brightgreen&suffix=%20topics&logo=data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAA4AAAAOCAYAAAAfSC3RAAABPklEQVR42m3SyyqFURTA8Y2BER0TDyExZ+aSPIKUlPIITFzKeQWXwhBlQrmFgUzMMFLKZeguBu5y+//17dP3nc5vuPdee6299gohUYYaDGOyyACq4JmQVoFujOMR77hNfOAGM+hBOQqB9TjHD36xhAa04RCuuXeKOvwHVWIKL9jCK2bRiV284QgL8MwEjAneeo9VNOEaBhzALGtoRy02cIcWhE34jj5YxgW+E5Z4iTPkMYpPLCNY3hdOYEfNbKYdmNngZ1jyEzw7h7AIb3fRTQ95OAZ6yQpGYHMMtOTgouktYwxuXsHgWLLl+4x++Kx1FJrjLTagA77bTPvYgw1rRqY56e+w7GNYsqX6JfPwi7aR+Y5SA+BXtKIRfkfJAYgj14tpOF6+I46c4/cAM3UhM3JxyKsxiOIhH0IO6SH/A1Kb1WBeUjbkAAAAAElFTkSuQmCC)](https://forum.image.sc/tag/qupath)
-[![Total downloads](https://img.shields.io/github/downloads/qupath/qupath/total?style=flat)](https://github.com/qupath/qupath/releases)
-[![Latest release downloads](https://img.shields.io/github/downloads/qupath/qupath/latest/total?style=flat)](https://github.com/qupath/qupath/releases/latest)
-[![Paper](https://zenodo.org/badge/DOI/10.1038/s41598-017-17204-5.svg)](https://doi.org/10.1038/s41598-017-17204-5)
-[![Twitter](https://img.shields.io/twitter/follow/qupath?style=flat)](http://twitter.com/qupath)
+# QuPath-Rust (Unofficial Fork of QuPath v0.7.0)
 
-# QuPath
+> **Unofficial fork & non-affiliation notice:** QuPath-Rust is an independent, unofficial fork of [QuPath](https://github.com/qupath/qupath) v0.7.0 maintained by Paul Heisig under the **GNU General Public License v3.0 (GPL-3.0-or-later)**. It is **not affiliated with, endorsed by, or supported by** Pete Bankhead, the QuPath development team, or the University of Edinburgh. Please report any bugs or issues with this fork in this repository rather than on upstream QuPath or the image.sc forum.
 
-**QuPath is open source software for bioimage analysis**.
+> **Research use only:** This software is intended strictly for **academic and research use only**. It is **not** intended for clinical, medical, or diagnostic use, and is provided **"AS IS" without warranty of any kind** under the terms of the [GNU GPL v3.0](LICENSE).
 
-Features include:
+---
 
-* Lots of tools to annotate and view images, including whole slide & microscopy images
-* Workflows for brightfield & fluorescence image analysis
-* New algorithms for common tasks, including cell segmentation, tissue microarray dearraying
-* Interactive machine learning for object & pixel classification
-* Customization, batch-processing & data interrogation by scripting
-* Easy integration with other tools, including ImageJ
+## What is QuPath-Rust?
 
-To **download QuPath**, go to the [Latest Releases](https://github.com/qupath/qupath/releases/latest) page.
+QuPath-Rust keeps the exact QuPath v0.7.0 desktop interface, menus, Groovy scripting API, extensions, and `.qpdata` / `.qpproj` / GeoJSON file formats unchanged while replacing key I/O, rendering, spatial indexing, and export bottlenecks underneath with a native Rust core (`qupath-rust-core`) bridged via Java 25's Panama Foreign Function & Memory (FFM) API.
 
-For **documentation**, see [https://qupath.readthedocs.io](https://qupath.readthedocs.io)
+Turn the Rust engine off at any time with `-Dqupath.rust=false` to fall back to stock QuPath behavior.
 
-For **help & support**, try [image.sc](https://forum.image.sc/tag/qupath) or the [links here](https://qupath.readthedocs.io/en/stable/docs/starting/help.html)
+### Summary of modifications vs. upstream QuPath v0.7.0
+- **Native Rust computational core (`qupath-rust-core`):** Parallel OME-TIFF / BigTIFF decoding (LZW, Deflate/zlib, JPEG), SIMD/Rayon multi-channel compositing, off-heap channel histograms, off-heap R*-tree spatial indexing, and direct overlay rasterization.
+- **Read-only local NVMe caching:** Decoded slide overviews (`.qpov`) and memory-mapped columnar object caches (`.qprust`, written via a 2-pass 4 MB streaming writer) are stored locally (`%LOCALAPPDATA%\QuPath-Rust\cache` on Windows, `~/Library/Caches/QuPath-Rust` on macOS) so shared network drives stay strictly read-only.
+- **Lazy off-heap cell hierarchy:** Large `.qpdata` slides keep cells mapped off-heap (~2 MB JVM heap while viewing and stepping) and materialize Java objects only on demand (edits, scripts, saves).
+- **Parallel export, tables & measurement maps:** Lock-free parallel TSV/GeoJSON serialization, shared measurement schemas, cached project-tree thumbnails, RAM-aware cache/export budgets (tested down to 8 GB RAM PCs), and bounded display histogram sampling for large sparse mosaics.
+- **In-app updater:** Optional toolbar Update button checking `version.json`, verifying SHA-256 checksums, prompting on unsaved changes, and atomically swapping the installation.
 
-To **build QuPath from source** see [here](https://qupath.readthedocs.io/en/stable/docs/reference/building.html).
+---
 
-**If you find QuPath useful in work that you publish, please [_cite the publication_](https://qupath.readthedocs.io/en/stable/docs/intro/citing.html)!**
+## Install (macOS Apple Silicon & Windows x64)
 
-*QuPath is an academic project intended for research use only.*
-*The software has been made freely available under the terms of the [GPLv3](https://github.com/qupath/qupath/blob/main/LICENSE) in the hope it is useful for this purpose, and to make analysis methods open and transparent.*
+Paste into R or RStudio (no admin rights or compilers required):
 
+```r
+source("https://qupath-rust.pkheisig.workers.dev/install.R")
+```
 
-## Development & support
+Installs to `~/Applications/QuPath-Rust.app` on Apple Silicon macOS and `%LOCALAPPDATA%\QuPath-Rust` on Windows x64.
 
-QuPath is being actively developed at the University of Edinburgh by:
+---
 
-* [Pete Bankhead](https://github.com/petebankhead) (creator)
-* [Fiona Inglis](https://github.com/finglis)
-* [Alan O'Callaghan](https://github.com/alanocallaghan)
-* [Léo Leplat](https://github.com/Rylern)
-* [Laura Nicolás-Sáenz](https://github.com/lauranicolass)
+## Building from source
 
-Past QuPath dev team members:
+Requirements: **JDK 25**, **Rust toolchain (2024 edition / cargo)**, and Gradle (via `./gradlew`).
 
-* Melvin Gelbard
-* Mahdi Lamb
+```bash
+# 1. Build the native Rust core library
+cd qupath-rust-core
+cargo build --release
+cd ..
 
-For all contributors, see [here](https://github.com/qupath/qupath/graphs/contributors).
+# 2. Compile and test Java modules
+./gradlew :qupath-core:jar :qupath-core-processing:jar :qupath-gui-fx:jar
 
-This work is made possible in part thanks to funding from:
+# Run Rust codec tests with the native library loaded (macOS example)
+JAVA_TOOL_OPTIONS="-Dqupath.rust.lib=$PWD/qupath-rust-core/target/release/libqupath_rust_core.dylib" \
+  ./gradlew :qupath-core:test --tests "qupath.lib.rust.*"
+```
 
-* [Wellcome Trust Technology Development Grant](https://wellcome.org/grant-funding/people-and-projects/grants-awarded/qupath-advanced-open-platform-next-generation) (2022-Present)
-* [CZI Essential Open Source Software for Science, Cycle 4](https://chanzuckerberg.com/eoss/proposals/qupath-boosting-bioimage-analysis-for-users-developers/) (2022-2025)
-* [CZI Essential Open Source Software for Science, Cycle 1](https://chanzuckerberg.com/eoss/proposals/qupath-open-source-bioimage-analysis-and-quantitative-pathology/) (2020-2022)
-* Wellcome Trust / University of Edinburgh Institutional Strategic Support Fund (ISSF3) (2019-2020)
+---
 
+## License, Attribution & Citation
 
-----
+QuPath-Rust is free software licensed under the **GNU General Public License v3.0 or later** ([LICENSE](LICENSE)), matching upstream QuPath. All newly added code in `qupath-rust-core` and `qupath.lib.rust.*` is licensed under `GPL-3.0-or-later`; all Rust dependencies in `qupath-rust-core/Cargo.lock` are GPL-3.0 compatible (MIT, Apache-2.0, BSD-2/3-Clause, Zlib, Unlicense, Unicode-3.0, LGPL-2.1-or-later).
 
-## Background
+All credit for QuPath belongs to **Pete Bankhead** and the **QuPath development team** at the University of Edinburgh (and originally Queen's University Belfast; versions up to v0.1.2 are copyright 2014–2016 The Queen's University of Belfast, Northern Ireland):
 
-QuPath was first designed, implemented and documented by Pete Bankhead while at Queen's University Belfast, with additional code and testing by Jose Fernandez.
-
-Versions up to v0.1.2 are copyright 2014-2016 The Queen's University of Belfast, Northern Ireland.
-These were written as part of projects that received funding from:
-
-* Invest Northern Ireland (RDO0712612)
-* Cancer Research UK Accelerator (C11512/A20256)
-
-
-![Image](https://raw.githubusercontent.com/wiki/qupath/qupath/images/qupath_demo.jpg)
+* Upstream QuPath repository: [https://github.com/qupath/qupath](https://github.com/qupath/qupath)
+* Documentation: [https://qupath.readthedocs.io](https://qupath.readthedocs.io)
+* If you use QuPath or QuPath-Rust in published research, **please cite the original QuPath paper**:
+  > Bankhead, P., Loughrey, M. B., Fernández, J. A., Dombrowski, Y., McArt, D. G., Dunne, P. D., McQuaid, S., Gray, R. T., Murray, L. J., Coleman, H. G., James, J. A., Salto-Tellez, M., & Hamilton, P. W. (2017). *QuPath: Open source software for digital pathology image analysis*. **Scientific Reports**, 7(1), 16878. https://doi.org/10.1038/s41598-017-17204-5

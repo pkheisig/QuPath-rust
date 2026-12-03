@@ -19,7 +19,9 @@
  * You should have received a copy of the GNU General Public License 
  * along with QuPath.  If not, see <https://www.gnu.org/licenses/>.
  * #L%
- */
+  * 
+ * Modified 2026 by Paul Heisig (QuPath-Rust unofficial fork): native Rust acceleration & performance optimizations.
+*/
 
 package qupath.lib.measurements;
 
@@ -51,5 +53,13 @@ public class MeasurementListFactory {
 		default:
 			return new DefaultMeasurementList(capacity);
 		}
+	}
+
+	/**
+	 * Create a pre-closed float measurement list directly from a shared name list and packed float values
+	 * without O(N^2) per-entry linear scans.
+	 */
+	public static MeasurementList createClosedFloatList(java.util.List<String> names, float[] values) {
+		return new NumericMeasurementList.FloatList(names, values);
 	}
 }

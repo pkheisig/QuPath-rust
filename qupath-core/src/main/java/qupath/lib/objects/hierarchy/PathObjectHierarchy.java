@@ -19,7 +19,9 @@
  * You should have received a copy of the GNU General Public License 
  * along with QuPath.  If not, see <https://www.gnu.org/licenses/>.
  * #L%
- */
+  * 
+ * Modified 2026 by Paul Heisig (QuPath-Rust unofficial fork): native Rust acceleration & performance optimizations.
+*/
 
 package qupath.lib.objects.hierarchy;
 
@@ -96,11 +98,52 @@ public final class PathObjectHierarchy implements Serializable {
 
 	private transient AtomicLong eventCount = new AtomicLong();
 
+	private transient volatile qupath.lib.rust.RustLazyHierarchyBacking lazyRustBacking = null;
+
 	/**
 	 * Default constructor, creates an empty hierarchy.
 	 */
 	public PathObjectHierarchy() {
 		super();
+	}
+
+	/**
+	 * Attach a pre-indexed memory-mapped Rust columnar store directly to this hierarchy's spatial cache,
+	 * avoiding any initial Quadtree or R-tree rebuild when loading from a {@code .qprust} sidecar.
+	 */
+	public void attachRustStore(Object keepAlive, long storeHandle, PathObject[] objects) {
+		tileCache.attachRustStore(keepAlive, storeHandle, objects);
+	}
+
+	public void attachRustStoreSparse(Object keepAlive, long storeHandle, Map<Integer, PathObject> sparseObjects) {
+		tileCache.attachRustStoreSparse(keepAlive, storeHandle, sparseObjects);
+	}
+
+	/**
+	 * Attach a lazy zero-copy Rust detection backing (detections remain off-heap until first Java access).
+	 */
+	public void attachLazyRustBacking(qupath.lib.rust.RustLazyHierarchyBacking backing) {
+		this.lazyRustBacking = backing;
+	}
+
+	public qupath.lib.rust.RustLazyHierarchyBacking getLazyRustBacking() {
+		qupath.lib.rust.RustLazyHierarchyBacking b = this.lazyRustBacking;
+		return (b != null && !b.isMaterialized()) ? b : null;
+	}
+
+	public void clearLazyRustBacking() {
+		this.lazyRustBacking = null;
+	}
+
+	/**
+	 * Ensure all lazy Rust-backed detections are materialized as Java {@link PathObject}s.
+	 * Fast O(1) volatile null check when already materialized.
+	 */
+	public void ensureMaterialized() {
+		qupath.lib.rust.RustLazyHierarchyBacking b = this.lazyRustBacking;
+		if (b != null && !b.isMaterialized()) {
+			b.materializeInto(this);
+		}
 	}
 
 	
@@ -290,9 +333,14 @@ public final class PathObjectHierarchy implements Serializable {
 		var region = ImageRegion.createInstance(pathObject.getROI());
 		Collection<PathObject> tempSet = new HashSet<>();
 		tempSet.add(getRootObject());
-		tileCache.getObjectsForRegion(PathAnnotationObject.class, region, tempSet, true);
-		if (tmaGrid != null)
-			tileCache.getObjectsForRegion(TMACoreObject.class, region, tempSet, true);
+		if (tileCache.isActive()) {
+			tileCache.getObjectsForRegion(PathAnnotationObject.class, region, tempSet, true);
+			if (tmaGrid != null)
+				tileCache.getObjectsForRegion(TMACoreObject.class, region, tempSet, true);
+		} else {
+			// Avoid triggering a full 1.4M-object R*-tree rebuild just to locate a handful of annotations/TMA cores!
+			collectNonDetectionParentsIntersecting(getRootObject(), region, tempSet);
+		}
 		
 		if (pathObjectParent != null) {
 			tempSet.removeIf(p -> p != pathObjectParent && !PathObjectTools.isAncestor(p, pathObjectParent));
@@ -560,6 +608,7 @@ public final class PathObjectHierarchy implements Serializable {
 	 * Remove all objects from the hierarchy.
 	 */
 	public synchronized void clearAll() {
+		clearLazyRustBacking();
 		getRootObject().clearChildObjects();
 		tmaGrid = null;
 		fireHierarchyChangedEvent(getRootObject());
@@ -725,6 +774,9 @@ public final class PathObjectHierarchy implements Serializable {
 	public synchronized void setHierarchy(PathObjectHierarchy hierarchy) {
 		if (this == hierarchy)
 			return;
+		if (hierarchy != null)
+			hierarchy.ensureMaterialized();
+		clearLazyRustBacking();
 		rootObject = hierarchy.getRootObject();
 		tmaGrid = hierarchy.tmaGrid;
 		fireHierarchyChangedEvent(rootObject);
@@ -753,7 +805,14 @@ public final class PathObjectHierarchy implements Serializable {
 		if (roi.isEmpty() || !roi.isArea())
 			return Collections.emptyList();
 
-		Collection<PathObject> pathObjects = tileCache.getObjectsForRegion(cls, ImageRegion.createInstance(roi), new HashSet<>(), true);
+		if (roi instanceof qupath.lib.roi.PolygonROI poly) {
+			List<PathObject> fast = tileCache.getDetectionsForPolygonFast(cls, poly, true);
+			if (fast != null)
+				return fast;
+		}
+
+		Collection<PathObject> target = tileCache.hasRustTree() ? new ArrayList<>(1024) : new HashSet<>();
+		Collection<PathObject> pathObjects = tileCache.getObjectsForRegion(cls, ImageRegion.createInstance(roi), target, true);
 		return filterObjectsForROI(roi, pathObjects);
 	}
 
@@ -848,19 +907,101 @@ public final class PathObjectHierarchy implements Serializable {
 	Collection<PathObject> filterObjectsForROI(ROI roi, Collection<PathObject> pathObjects) {
 		if (pathObjects.isEmpty() || !roi.isArea() || roi.isEmpty())
 			return Collections.emptyList();
+
+		// Fast path: Rust parallel Rayon point-in-polygon for large detection batches against PolygonROI
+		if (qupath.lib.rust.RustCore.isAvailable()
+				&& roi instanceof qupath.lib.roi.PolygonROI poly
+				&& pathObjects.size() >= 500) {
+			List<PathObject> detections = new ArrayList<>(pathObjects.size());
+			List<PathObject> nonDetections = new ArrayList<>();
+			for (PathObject child : pathObjects) {
+				if (!sameZT(roi, child.getROI()))
+					continue;
+				if (child.isDetection())
+					detections.add(child);
+				else
+					nonDetections.add(child);
+			}
+			int nDet = detections.size();
+			if (nDet >= 500) {
+				int nv = poly.getNumPoints();
+				float[] polyVerts = new float[nv * 2];
+				poly.copyCoordinatesInterleaved(polyVerts, 0);
+				float[] polyBounds = new float[] {
+						(float) poly.getBoundsX(),
+						(float) poly.getBoundsY(),
+						(float) (poly.getBoundsX() + poly.getBoundsWidth()),
+						(float) (poly.getBoundsY() + poly.getBoundsHeight())
+				};
+				float[] pts = new float[nDet * 2];
+				for (int i = 0; i < nDet; i++) {
+					ROI r = detections.get(i).getROI();
+					pts[i * 2] = (float) r.getCentroidX();
+					pts[i * 2 + 1] = (float) r.getCentroidY();
+				}
+				int[] assigned = qupath.lib.rust.RustCore.assignParentsBatch(
+						polyBounds, new int[] { 0 }, new int[] { nv * 2 }, polyVerts, pts);
+				if (assigned != null && assigned.length == nDet) {
+					List<PathObject> result = new ArrayList<>(nDet / 2 + nonDetections.size());
+					for (int i = 0; i < nDet; i++) {
+						if (assigned[i] == 0)
+							result.add(detections.get(i));
+					}
+					if (!nonDetections.isEmpty()) {
+						var relate = tileCache.getRoiRelate(roi);
+						for (PathObject nd : nonDetections) {
+							if (relate.coversWithTolerance(nd.getROI()))
+								result.add(nd);
+						}
+					}
+					return result;
+				}
+			}
+		}
 		
+		// Fast parallel axis-aligned RectangleROI containment for detections (eliminates 1.4M JTS point-in-polygon calls!)
+		if (roi instanceof qupath.lib.roi.RectangleROI rect && pathObjects.size() >= 500) {
+			final double rx0 = rect.getBoundsX();
+			final double ry0 = rect.getBoundsY();
+			final double rx1 = rx0 + rect.getBoundsWidth();
+			final double ry1 = ry0 + rect.getBoundsHeight();
+			final int rz = rect.getZ();
+			final int rt = rect.getT();
+			var relate = tileCache.getRoiRelate(roi);
+			return pathObjects.parallelStream().filter(child -> {
+				ROI cr = child.getROI();
+				if (cr == null || cr.getZ() != rz || cr.getT() != rt)
+					return false;
+				if (child.isDetection()) {
+					double cx = cr.getCentroidX();
+					double cy = cr.getCentroidY();
+					return cx >= rx0 && cx <= rx1 && cy >= ry0 && cy <= ry1;
+				}
+				return relate.coversWithTolerance(cr);
+			}).collect(Collectors.toCollection(ArrayList::new));
+		}
+
 		// Note: JTS 1.17.0 does not support parallel requests, see https://github.com/locationtech/jts/issues/571
 		// A change in getLocator() overcomes this - but watch out for future problems
+		final double bx0 = roi.getBoundsX();
+		final double by0 = roi.getBoundsY();
+		final double bx1 = bx0 + roi.getBoundsWidth();
+		final double by1 = by0 + roi.getBoundsHeight();
 		var relate = tileCache.getRoiRelate(roi);
 		return pathObjects.parallelStream().filter(child -> {
+			ROI cr = child.getROI();
 			// Test plane first
-			if (!sameZT(roi, child.getROI()))
+			if (cr == null || !sameZT(roi, cr))
 				return false;
 
-			if (child.isDetection())
-				return relate.containsCentroid(child.getROI());
-			else {
-				return relate.coversWithTolerance(child.getROI());
+			if (child.isDetection()) {
+				double cx = cr.getCentroidX();
+				double cy = cr.getCentroidY();
+				if (cx < bx0 || cx > bx1 || cy < by0 || cy > by1)
+					return false;
+				return relate.containsCentroid(cr);
+			} else {
+				return relate.coversWithTolerance(cr);
 			}
 		}).collect(Collectors.toCollection(ArrayList::new));
 	}
@@ -872,6 +1013,26 @@ public final class PathObjectHierarchy implements Serializable {
 	 * @param roi2
 	 * @return
 	 */
+	private static void collectNonDetectionParentsIntersecting(PathObject parent, ImageRegion region, Collection<PathObject> out) {
+		if (parent == null || !parent.hasChildObjects())
+			return;
+		for (PathObject child : parent.getMaterializedChildObjectsAsArray()) {
+			if (child.isDetection())
+				continue;
+			ROI r = child.getROI();
+			if (r != null && r.getZ() == region.getZ() && r.getT() == region.getT()
+					&& r.getBoundsX() <= region.getMaxX()
+					&& (r.getBoundsX() + r.getBoundsWidth()) >= region.getMinX()
+					&& r.getBoundsY() <= region.getMaxY()
+					&& (r.getBoundsY() + r.getBoundsHeight()) >= region.getMinY()) {
+				out.add(child);
+			}
+			if (child.hasChildObjects()) {
+				collectNonDetectionParentsIntersecting(child, region, out);
+			}
+		}
+	}
+
 	private static boolean sameZT(ROI roi1, ROI roi2) {
 		return roi1.getZ() == roi2.getZ() && roi1.getT() == roi2.getT();
 	}

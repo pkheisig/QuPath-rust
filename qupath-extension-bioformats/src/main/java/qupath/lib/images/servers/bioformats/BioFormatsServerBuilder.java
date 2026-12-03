@@ -19,7 +19,9 @@
  * You should have received a copy of the GNU General Public License
  * along with QuPath.  If not, see <https://www.gnu.org/licenses/>.
  * #L%
- */
+  * 
+ * Modified 2026 by Paul Heisig (QuPath-Rust unofficial fork): native Rust acceleration & performance optimizations.
+*/
 
 package qupath.lib.images.servers.bioformats;
 
@@ -51,6 +53,14 @@ public class BioFormatsServerBuilder implements ImageServerBuilder<BufferedImage
 
     @Override
     public ImageServer<BufferedImage> buildServer(URI uri, String...args) {
+        try {
+            var rustServer = qupath.lib.rust.RustTiffImageServer.tryOpen(uri, args);
+            if (rustServer != null) {
+                return rustServer;
+            }
+        } catch (Throwable t) {
+            logger.debug("Rust TIFF fast path declined {}: {}", uri, t.getMessage());
+        }
         try {
             return new BioFormatsImageServer(uri, args);
         } catch (Exception e) {

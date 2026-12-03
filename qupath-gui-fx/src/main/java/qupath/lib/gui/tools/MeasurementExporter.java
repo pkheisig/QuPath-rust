@@ -17,7 +17,9 @@
  * You should have received a copy of the GNU General Public License 
  * along with QuPath.  If not, see <https://www.gnu.org/licenses/>.
  * #L%
- */
+  * 
+ * Modified 2026 by Paul Heisig (QuPath-Rust unofficial fork): native Rust acceleration & performance optimizations.
+*/
 
 package qupath.lib.gui.tools;
 
@@ -429,7 +431,9 @@ public class MeasurementExporter {
 		long startTime = System.currentTimeMillis();
 		var thread = Thread.currentThread();
 
-		try (TableWriter<PathObject> writer = createWriter(stream, separator)) {
+		// Cache single-entry table from column discovery so single-image export never loads a 2 GB slide twice!
+		Map<ProjectImageEntry<?>, PathTableData<PathObject>> preloadedTables = new java.util.HashMap<>();
+		try (TableWriter<PathObject> writer = createWriter(stream, separator, preloadedTables)) {
 			writer.writeHeader();
 			for (var entry : imageList) {
 				checkInterrupted(thread);
@@ -437,19 +441,27 @@ public class MeasurementExporter {
 				String message = entry.getImageName();
 				monitor.accept(message, (++currentWork) / totalWork);
 
-				var table = loadTable(entry, type, filter, includeProjectMetadata);
+				var table = preloadedTables.remove(entry);
+				if (table == null) {
+					table = loadTable(entry, type, filter, includeProjectMetadata);
+				}
 				var items = table.getItems();
-				double i = 0;
-				for (var item : items) {
-					checkInterrupted(thread);
-					writer.writeRow(table, item);
+				if (writer instanceof TextTableWriter<PathObject> textWriter && items.size() >= 1024) {
+					final double workBase = currentWork;
+					textWriter.writeRowsParallel(table, items, thread, done ->
+							monitor.accept(message, (workBase + done / (double) (items.size() + 1)) / totalWork));
+				} else {
+					double i = 0;
+					for (var item : items) {
+						checkInterrupted(thread);
+						writer.writeRow(table, item);
 
-					// Increment proportionately during long exports
-					if ((++i) % 1000 == 0) {
-						monitor.accept(message, (currentWork + i / (items.size() + 1)) / totalWork);
+						// Increment proportionately during long exports
+						if ((++i) % 1000 == 0) {
+							monitor.accept(message, (currentWork + i / (items.size() + 1)) / totalWork);
+						}
 					}
 				}
-
 			}
 		} catch (Exception e) {
 			throw new IOException("Error exporting measurements", e);
@@ -470,8 +482,9 @@ public class MeasurementExporter {
 	}
 
 
-	private TableWriter<PathObject> createWriter(OutputStream stream, String separator) {
-		var columns = getColumnNames(imageList, type, filter, createColumnPredicate(), includeProjectMetadata);
+	private TableWriter<PathObject> createWriter(
+			OutputStream stream, String separator, Map<ProjectImageEntry<?>, PathTableData<PathObject>> preloadedTables) {
+		var columns = getColumnNames(imageList, type, filter, createColumnPredicate(), includeProjectMetadata, preloadedTables);
 		return new TextTableWriter<>(stream, columns, separator, nDecimalPlaces);
 	}
 
@@ -487,12 +500,17 @@ public class MeasurementExporter {
 											   Class<? extends PathObject> type,
 											   Predicate<PathObject> filter,
 											   Predicate<String> columnPredicate,
-											   boolean includeProjectMetadata) {
+											   boolean includeProjectMetadata,
+											   Map<ProjectImageEntry<?>, PathTableData<PathObject>> preloadedTables) {
 		var headerSet = new LinkedHashSet<String>();
+		boolean cacheSingle = preloadedTables != null && imageEntries.size() == 1;
 		for (var entry: imageEntries) {
 			try {
 				var tableModel = loadTable(entry, type, filter, includeProjectMetadata);
 				tableModel.getAllNames().stream().filter(columnPredicate).forEach(headerSet::add);
+				if (cacheSingle) {
+					preloadedTables.put(entry, tableModel);
+				}
 			} catch (IOException e) {
 				logger.error("Error loading load {}: {}", entry.getImageName(), e.getMessage(), e);
 			}
@@ -598,12 +616,69 @@ public class MeasurementExporter {
 		private final boolean isTabDelimited;
 
 		private TextTableWriter(OutputStream stream, Collection<String> columns, String separator, int nDecimalPlaces) {
-			this.writer = new BufferedWriter(new OutputStreamWriter(stream, StandardCharsets.UTF_8));
+			this.writer = new BufferedWriter(new OutputStreamWriter(stream, StandardCharsets.UTF_8), 262144);
 			this.columns = List.copyOf(columns);
 			this.nColumns = columns.size();
 			this.separator = separator;
 			this.nDecimalPlaces = nDecimalPlaces;
 			this.isTabDelimited = "\t".endsWith(separator);
+		}
+
+		void writeRowsParallel(
+				PathTableData<T> table,
+				List<T> items,
+				Thread ownerThread,
+				java.util.function.IntConsumer progressCallback) throws IOException, InterruptedException {
+			int n = items.size();
+			long maxHeapMb = Runtime.getRuntime().maxMemory() / (1024L * 1024L);
+			int procs = Runtime.getRuntime().availableProcessors();
+			int chunkSize;
+			int wave;
+			if (maxHeapMb <= 4200L) {
+				chunkSize = 512;
+				wave = Math.max(2, Math.min(6, procs));
+			} else if (maxHeapMb <= 8400L) {
+				chunkSize = 1024;
+				wave = Math.max(4, Math.min(12, procs));
+			} else {
+				chunkSize = 2048;
+				wave = Math.max(8, procs * 2);
+			}
+			int nChunks = (n + chunkSize - 1) / chunkSize;
+			String lineSep = System.lineSeparator();
+			String[] colArr = columns.toArray(String[]::new);
+			for (int startChunk = 0; startChunk < nChunks; startChunk += wave) {
+				checkInterrupted(ownerThread);
+				final int baseChunk = startChunk;
+				int endChunk = Math.min(nChunks, baseChunk + wave);
+				String[] formatted = new String[endChunk - baseChunk];
+				java.util.stream.IntStream.range(baseChunk, endChunk).parallel().forEach(ci -> {
+					int from = ci * chunkSize;
+					int to = Math.min(n, from + chunkSize);
+					StringBuilder sb = new StringBuilder((to - from) * Math.max(64, nColumns * 10));
+					for (int r = from; r < to; r++) {
+						T obj = items.get(r);
+						for (int c = 0; c < nColumns; c++) {
+							String val = cleanValue(table.getStringValue(obj, colArr[c], nDecimalPlaces));
+							if (!val.isEmpty()) {
+								sb.append(val);
+							}
+							if (c < nColumns - 1) {
+								sb.append(separator);
+							}
+						}
+						sb.append(lineSep);
+					}
+					formatted[ci - baseChunk] = sb.toString();
+				});
+				for (int i = 0; i < formatted.length; i++) {
+					writer.write(formatted[i]);
+					formatted[i] = null;
+				}
+				if (progressCallback != null) {
+					progressCallback.accept(Math.min(n, endChunk * chunkSize));
+				}
+			}
 		}
 
 		@Override

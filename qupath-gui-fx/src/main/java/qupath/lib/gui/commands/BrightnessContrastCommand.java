@@ -19,7 +19,9 @@
  * You should have received a copy of the GNU General Public License 
  * along with QuPath.  If not, see <https://www.gnu.org/licenses/>.
  * #L%
- */
+  * 
+ * Modified 2026 by Paul Heisig (QuPath-Rust unofficial fork): native Rust acceleration & performance optimizations.
+*/
 
 package qupath.lib.gui.commands;
 
@@ -141,10 +143,12 @@ public class BrightnessContrastCommand implements Runnable {
 
 		table.disableToggleMenuItemsProperty().bind(showGrayscale);
 
-		currentChannelProperty.addListener((v, o, n) -> chartPane.updateHistogram(imageDisplayProperty.get(), n));
-		chartPane.updateHistogram(imageDisplayProperty.get(), currentChannelProperty.get());
-
 		dialog = createDialog();
+
+		currentChannelProperty.addListener((v, o, n) -> {
+			if (dialog.isShowing())
+				chartPane.updateHistogram(imageDisplayProperty.get(), n);
+		});
 
 		qupath.getDefaultDragDropListener().addJsonDropHandler(this::handleDisplaySettingsDrop);
 	}
@@ -177,7 +181,7 @@ public class BrightnessContrastCommand implements Runnable {
 	public void run() {
 		if (!dialog.isShowing()) {
 			dialog.show();
-			chartPane.updateHistogram(imageDisplayProperty.get(), currentChannelProperty.get());
+			Platform.runLater(() -> chartPane.updateHistogram(imageDisplayProperty.get(), currentChannelProperty.get()));
 		}
 		if (table.getSelectionModel().isEmpty()) {
 			var channel = currentChannelProperty.get();
@@ -541,7 +545,9 @@ public class BrightnessContrastCommand implements Runnable {
 			newValue.addPropertyChangeListener(imageDataPropertyChangeListener);
 
 		updateSliders();
-		Platform.runLater(() -> chartPane.updateHistogram(imageDisplayProperty.get(), currentChannelProperty.get()));
+		if (dialog != null && dialog.isShowing()) {
+			Platform.runLater(() -> chartPane.updateHistogram(imageDisplayProperty.get(), currentChannelProperty.get()));
+		}
 	}
 
 

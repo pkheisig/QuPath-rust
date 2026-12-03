@@ -19,7 +19,9 @@
  * You should have received a copy of the GNU General Public License 
  * along with QuPath.  If not, see <https://www.gnu.org/licenses/>.
  * #L%
- */
+  * 
+ * Modified 2026 by Paul Heisig (QuPath-Rust unofficial fork): native Rust acceleration & performance optimizations.
+*/
 
 package qupath.lib.gui.images.servers;
 
@@ -113,7 +115,7 @@ public class PathHierarchyImageServer extends AbstractTileableImageServer implem
 		do {
 			levelBuilder.addLevelByDownsample(nextDownsample);
 			nextDownsample *= 4.0;
-		} while ((minDim / nextDownsample) >= 2048);
+		} while ((minDim / nextDownsample) >= 512);
 		
 //		String path = getPath();
 //		cache.entrySet().removeIf(r -> path.equals(r.getKey().getPath()));
@@ -220,7 +222,67 @@ public class PathHierarchyImageServer extends AbstractTileableImageServer implem
 				subdivision = hierarchy.getDetectionSubdivision(tileRequest.getImagePlane());
 		}
 
-		List<PathObject> pathObjects = new ArrayList<>(getObjectsToPaint(request));
+		// Zero-copy fast path: rasterize visible detections directly from mmap'd .qprust store without
+		// materializing a single Java PathCellObject!
+		var lazy = hierarchy.getLazyRustBacking();
+		if (lazy != null
+				&& !options.getShowConnections()
+				&& options.getMeasurementMapper() == null
+				&& options.getShowObjectPredicate() == null
+				&& options.getDetectionDisplayMode() != qupath.lib.gui.viewer.OverlayOptions.DetectionDisplayMode.CENTROIDS) {
+			double downsampleFactor = request.getDownsample();
+			int width = tileRequest.getTileWidth();
+			int height = tileRequest.getTileHeight();
+			BufferedImage img = createDefaultRGBImage(width, height);
+			var db = img.getRaster().getDataBuffer();
+			if (db instanceof java.awt.image.DataBufferInt dbi) {
+				boolean showBoundaries = options.getShowCellBoundaries();
+				boolean showNuclei = options.getShowCellNuclei();
+				boolean fill = options.getFillDetections();
+				int flags = (fill ? 1 : 0) | 2 | (showBoundaries ? 4 : 0) | (showNuclei ? 8 : 0);
+				if (options.isPathClassHidden(null)) {
+					flags |= 16;
+				}
+				int fillAlpha = fill ? 96 : 0;
+				int defaultColor = qupath.lib.gui.prefs.PathPrefs.colorDefaultObjectsProperty().getValue();
+				int tileColor = qupath.lib.gui.prefs.PathPrefs.colorTileProperty().getValue();
+				var classTable = lazy.getClassTable();
+				int nc = classTable == null ? 0 : classTable.length;
+				int[] classColors = new int[nc];
+				byte[] classHidden = new byte[nc];
+				for (int i = 0; i < nc; i++) {
+					var pc = classTable[i];
+					if (pc != null) {
+						Integer col = pc.getColor();
+						classColors[i] = col != null ? col : 0;
+						classHidden[i] = options.isPathClassHidden(pc) ? (byte) 1 : (byte) 0;
+					}
+				}
+				int drawn = lazy.rasterizeTile(
+						width, height,
+						(float) request.getX(), (float) request.getY(), (float) downsampleFactor,
+						request.getZ(), request.getT(),
+						flags, fillAlpha, defaultColor, tileColor,
+						classColors, classHidden, dbi.getData());
+				if (drawn == 0) {
+					return null;
+				}
+				if (drawn > 0) {
+					return img;
+				}
+				// drawn < 0 (e.g. -9 for WKB detection ROI) -> seamlessly materialize and fall through
+				hierarchy.ensureMaterialized();
+			}
+		}
+
+		List<PathObject> pathObjects;
+		if (qupath.lib.rust.RustCore.isAvailable()) {
+			ArrayList<PathObject> list = new ArrayList<>(512);
+			hierarchy.getAllDetectionsForRegion(request, list);
+			pathObjects = list;
+		} else {
+			pathObjects = new ArrayList<>(getObjectsToPaint(request));
+		}
 		if (pathObjects.isEmpty()) {
 			// We can only return null if no connections - otherwise we might still need to draw something
 			if (!options.getShowConnections()) {
@@ -230,23 +292,46 @@ public class PathHierarchyImageServer extends AbstractTileableImageServer implem
 				return null;
 		}
 		
-		// Because levels *can* change, we need to extract them first to avoid breaking the contract for comparable 
-		// in a multithreaded environment
-		var levels = pathObjects.stream().collect(Collectors.toMap(p -> p, p -> p.getLevel()));
-		// This had (rare) problems of breaking the contract for comparators
-//		var comparator = DefaultPathObjectComparator.getInstance().thenComparingInt(p -> levels.get(p));
-		
-		Comparator<PathObject> comparator = Comparator.comparingInt((PathObject p) -> levels.get(p))
-				.thenComparing(p -> p.getID());
-		
-		Collections.sort(pathObjects, comparator);
-//		Collections.sort(pathObjects, new HierarchyOverlay.DetectionComparator());
-		
-		
 		double downsampleFactor = request.getDownsample();
 		int width = tileRequest.getTileWidth();
 		int height = tileRequest.getTileHeight();
 		BufferedImage img = createDefaultRGBImage(width, height);
+
+		boolean canRustRasterize = qupath.lib.rust.RustCore.isAvailable()
+				&& !options.getShowConnections()
+				&& options.getMeasurementMapper() == null
+				&& options.getShowObjectPredicate() == null
+				&& options.getDetectionDisplayMode() != qupath.lib.gui.viewer.OverlayOptions.DetectionDisplayMode.CENTROIDS
+				&& pathObjects.size() >= 64;
+
+		if (canRustRasterize) {
+			// Check if all objects share one hierarchy level (typical for detections/cells); only sort if multi-level
+			int firstLevel = pathObjects.get(0).getLevel();
+			boolean multiLevel = false;
+			for (int i = 1; i < pathObjects.size(); i++) {
+				if (pathObjects.get(i).getLevel() != firstLevel) {
+					multiLevel = true;
+					break;
+				}
+			}
+			if (multiLevel) {
+				var levels = pathObjects.stream().collect(Collectors.toMap(p -> p, p -> p.getLevel()));
+				Comparator<PathObject> comparator = Comparator.comparingInt((PathObject p) -> levels.get(p))
+						.thenComparing(p -> p.getID());
+				Collections.sort(pathObjects, comparator);
+			}
+			if (tryRustRasterizeTile(img, pathObjects, request, downsampleFactor)) {
+				return img;
+			}
+		} else {
+			// Because levels *can* change, we need to extract them first to avoid breaking the contract for comparable
+			// in a multithreaded environment
+			var levels = pathObjects.stream().collect(Collectors.toMap(p -> p, p -> p.getLevel()));
+			Comparator<PathObject> comparator = Comparator.comparingInt((PathObject p) -> levels.get(p))
+					.thenComparing(p -> p.getID());
+			Collections.sort(pathObjects, comparator);
+		}
+
 		Graphics2D g2d = img.createGraphics();
 		g2d.setClip(0, 0, width, height);
 //		g2d.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
@@ -282,6 +367,191 @@ public class PathHierarchyImageServer extends AbstractTileableImageServer implem
 		}
 		g2d.dispose();
 		return img;
+	}
+
+	private boolean tryRustRasterizeTile(
+			BufferedImage img, List<PathObject> pathObjects, RegionRequest request, double downsampleFactor) {
+		var db = img.getRaster().getDataBuffer();
+		if (!(db instanceof java.awt.image.DataBufferInt dbi))
+			return false;
+		boolean showBoundaries = options.getShowCellBoundaries();
+		boolean showNuclei = options.getShowCellNuclei();
+		boolean fill = options.getFillDetections();
+		int mode = (fill ? 1 : 0) | 2; // fill + stroke
+		int fillAlpha = fill ? 96 : 0;
+
+		boolean fastSmallBox = downsampleFactor >= 6.0;
+		double invDs = 1.0 / downsampleFactor;
+		double originX = request.getX();
+		double originY = request.getY();
+		int tileW = img.getWidth();
+		int tileH = img.getHeight();
+		int[] pixels = dbi.getData();
+
+		int[] offsets = null;
+		int[] lens = null;
+		int[] colors = null;
+		float[] verts = null;
+		int pCount = 0;
+		int vCount = 0;
+
+		int defaultColor = qupath.lib.gui.prefs.PathPrefs.colorDefaultObjectsProperty().getValue();
+		int tileColor = qupath.lib.gui.prefs.PathPrefs.colorTileProperty().getValue();
+		int tmaColor = qupath.lib.gui.prefs.PathPrefs.colorTMAProperty().getValue();
+		List<PathObject> fallbackObjs = null;
+
+		for (PathObject obj : pathObjects) {
+			if (options.isHidden(obj))
+				continue;
+			Integer cObj = obj.getColor();
+			if (cObj == null) {
+				var pc = obj.getPathClass();
+				if (pc != null)
+					cObj = pc.getColor();
+			}
+			int rgb = cObj != null ? cObj
+					: (obj instanceof qupath.lib.objects.PathTileObject ? tileColor
+					: (obj instanceof qupath.lib.objects.TMACoreObject ? tmaColor : defaultColor));
+			int argb = (rgb & 0x00FFFFFF) | 0xFF000000;
+
+			if (fastSmallBox) {
+				var primaryRoi = (obj instanceof qupath.lib.objects.PathCellObject cell)
+						? (showBoundaries ? cell.getROI() : (showNuclei && cell.hasNucleus() ? cell.getNucleusROI() : null))
+						: obj.getROI();
+				if (primaryRoi != null
+						&& primaryRoi.getBoundsWidth() * invDs <= 3.5
+						&& primaryRoi.getBoundsHeight() * invDs <= 3.5) {
+					int x0 = Math.max(0, (int) Math.floor((primaryRoi.getBoundsX() - originX) * invDs));
+					int y0 = Math.max(0, (int) Math.floor((primaryRoi.getBoundsY() - originY) * invDs));
+					int x1 = Math.min(tileW - 1, (int) Math.floor((primaryRoi.getBoundsX() + primaryRoi.getBoundsWidth() - originX) * invDs));
+					int y1 = Math.min(tileH - 1, (int) Math.floor((primaryRoi.getBoundsY() + primaryRoi.getBoundsHeight() - originY) * invDs));
+					if (x0 <= x1 && y0 <= y1) {
+						int fillArgb = (rgb & 0x00FFFFFF) | (fillAlpha << 24);
+						for (int py = y0; py <= y1; py++) {
+							int rowOff = py * tileW;
+							boolean yEdge = (py == y0 || py == y1);
+							for (int px = x0; px <= x1; px++) {
+								if (yEdge || px == x0 || px == x1) {
+									pixels[rowOff + px] = argb;
+								} else if (fill) {
+									pixels[rowOff + px] = fillArgb;
+								}
+							}
+						}
+					}
+					continue;
+				}
+			}
+
+			if (offsets == null) {
+				int estPolys = Math.max(64, fastSmallBox ? 64 : pathObjects.size() * (showBoundaries && showNuclei ? 2 : 1));
+				offsets = new int[estPolys];
+				lens = new int[estPolys];
+				colors = new int[estPolys];
+				verts = new float[Math.max(1024, estPolys * 24)];
+			}
+			if (obj instanceof qupath.lib.objects.PathCellObject cell) {
+				boolean fallbackCell = false;
+				if (showBoundaries) {
+					var r = cell.getROI();
+					if (r instanceof qupath.lib.roi.PolygonROI poly) {
+						int n = poly.getNumPoints();
+						if (pCount == offsets.length) {
+							offsets = java.util.Arrays.copyOf(offsets, offsets.length * 2);
+							lens = java.util.Arrays.copyOf(lens, lens.length * 2);
+							colors = java.util.Arrays.copyOf(colors, colors.length * 2);
+						}
+						if (vCount + n * 2 > verts.length) {
+							verts = java.util.Arrays.copyOf(verts, Math.max(verts.length * 2, vCount + n * 2 + 1024));
+						}
+						offsets[pCount] = vCount;
+						lens[pCount] = n * 2;
+						colors[pCount] = argb;
+						poly.copyCoordinatesInterleaved(verts, vCount);
+						vCount += n * 2;
+						pCount++;
+					} else if (r != null) {
+						fallbackCell = true;
+					}
+				}
+				if (showNuclei && cell.hasNucleus() && !fallbackCell) {
+					var nr = cell.getNucleusROI();
+					if (nr instanceof qupath.lib.roi.PolygonROI poly) {
+						int n = poly.getNumPoints();
+						if (pCount == offsets.length) {
+							offsets = java.util.Arrays.copyOf(offsets, offsets.length * 2);
+							lens = java.util.Arrays.copyOf(lens, lens.length * 2);
+							colors = java.util.Arrays.copyOf(colors, colors.length * 2);
+						}
+						if (vCount + n * 2 > verts.length) {
+							verts = java.util.Arrays.copyOf(verts, Math.max(verts.length * 2, vCount + n * 2 + 1024));
+						}
+						offsets[pCount] = vCount;
+						lens[pCount] = n * 2;
+						colors[pCount] = argb;
+						poly.copyCoordinatesInterleaved(verts, vCount);
+						vCount += n * 2;
+						pCount++;
+					} else if (nr != null) {
+						fallbackCell = true;
+					}
+				}
+				if (fallbackCell) {
+					if (fallbackObjs == null) fallbackObjs = new ArrayList<>();
+					fallbackObjs.add(obj);
+				}
+			} else {
+				var r = obj.getROI();
+				if (r instanceof qupath.lib.roi.PolygonROI poly) {
+					int n = poly.getNumPoints();
+					if (pCount == offsets.length) {
+						offsets = java.util.Arrays.copyOf(offsets, offsets.length * 2);
+						lens = java.util.Arrays.copyOf(lens, lens.length * 2);
+						colors = java.util.Arrays.copyOf(colors, colors.length * 2);
+					}
+					if (vCount + n * 2 > verts.length) {
+						verts = java.util.Arrays.copyOf(verts, Math.max(verts.length * 2, vCount + n * 2 + 1024));
+					}
+					offsets[pCount] = vCount;
+					lens[pCount] = n * 2;
+					colors[pCount] = argb;
+					poly.copyCoordinatesInterleaved(verts, vCount);
+					vCount += n * 2;
+					pCount++;
+				} else if (r != null) {
+					if (fallbackObjs == null) fallbackObjs = new ArrayList<>();
+					fallbackObjs.add(obj);
+				}
+			}
+		}
+		if (pCount > 0) {
+			if (pCount < offsets.length) {
+				offsets = java.util.Arrays.copyOf(offsets, pCount);
+				lens = java.util.Arrays.copyOf(lens, pCount);
+				colors = java.util.Arrays.copyOf(colors, pCount);
+			}
+			if (vCount < verts.length) {
+				verts = java.util.Arrays.copyOf(verts, vCount);
+			}
+			if (!qupath.lib.rust.RustCore.rasterizePolygons(
+					img.getWidth(), img.getHeight(),
+					(float) request.getX(), (float) request.getY(), (float) downsampleFactor,
+					offsets, lens, colors, verts,
+					mode, fillAlpha, dbi.getData())) {
+				return false;
+			}
+		}
+		if (fallbackObjs != null && !fallbackObjs.isEmpty()) {
+			Graphics2D g2d = img.createGraphics();
+			g2d.setClip(0, 0, img.getWidth(), img.getHeight());
+			double scale = 1.0 / downsampleFactor;
+			g2d.scale(scale, scale);
+			g2d.translate(-request.getX(), -request.getY());
+			g2d.setClip(AwtTools.getBounds(request));
+			PathObjectPainter.paintSpecifiedObjects(g2d, fallbackObjs, options, null, downsampleFactor);
+			g2d.dispose();
+		}
+		return true;
 	}
 
 }

@@ -19,7 +19,9 @@
  * You should have received a copy of the GNU General Public License 
  * along with QuPath.  If not, see <https://www.gnu.org/licenses/>.
  * #L%
- */
+  * 
+ * Modified 2026 by Paul Heisig (QuPath-Rust unofficial fork): native Rust acceleration & performance optimizations.
+*/
 
 package qupath.lib.roi;
 
@@ -112,6 +114,41 @@ public class PolygonROI extends AbstractPathROI implements Serializable {
 	PolygonROI(float[] x, float[] y, ImagePlane plane, boolean copyVertices) {
 		super(plane);
 		vertices = VerticesFactory.createVertices(x, y, copyVertices);
+	}
+
+	/**
+	 * Create a zero-copy {@link PolygonROI} backed by a memory-mapped Rust vertex buffer with precomputed stats.
+	 */
+	public static PolygonROI createRustBacked(
+			Object keepAlive,
+			java.lang.foreign.MemorySegment vertsSeg,
+			int floatOffset,
+			int nVertices,
+			ImagePlane plane,
+			float minX, float minY, float maxX, float maxY,
+			float cx, float cy, float area, float perimeter) {
+		PolygonROI roi = new PolygonROI(plane, new RustVertices(keepAlive, vertsSeg, floatOffset, nVertices));
+		if (Float.isFinite(area) && Float.isFinite(minX)) {
+			roi.stats = new ClosedShapeStatistics(area, perimeter, cx, cy, minX, maxX, minY, maxY, nVertices);
+		}
+		return roi;
+	}
+
+	private PolygonROI(ImagePlane plane, Vertices vertices) {
+		super(plane);
+		this.vertices = vertices;
+	}
+
+	/**
+	 * Fast extraction of raw polygon coordinates into a flat interleaved buffer without allocating {@link Point2} objects.
+	 */
+	public int copyCoordinatesInterleaved(float[] dst, int dstOffset) {
+		int n = vertices.size();
+		for (int i = 0; i < n; i++) {
+			dst[dstOffset + i * 2] = vertices.getX(i);
+			dst[dstOffset + i * 2 + 1] = vertices.getY(i);
+		}
+		return n;
 	}
 
 

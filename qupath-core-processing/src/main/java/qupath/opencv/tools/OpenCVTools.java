@@ -19,7 +19,9 @@
  * You should have received a copy of the GNU General Public License 
  * along with QuPath.  If not, see <https://www.gnu.org/licenses/>.
  * #L%
- */
+  * 
+ * Modified 2026 by Paul Heisig (QuPath-Rust unofficial fork): native Rust acceleration & performance optimizations.
+*/
 
 package qupath.opencv.tools;
 
@@ -170,6 +172,21 @@ public class OpenCVTools {
 		
 		// Create a new Mat & put the pixels
 		Mat mat = new Mat(height, width, typeCV, Scalar.ZERO);
+		if (qupath.lib.rust.RustCore.isAvailable()
+				&& buffer instanceof java.awt.image.DataBufferFloat dbf
+				&& raster.getSampleModel() instanceof BandedSampleModel
+				&& mat.isContinuous()) {
+			int nPix = width * height;
+			float[][] banks = dbf.getBankData();
+			if (banks.length == nChannels && banks[0].length >= nPix) {
+				long addr = mat.data().address();
+				long byteLen = (long) nPix * nChannels * 4L;
+				var matSeg = java.lang.foreign.MemorySegment.ofAddress(addr).reinterpret(byteLen);
+				if (qupath.lib.rust.RustCore.planarToInterleavedF32(banks, nPix, matSeg)) {
+					return mat;
+				}
+			}
+		}
 		putPixels(raster, mat);
 		return mat;
 	}

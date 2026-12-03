@@ -19,7 +19,9 @@
  * You should have received a copy of the GNU General Public License
  * along with QuPath.  If not, see <https://www.gnu.org/licenses/>.
  * #L%
- */
+  * 
+ * Modified 2026 by Paul Heisig (QuPath-Rust unofficial fork): native Rust acceleration & performance optimizations.
+*/
 
 package qupath.lib.gui.commands.display;
 
@@ -155,12 +157,29 @@ public class BrightnessContrastHistogramPane extends BorderPane {
         return maxValueProperty;
     }
 
+    private ImageDisplay lastHistogramDisplay;
+    private Object lastHistogramImageData;
+    private ChannelDisplayInfo lastHistogramChannel;
+    private boolean lastHistogramLog;
+
     /**
      * Update the histogram to show the data for the given channel.
      * @param imageDisplay
      * @param channelSelected
      */
     public void updateHistogram(ImageDisplay imageDisplay, ChannelDisplayInfo channelSelected) {
+        boolean logMode = doLogCountsProperty().get();
+        Object curImgData = imageDisplay != null ? imageDisplay.getImageData() : null;
+        if (imageDisplay != null && imageDisplay == lastHistogramDisplay
+                && curImgData == lastHistogramImageData
+                && channelSelected == lastHistogramChannel && logMode == lastHistogramLog
+                && !histogramChart.getHistogramData().isEmpty()) {
+            return;
+        }
+        lastHistogramDisplay = imageDisplay;
+        lastHistogramImageData = curImgData;
+        lastHistogramChannel = channelSelected;
+        lastHistogramLog = logMode;
         Histogram histogram;
         if (imageDisplay == null || channelSelected == null)
             histogram = null;

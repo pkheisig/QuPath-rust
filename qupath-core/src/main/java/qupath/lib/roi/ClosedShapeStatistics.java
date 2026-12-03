@@ -19,7 +19,9 @@
  * You should have received a copy of the GNU General Public License 
  * along with QuPath.  If not, see <https://www.gnu.org/licenses/>.
  * #L%
- */
+  * 
+ * Modified 2026 by Paul Heisig (QuPath-Rust unofficial fork): native Rust acceleration & performance optimizations.
+*/
 
 package qupath.lib.roi;
 
@@ -61,6 +63,22 @@ class ClosedShapeStatistics implements Serializable {
 	 */
 	public ClosedShapeStatistics(final Vertices vertices) {
 		this(vertices, 1, 1);
+	}
+
+	/**
+	 * Construct precomputed shape statistics directly (used by zero-copy Rust columnar store).
+	 */
+	ClosedShapeStatistics(double area, double perimeter, float cx, float cy,
+			double minX, double maxX, double minY, double maxY, int nVertices) {
+		this.areaCached = area;
+		this.perimeterCached = perimeter;
+		this.centroidXCached = cx;
+		this.centroidYCached = cy;
+		this.minX = minX;
+		this.maxX = maxX;
+		this.minY = minY;
+		this.maxY = maxY;
+		this.nVertices = nVertices;
 	}
 
 	/**

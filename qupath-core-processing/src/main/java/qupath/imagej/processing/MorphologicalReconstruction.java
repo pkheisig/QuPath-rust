@@ -19,7 +19,9 @@
  * You should have received a copy of the GNU General Public License 
  * along with QuPath.  If not, see <https://www.gnu.org/licenses/>.
  * #L%
- */
+  * 
+ * Modified 2026 by Paul Heisig (QuPath-Rust unofficial fork): native Rust acceleration & performance optimizations.
+*/
 
 package qupath.imagej.processing;
 
@@ -273,6 +275,25 @@ public class MorphologicalReconstruction {
 	 * @return
 	 */
 	public static boolean morphologicalReconstruction(final ImageProcessor ipMarker, final ImageProcessor ipMask) {
+		if (qupath.lib.rust.RustCore.isAvailable()
+				&& ipMarker instanceof FloatProcessor fpMarker
+				&& ipMask instanceof FloatProcessor fpMask
+				&& ipMarker.getWidth() == ipMask.getWidth()
+				&& ipMarker.getHeight() == ipMask.getHeight()) {
+			Rectangle rect = ipMarker.getRoi();
+			if (rect == null || (rect.x == 0 && rect.y == 0
+					&& rect.width == ipMarker.getWidth() && rect.height == ipMarker.getHeight())) {
+				if (qupath.lib.rust.RustCore.morphReconstructF32(
+						(float[]) fpMarker.getPixels(),
+						(float[]) fpMask.getPixels(),
+						ipMarker.getWidth(),
+						ipMarker.getHeight(),
+						true)) {
+					return true;
+				}
+			}
+		}
+
 		// Really we just need one round of forward propagation, followed by one round of backward
 		// propagation filling in the queue... but working with the queue is slow, so it is better to
 		// repeat propagation steps so long as they are changing a sufficiently high proportion of the pixels

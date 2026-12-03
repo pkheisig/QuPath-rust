@@ -19,7 +19,9 @@
  * You should have received a copy of the GNU General Public License 
  * along with QuPath.  If not, see <https://www.gnu.org/licenses/>.
  * #L%
- */
+  * 
+ * Modified 2026 by Paul Heisig (QuPath-Rust unofficial fork): native Rust acceleration & performance optimizations.
+*/
 
 package qupath.lib.measurements;
 
@@ -113,6 +115,14 @@ class NumericMeasurementList {
 		AbstractNumericMeasurementList(int capacity) {
 			names = new ArrayList<>(capacity);
 			namesUnmodifiable = null;
+		}
+
+		AbstractNumericMeasurementList(List<String> closedNames) {
+			NameMap nameMap = namesPool.computeIfAbsent(closedNames, NameMap::new);
+			this.names = nameMap.getUnmodifiableNames();
+			this.namesUnmodifiable = this.names;
+			this.map = nameMap.getMap();
+			this.isClosed = true;
 		}
 		
 		/**
@@ -376,6 +386,11 @@ class NumericMeasurementList {
 			this.values = new float[capacity];
 			// Close from the start... will be opened as needed
 			close();
+		}
+
+		FloatList(List<String> sharedNames, float[] values) {
+			super(sharedNames);
+			this.values = values;
 		}
 
 		private synchronized void ensureArraySize(int length) {

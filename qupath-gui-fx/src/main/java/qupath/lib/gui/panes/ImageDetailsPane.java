@@ -19,7 +19,9 @@
  * You should have received a copy of the GNU General Public License 
  * along with QuPath.  If not, see <https://www.gnu.org/licenses/>.
  * #L%
- */
+  * 
+ * Modified 2026 by Paul Heisig (QuPath-Rust unofficial fork): native Rust acceleration & performance optimizations.
+*/
 
 package qupath.lib.gui.panes;
 
@@ -712,6 +714,8 @@ public class ImageDetailsPane implements ChangeListener<ImageData<BufferedImage>
 
 	@Override
 	public void propertyChange(PropertyChangeEvent evt) {
+		if ("qupath.lib.display.ImageDisplay".equals(evt.getPropertyName()))
+			return;
 		setImageData(imageData);
 	}
 

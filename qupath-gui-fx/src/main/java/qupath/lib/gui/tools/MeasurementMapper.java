@@ -19,7 +19,9 @@
  * You should have received a copy of the GNU General Public License 
  * along with QuPath.  If not, see <https://www.gnu.org/licenses/>.
  * #L%
- */
+  * 
+ * Modified 2026 by Paul Heisig (QuPath-Rust unofficial fork): native Rust acceleration & performance optimizations.
+*/
 
 package qupath.lib.gui.tools;
 
@@ -60,6 +62,8 @@ public class MeasurementMapper {
 	private boolean isClassProbability = false;
 	private boolean valid = false;
 	private boolean excludeOutsideRange;
+	private transient qupath.lib.rust.RustMeasurementList.Schema cachedRustSchema;
+	private transient int cachedRustIdx = -1;
 
 	/**
 	 * Constructor.
@@ -75,15 +79,71 @@ public class MeasurementMapper {
 		// Initialize max & min values
 		minValueData = Double.POSITIVE_INFINITY;
 		maxValueData = Double.NEGATIVE_INFINITY;
-		for (PathObject pathObject : pathObjects) {
-			double value = getUsefulValue(pathObject, Double.NaN);
-			if (Double.isNaN(value) || Double.isInfinite(value))
-				continue;
-			if (value > maxValueData)
-				maxValueData = value;
-			if (value < minValueData)
-				minValueData = value;
-			valid = true;
+		if (pathObjects.size() >= 8192 && pathObjects instanceof java.util.List<? extends PathObject> list) {
+			int n = list.size();
+			int chunk = 16384;
+			int nChunks = (n + chunk - 1) / chunk;
+			double[] mins = new double[nChunks];
+			double[] maxs = new double[nChunks];
+			boolean[] valids = new boolean[nChunks];
+			java.util.stream.IntStream.range(0, nChunks).parallel().forEach(ci -> {
+				int start = ci * chunk;
+				int end = Math.min(n, start + chunk);
+				double localMin = Double.POSITIVE_INFINITY;
+				double localMax = Double.NEGATIVE_INFINITY;
+				boolean localValid = false;
+				qupath.lib.rust.RustMeasurementList.Schema lastSchema = null;
+				int lastIdx = -1;
+				for (int i = start; i < end; i++) {
+					PathObject po = list.get(i);
+					double value;
+					if (isClassProbability) {
+						value = po.getClassProbability();
+					} else {
+						var ml = po.getMeasurementList();
+						if (ml instanceof qupath.lib.rust.RustMeasurementList rml) {
+							var sc = rml.getSharedSchemaIfUnmodified();
+							if (sc != null) {
+								if (sc != lastSchema) {
+									lastSchema = sc;
+									lastIdx = sc.indexOf(measurement);
+								}
+								value = lastIdx >= 0 ? rml.getDirectByIndex(lastIdx) : Double.NaN;
+							} else {
+								value = rml.get(measurement);
+							}
+						} else {
+							value = ml.get(measurement);
+						}
+					}
+					if (Double.isNaN(value) || Double.isInfinite(value))
+						continue;
+					if (value > localMax) localMax = value;
+					if (value < localMin) localMin = value;
+					localValid = true;
+				}
+				mins[ci] = localMin;
+				maxs[ci] = localMax;
+				valids[ci] = localValid;
+			});
+			for (int ci = 0; ci < nChunks; ci++) {
+				if (valids[ci]) {
+					if (mins[ci] < minValueData) minValueData = mins[ci];
+					if (maxs[ci] > maxValueData) maxValueData = maxs[ci];
+					valid = true;
+				}
+			}
+		} else {
+			for (PathObject pathObject : pathObjects) {
+				double value = getUsefulValue(pathObject, Double.NaN);
+				if (Double.isNaN(value) || Double.isInfinite(value))
+					continue;
+				if (value > maxValueData)
+					maxValueData = value;
+				if (value < minValueData)
+					minValueData = value;
+				valid = true;
+			}
 		}
 		// Set display range to match the data
 		minValue = minValueData;
@@ -161,8 +221,28 @@ public class MeasurementMapper {
 		double value;
 		if (isClassProbability)
 			value = pathObject.getClassProbability();
-		else
-			value = pathObject.getMeasurementList().get(measurement);
+		else {
+			var ml = pathObject.getMeasurementList();
+			if (ml instanceof qupath.lib.rust.RustMeasurementList rml) {
+				var sc = rml.getSharedSchemaIfUnmodified();
+				if (sc != null) {
+					var cached = cachedRustSchema;
+					int idx;
+					if (sc == cached) {
+						idx = cachedRustIdx;
+					} else {
+						idx = sc.indexOf(measurement);
+						cachedRustSchema = sc;
+						cachedRustIdx = idx;
+					}
+					value = idx >= 0 ? rml.getDirectByIndex(idx) : Double.NaN;
+				} else {
+					value = rml.get(measurement);
+				}
+			} else {
+				value = ml.get(measurement);
+			}
+		}
 		// Convert NaN to zero
 		if (Double.isNaN(value))
 			value = nanValue;

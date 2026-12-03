@@ -19,7 +19,9 @@
  * You should have received a copy of the GNU General Public License 
  * along with QuPath.  If not, see <https://www.gnu.org/licenses/>.
  * #L%
- */
+  * 
+ * Modified 2026 by Paul Heisig (QuPath-Rust unofficial fork): native Rust acceleration & performance optimizations.
+*/
 
 package qupath.lib.images.servers;
 
@@ -188,6 +190,25 @@ public class ImageServerProvider {
 		
 		// Check which providers we can use
 		List<UriImageSupport<T>> supports = new ArrayList<>();
+		// Fast path: when no specific builder class was requested, let RustTiffServerBuilder claim
+		// supported local OME-TIFF / BigTIFF / QPTIFF files directly BEFORE touching ServiceLoader
+		// (avoids instantiating BioFormatsServerBuilder and initializing Bio-Formats ~400-600 ms).
+		if (requestedClassnames.isEmpty()
+				&& cls.isAssignableFrom(java.awt.image.BufferedImage.class)
+				&& qupath.lib.rust.RustCore.isAvailable()
+				&& "file".equalsIgnoreCase(uri.getScheme())) {
+			try {
+				@SuppressWarnings("unchecked")
+				UriImageSupport<T> rustSupport = (UriImageSupport<T>) new qupath.lib.rust.RustTiffServerBuilder()
+						.checkImageSupport(uri, args);
+				if (rustSupport != null && rustSupport.getSupportLevel() >= 5.5f) {
+					supports.add(rustSupport);
+					return supports;
+				}
+			} catch (Exception e) {
+				logger.debug("RustTiffServerBuilder fast-path check failed: {}", e.getMessage());
+			}
+		}
 		synchronized(serviceLoader) {
 			for (ImageServerBuilder<?> provider : serviceLoader) {
 				try {

@@ -1,3 +1,4 @@
+// Modified 2026 by Paul Heisig (QuPath-Rust unofficial fork): native Rust acceleration & performance optimizations.
 import io.github.qupath.gradle.PlatformPlugin
 import org.apache.tools.ant.taskdefs.condition.Os
 
@@ -254,8 +255,22 @@ tasks.distZip {
 tasks.distTar {
     enabled = false
 }
+val buildRustCore = tasks.register<Exec>("buildRustCore") {
+    group = "build"
+    description = "Compile qupath-rust-core native library in release mode"
+    workingDir = file("qupath-rust-core")
+    commandLine("cargo", "build", "--release")
+    onlyIf {
+        !"true".equals(project.findProperty("skipRustBuild")?.toString(), ignoreCase = true)
+    }
+    inputs.files(fileTree("qupath-rust-core") {
+        include("Cargo.toml", "Cargo.lock", "src/**")
+    })
+    outputs.dir(file("qupath-rust-core/target/release"))
+}
+
 tasks.installDist {
-    dependsOn("assembleJavadocs")
+    dependsOn("assembleJavadocs", buildRustCore)
 }
 tasks.startScripts {
     dependsOn("generateLicenseReport")
@@ -300,6 +315,11 @@ distributions {
             into("lib/docs") {
                 from(layout.buildDirectory.dir("javadocs").get())
                 include("*.jar")
+            }
+            // Copy Rust native core library (macOS / Linux / Windows)
+            into("lib") {
+                from(file("qupath-rust-core/target/release"))
+                include("libqupath_rust_core.dylib", "libqupath_rust_core.so", "qupath_rust_core.dll")
             }
         }
     }

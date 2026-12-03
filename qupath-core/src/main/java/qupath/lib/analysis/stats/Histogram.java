@@ -19,7 +19,9 @@
  * You should have received a copy of the GNU General Public License 
  * along with QuPath.  If not, see <https://www.gnu.org/licenses/>.
  * #L%
- */
+  * 
+ * Modified 2026 by Paul Heisig (QuPath-Rust unofficial fork): native Rust acceleration & performance optimizations.
+*/
 
 package qupath.lib.analysis.stats;
 
@@ -306,6 +308,39 @@ public class Histogram { // implements Serializable {
 		ArrayWrappers.ArrayWrapper values = ArrayWrappers.makeFloatArrayWrapper(valuesArray);
 		buildHistogram(values, nBins, minEdge, maxEdge);
 	}
+
+	/**
+	 * Create a {@link Histogram} directly from precomputed bin counts (e.g. computed in parallel in Rust).
+	 */
+	public static Histogram createFromPrecomputed(long[] counts, double minEdge, double maxEdge, boolean isInteger) {
+		Histogram h = new Histogram();
+		int n = counts == null ? 0 : counts.length;
+		h.counts = counts == null ? new long[0] : counts.clone();
+		h.edgeMin = minEdge;
+		h.edgeMax = maxEdge;
+		h.isInteger = isInteger;
+		h.edges = new double[n + 1];
+		double bw = n > 0 ? (maxEdge - minEdge) / n : 0.0;
+		for (int i = 0; i <= n; i++) {
+			h.edges[i] = minEdge + i * bw;
+		}
+		long sum = 0L;
+		long maxC = 0L;
+		for (long c : h.counts) {
+			sum += c;
+			if (c > maxC) maxC = c;
+		}
+		h.countSum = sum;
+		h.maxCount = maxC;
+		h.stats = new RunningStatistics();
+		if (sum > 0 && n > 0) {
+			h.stats.addValue(minEdge);
+			h.stats.addValue(maxEdge);
+		}
+		return h;
+	}
+
+	private Histogram() {}
 	
 	/**
 	 * Create a histogram from an array of values, optionally specifying the minimum &amp; maximum values to include.

@@ -17,7 +17,9 @@
  * You should have received a copy of the GNU General Public License 
  * along with QuPath.  If not, see <https://www.gnu.org/licenses/>.
  * #L%
- */
+  * 
+ * Modified 2026 by Paul Heisig (QuPath-Rust unofficial fork): native Rust acceleration & performance optimizations.
+*/
 
 package qupath.lib.gui;
 
@@ -46,6 +48,9 @@ import javafx.scene.control.ToggleButton;
 import javafx.scene.control.ToggleGroup;
 import javafx.scene.control.ToolBar;
 import javafx.scene.control.Tooltip;
+import javafx.scene.layout.HBox;
+import javafx.scene.layout.Priority;
+import javafx.scene.layout.Region;
 import javafx.scene.shape.ClosePath;
 import javafx.scene.shape.LineTo;
 import javafx.scene.shape.MoveTo;
@@ -101,7 +106,13 @@ class ToolBarComponent {
 
 	private final ToolBar toolbar = new ToolBar();
 
-	ToolBarComponent(ToolManager toolManager,
+	/**
+	 * Nodes that should remain at the far right of the toolbar, including after extensions add their own items
+	 */
+	private final List<Node> trailingNodes;
+
+	ToolBarComponent(QuPathGUI qupath,
+					 ToolManager toolManager,
 					 ViewerActions viewerManagerActions,
 					 CommonActions commonActions,
 					 AutomateActions automateActions,
@@ -202,6 +213,11 @@ class ToolBarComponent {
 		nodes.add(createButton(commonActions.SHOW_LOG));
 		nodes.add(createButton(commonActions.PREFERENCES));
 
+		var spacer = new Region();
+		HBox.setHgrow(spacer, Priority.ALWAYS);
+		trailingNodes = List.of(spacer, new RustUpdateButton(qupath));
+		nodes.addAll(trailingNodes);
+
 		toolbar.getItems().setAll(nodes);
 		toolbar.getItems().addListener(this::handleItemsChanged);
 		// Ensure that buttons are sized whenever the toolbar is shown
@@ -213,6 +229,25 @@ class ToolBarComponent {
 
 	private void handleItemsChanged(Change<? extends Node> change) {
 		standardizeButtonHeight();
+		// The list can't be changed while handling a change
+		if (!hasTrailingNodes())
+			Platform.runLater(this::moveTrailingNodes);
+	}
+
+	private boolean hasTrailingNodes() {
+		var items = toolbar.getItems();
+		int n = items.size();
+		int nTrailing = trailingNodes.size();
+		return n >= nTrailing && items.subList(n - nTrailing, n).equals(trailingNodes);
+	}
+
+	private void moveTrailingNodes() {
+		if (hasTrailingNodes())
+			return;
+		var nodes = new ArrayList<>(toolbar.getItems());
+		nodes.removeAll(trailingNodes);
+		nodes.addAll(trailingNodes);
+		toolbar.getItems().setAll(nodes);
 	}
 
 	private void standardizeButtonHeight() {

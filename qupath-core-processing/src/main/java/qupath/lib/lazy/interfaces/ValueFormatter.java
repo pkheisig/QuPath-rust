@@ -1,3 +1,6 @@
+/*
+ * Modified 2026 by Paul Heisig (QuPath-Rust unofficial fork): native Rust acceleration & performance optimizations.
+ */
 package qupath.lib.lazy.interfaces;
 
 import qupath.lib.common.GeneralTools;
@@ -16,7 +19,9 @@ import java.util.concurrent.atomic.AtomicLong;
  */
 class ValueFormatter {
 
-    private static final Map<Locale, Map<Integer, NumberFormat>> formatters = new ConcurrentHashMap<>();
+    // Thread-local cache avoids global synchronized(format) contention during parallel table/TSV export!
+    private static final ThreadLocal<Map<Locale, Map<Integer, NumberFormat>>> formatters =
+            ThreadLocal.withInitial(java.util.HashMap::new);
 
     /**
      * Get a string representation of an object for display in a table, or empty string if the object is null.
@@ -60,13 +65,11 @@ class ValueFormatter {
             // For max value, use the default string representation
             return Double.toString(val);
         } else {
-            // Get a formatter with a fixed number of decimal places
+            // Get a thread-local formatter with a fixed number of decimal places (lock-free!)
             var locale = Locale.getDefault(Locale.Category.FORMAT);
-            var cache = formatters.computeIfAbsent(locale, k -> new ConcurrentHashMap<>());
+            var cache = formatters.get().computeIfAbsent(locale, k -> new java.util.HashMap<>());
             var format = cache.computeIfAbsent(decimalPlaces, n -> createFormat(locale, decimalPlaces));
-            synchronized (format) {
-                return format.format(val);
-            }
+            return format.format(val);
         }
     }
 
