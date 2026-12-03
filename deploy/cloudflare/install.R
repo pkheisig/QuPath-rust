@@ -178,6 +178,13 @@ local({
     unlink(backup_app, recursive = TRUE, force = TRUE)
     suppressWarnings(system2("xattr", c("-dr", "com.apple.quarantine", dest_app), stdout = FALSE, stderr = FALSE))
 
+    # Apply custom bundle icon via NSWorkspace so macOS 26+ keeps the freeform icon in the Dock without a grey tile
+    icns_file <- file.path(dest_app, "Contents", "Resources", "QuPath-0.7.0-arm64.icns")
+    if (file.exists(icns_file)) {
+      jxa <- 'ObjC.import("AppKit"); function run(argv) { var img = $.NSImage.alloc.initWithContentsOfFile(argv[1]); if (img) $.NSWorkspace.sharedWorkspace.setIconForFileOptions(img, argv[0], 0); }'
+      suppressWarnings(system2("/usr/bin/osascript", c("-l", "JavaScript", "-e", jxa, dest_app, icns_file), stdout = FALSE, stderr = FALSE))
+    }
+
     # Smoke-test version
     macos_dir <- file.path(dest_app, "Contents", "MacOS")
     bins <- list.files(macos_dir, full.names = TRUE)
