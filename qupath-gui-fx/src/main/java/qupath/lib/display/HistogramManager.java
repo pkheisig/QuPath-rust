@@ -91,7 +91,7 @@ class HistogramManager {
             int histLevel = server.nResolutions() - 1;
             var histLevelInfo = server.getMetadata().getLevel(histLevel);
             long histLevelPixels = (long) histLevelInfo.getWidth() * histLevelInfo.getHeight();
-            if (histLevelPixels <= 4_000_000L) {
+            if (histLevelPixels <= 16_000_000L) {
                 var rustStats = rustServer.getOrComputeChannelStats(
                         server.nZSlices() / 2, server.nTimepoints() / 2, 0.01);
                 if (rustStats != null && rustStats.size() == server.nChannels()) {

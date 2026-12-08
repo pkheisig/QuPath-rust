@@ -26,7 +26,7 @@ use crate::{cstr_to_str, string_to_c};
 const HEADER_BUF_WINDOW: usize = 64 * 1024; // 64 KiB sliding read-ahead window for IFD/header parsing
 const COALESCE_MAX_GAP: u64 = 64 * 1024; // Merge adjacent blocks with gap <= 64 KiB
 const COALESCE_MAX_CHUNK: u64 = 4 * 1024 * 1024; // Max 4 MiB per coalesced read
-const MAX_OVERVIEW_PIXELS: u64 = 4_000_000; // Guard against giant single-level TIFFs in overview cache
+const MAX_OVERVIEW_PIXELS: u64 = 16_000_000; // Guard against giant single-level TIFFs while allowing large WSI pyramids (e.g. 2225x2898)
 const NEG_CACHE_TTL: Duration = Duration::from_secs(30);
 const NEG_CACHE_MAX_ENTRIES: usize = 256;
 
@@ -1840,7 +1840,11 @@ impl TiffHandle {
         let lvl = &self.levels[level];
         let w = lvl.meta.width;
         let h = lvl.meta.height;
-        if (w as u64).saturating_mul(h as u64) > MAX_OVERVIEW_PIXELS {
+        let pixels = (w as u64).saturating_mul(h as u64);
+        let est_bytes = pixels
+            .saturating_mul(self.meta.size_c as u64)
+            .saturating_mul(self.meta.bytes_per_sample as u64);
+        if pixels > MAX_OVERVIEW_PIXELS || est_bytes > crate::cache::ram_cap_bytes() as u64 {
             return Err("lowest level too large for overview cache".into());
         }
 
@@ -2838,7 +2842,7 @@ mod tests {
 
     #[test]
     fn giant_single_level_tiff_rejected_for_overview_cache() {
-        // Minimal single-level 3000x2000 (6_000_000 px > 4_000_000) uncompressed TIFF
+        // Minimal single-level 5000x4000 (20_000_000 px > 16_000_000) uncompressed TIFF
         let path = std::env::temp_dir().join(format!("qupath_test_giant_{}.tif", std::process::id()));
         let mut f = File::create(&path).unwrap();
         f.write_all(b"II").unwrap();
@@ -2851,8 +2855,8 @@ mod tests {
             f.write_all(&count.to_le_bytes()).unwrap();
             f.write_all(&val.to_le_bytes()).unwrap();
         };
-        write_entry(&mut f, TAG_IMAGE_WIDTH, 4, 1, 3000);
-        write_entry(&mut f, TAG_IMAGE_LENGTH, 4, 1, 2000);
+        write_entry(&mut f, TAG_IMAGE_WIDTH, 4, 1, 5000);
+        write_entry(&mut f, TAG_IMAGE_LENGTH, 4, 1, 4000);
         write_entry(&mut f, TAG_BITS_PER_SAMPLE, 3, 1, 8);
         write_entry(&mut f, TAG_COMPRESSION, 3, 1, 1);
         write_entry(&mut f, TAG_SAMPLES_PER_PIXEL, 3, 1, 1);

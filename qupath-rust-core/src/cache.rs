@@ -285,7 +285,7 @@ fn default_ram_cap_for_system() -> usize {
     }
 }
 
-fn ram_cap_bytes() -> usize {
+pub(crate) fn ram_cap_bytes() -> usize {
     std::env::var("QUPATH_RUST_OVERVIEW_RAM_MB")
         .ok()
         .and_then(|v| v.parse::<usize>().ok())

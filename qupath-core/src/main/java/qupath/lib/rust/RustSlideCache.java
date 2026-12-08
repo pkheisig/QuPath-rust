@@ -68,7 +68,7 @@ public final class RustSlideCache {
     private static final int MAX_COLD_OVERVIEW_PRELOAD = Integer.getInteger(
             "qupath.rust.maxColdOverviewPreload", 10);
     private static final long USER_IDLE_YIELD_MS = 1500L;
-    public static final long MAX_OVERVIEW_PIXELS = 4_000_000L;
+    public static final long MAX_OVERVIEW_PIXELS = 16_000_000L;
 
     private static int computeMaxEntries() {
         String explicit = System.getProperty("qupath.rust.slideCacheSize");

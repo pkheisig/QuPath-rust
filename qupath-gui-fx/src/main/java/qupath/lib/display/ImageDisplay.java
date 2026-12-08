@@ -1044,7 +1044,7 @@ public class ImageDisplay extends AbstractImageRenderer {
 		boolean allDirectChannels = !availableChannels.isEmpty()
 				&& availableChannels.stream().allMatch(c -> c instanceof DirectServerChannelInfo);
 		if (server instanceof qupath.lib.rust.RustTiffImageServer rustServer
-				&& levelPixels <= 4_000_000L
+				&& levelPixels <= 16_000_000L
 				&& !server.isRGB()
 				&& allDirectChannels) {
 			double downsample = server.getDownsampleForResolution(level);
@@ -1077,7 +1077,7 @@ public class ImageDisplay extends AbstractImageRenderer {
 		}
 
 		// Any other huge single-level server (> 4M px at lowest resolution): sample evenly spaced single tiles
-		if (levelPixels > 4_000_000L) {
+		if (levelPixels > 16_000_000L) {
 			var levelTiles = server.getTileRequestManager().getTileRequestsForLevel(level).stream()
 					.filter(tr -> tr.getZ() == z && tr.getT() == t)
 					.toList();
