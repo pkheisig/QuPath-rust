@@ -177,6 +177,8 @@ export interface AnnotationChange {
   annotation?: Annotation;
   deleted_id?: AnnotationId;
   annotations?: Annotation[];
+  object_counts?: { annotations: number; detections: number; cells: number; total: number };
+  class_counts?: ClassCount[];
   dirty?: boolean;
   /** threshold-tissue only: 0 means nothing was found and nothing was added. */
   polygons_count?: number;

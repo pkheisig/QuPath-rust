@@ -328,6 +328,26 @@ export function ClassifierWindow() {
 // ------------------------------------------------------------------ measurements
 
 const LIMIT = 100;
+const MEAS_ROW_H = 24;
+const MEAS_ROW_OVERSCAN = 4;
+const MEAS_COL_OVERSCAN = 3;
+
+function colWidthFor(col: string, idx: number): number {
+  if (idx === 0) return 148;
+  if (idx <= 3) return 118;
+  return Math.min(180, Math.max(108, col.length * 6.5 + 18));
+}
+
+function findColAt(offsets: number[], x: number): number {
+  let lo = 0;
+  let hi = offsets.length - 2;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (offsets[mid + 1] <= x) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
 
 export function MeasurementsWindow({ kind }: { kind: 'cells' | 'annotations' }) {
   const slideIndex = useStore((s) => s.slideIndex);
@@ -336,11 +356,31 @@ export function MeasurementsWindow({ kind }: { kind: 'cells' | 'annotations' }) 
   const annotations = useStore((s) => s.annotations);
   const classifyResult = useStore((s) => s.classifyResult);
   const [classFilter, setClassFilter] = useState('');
-  const [offset, setOffset] = useState(0);
+  const queryKey = `${slideIndex}:${kind}:${classFilter}`;
+  const [page, setPage] = useState<{ key: string; offset: number }>({ key: queryKey, offset: 0 });
+  const offset = page.key === queryKey ? page.offset : 0;
+  const setOffset = (next: number) => setPage({ key: queryKey, offset: next });
+
   const [table, setTable] = useState<MeasurementTable | null>(null);
   const [loading, setLoading] = useState(false);
 
-  useEffect(() => setOffset(0), [kind, classFilter, slideIndex]);
+  const wrapRef = useRef<HTMLDivElement>(null);
+  const scrollRaf = useRef(0);
+  const [scrollPos, setScrollPos] = useState({ top: 0, left: 0, w: 820, h: 460 });
+
+  useEffect(() => {
+    const el = wrapRef.current;
+    if (!el) return;
+    const syncSize = () =>
+      setScrollPos((p) => (p.w === el.clientWidth && p.h === el.clientHeight ? p : { ...p, w: el.clientWidth || 820, h: el.clientHeight || 460 }));
+    syncSize();
+    const ro = new ResizeObserver(syncSize);
+    ro.observe(el);
+    return () => {
+      ro.disconnect();
+      cancelAnimationFrame(scrollRaf.current);
+    };
+  }, []);
 
   useEffect(() => {
     if (slideIndex < 0 || !info) return;
@@ -348,7 +388,9 @@ export function MeasurementsWindow({ kind }: { kind: 'cells' | 'annotations' }) 
     setLoading(true);
     api
       .measurements(slideIndex, { kind, offset, limit: LIMIT, classFilter }, ctrl.signal)
-      .then(setTable)
+      .then((res) => {
+        if (!ctrl.signal.aborted) setTable(res);
+      })
       .catch((e: unknown) => {
         if (!ctrl.signal.aborted) reportError(e);
       })
@@ -365,6 +407,37 @@ export function MeasurementsWindow({ kind }: { kind: 'cells' | 'annotations' }) 
     return x && y ? { x, y, um: /µm|um/i.test(x) } : null;
   }, [table]);
 
+  // Precompute column layout for 2D virtualization (renders ~25 rows x ~12 cols = ~300 <td>
+  // instead of 22,000 <td> nodes -> ~70x faster open, paging, and filtering!).
+  const colLayout = useMemo(() => {
+    const cols = table?.columns ?? [];
+    const widths: number[] = new Array(cols.length);
+    const offsets: number[] = new Array(cols.length + 1);
+    let acc = 0;
+    offsets[0] = 0;
+    for (let i = 0; i < cols.length; i++) {
+      const w = Math.round(colWidthFor(cols[i], i));
+      widths[i] = w;
+      acc += w;
+      offsets[i + 1] = acc;
+    }
+    return { cols, widths, offsets, totalW: acc };
+  }, [table?.columns]);
+
+  const rows = table?.rows ?? [];
+  const rowStart = Math.max(0, (Math.floor(scrollPos.top / MEAS_ROW_H) - MEAS_ROW_OVERSCAN) & ~1);
+  const rowEnd = Math.min(rows.length, Math.ceil((scrollPos.top + scrollPos.h) / MEAS_ROW_H) + MEAS_ROW_OVERSCAN);
+  const topPadH = rowStart * MEAS_ROW_H;
+  const botPadH = Math.max(0, (rows.length - rowEnd) * MEAS_ROW_H);
+
+  const nCols = colLayout.cols.length;
+  const colStart = nCols > 0 ? Math.max(0, findColAt(colLayout.offsets, scrollPos.left) - MEAS_COL_OVERSCAN) : 0;
+  const colEnd = nCols > 0 ? Math.min(nCols, findColAt(colLayout.offsets, scrollPos.left + scrollPos.w) + 1 + MEAS_COL_OVERSCAN) : 0;
+  const leftPadW = colLayout.offsets[colStart] ?? 0;
+  const rightPadW = Math.max(0, colLayout.totalW - (colLayout.offsets[colEnd] ?? colLayout.totalW));
+  const visCols = colLayout.cols.slice(colStart, colEnd);
+  const visColSpan = visCols.length + (leftPadW > 0 ? 1 : 0) + (rightPadW > 0 ? 1 : 0);
+
   const total = table?.total ?? 0;
   const end = Math.min(offset + LIMIT, total);
   const title = kind === 'cells' ? 'Detection measurements' : 'Annotation measurements';
@@ -378,22 +451,45 @@ export function MeasurementsWindow({ kind }: { kind: 'cells' | 'annotations' }) 
       initial={{ x: 220, y: 120 }}
     >
       <div className="fx-measure">
-        <div className={`fx-table-wrap fx-grow${loading ? ' is-loading' : ''}`}>
-          {table && (
-            <table className="fx-table fx-numeric">
+        <div
+          ref={wrapRef}
+          className={`fx-table-wrap fx-grow${loading ? ' is-loading' : ''}`}
+          onScroll={(e) => {
+            const el = e.currentTarget;
+            if (scrollRaf.current) return;
+            scrollRaf.current = requestAnimationFrame(() => {
+              scrollRaf.current = 0;
+              setScrollPos({ top: el.scrollTop, left: el.scrollLeft, w: el.clientWidth || 820, h: el.clientHeight || 460 });
+            });
+          }}
+        >
+          {table && nCols > 0 && (
+            <table className="fx-table fx-numeric" style={{ tableLayout: 'fixed', width: colLayout.totalW }}>
+              <colgroup>
+                {leftPadW > 0 && <col style={{ width: leftPadW }} />}
+                {visCols.map((c, j) => (
+                  <col key={c} style={{ width: colLayout.widths[colStart + j] }} />
+                ))}
+                {rightPadW > 0 && <col style={{ width: rightPadW }} />}
+              </colgroup>
               <thead>
                 <tr>
-                  {table.columns.map((c) => (
+                  {leftPadW > 0 && <th aria-hidden="true" style={{ padding: 0, border: 0 }} />}
+                  {visCols.map((c) => (
                     <th key={c} title={c}>
                       {c}
                     </th>
                   ))}
+                  {rightPadW > 0 && <th aria-hidden="true" style={{ padding: 0, border: 0 }} />}
                 </tr>
               </thead>
               <tbody>
-                {table.rows.map((r, i) => (
+                <tr aria-hidden="true" style={{ height: topPadH }}>
+                  {topPadH > 0 && <td colSpan={visColSpan} style={{ height: topPadH, padding: 0, border: 0 }} />}
+                </tr>
+                {rows.slice(rowStart, rowEnd).map((r, slot) => (
                   <tr
-                    key={offset + i}
+                    key={slot}
                     onClick={() => {
                       if (!centroid || !info) return;
                       let x = Number(r[centroid.x]);
@@ -406,19 +502,35 @@ export function MeasurementsWindow({ kind }: { kind: 'cells' | 'annotations' }) 
                       viewerCmd.centerOn(x, y);
                     }}
                   >
-                    {table.columns.map((c) => (
+                    {leftPadW > 0 && <td aria-hidden="true" style={{ padding: 0, border: 0 }} />}
+                    {visCols.map((c) => (
                       <td key={c} className={typeof r[c] === 'string' ? 'fx-text-cell' : undefined}>
                         {formatNumber(r[c])}
                       </td>
                     ))}
+                    {rightPadW > 0 && <td aria-hidden="true" style={{ padding: 0, border: 0 }} />}
                   </tr>
                 ))}
+                {botPadH > 0 && (
+                  <tr aria-hidden="true">
+                    <td colSpan={visColSpan} style={{ height: botPadH, padding: 0, border: 0 }} />
+                  </tr>
+                )}
               </tbody>
             </table>
           )}
         </div>
         <div className="fx-button-row">
-          <select className="fx-combo" value={classFilter} onChange={(e) => setClassFilter(e.target.value)} aria-label="Class filter">
+          <select
+            className="fx-combo"
+            value={classFilter}
+            onChange={(e) => {
+              const next = e.target.value;
+              setClassFilter(next);
+              setPage({ key: `${slideIndex}:${kind}:${next}`, offset: 0 });
+            }}
+            aria-label="Class filter"
+          >
             <option value="">All classes</option>
             {counts.map((c) => (
               <option key={c.name} value={c.name}>
@@ -444,6 +556,10 @@ export function MeasurementsWindow({ kind }: { kind: 'cells' | 'annotations' }) 
 
 // ------------------------------------------------------------------ tissue
 
+function formatDefaultThreshold(mean: number): string {
+  return Math.abs(mean) >= 10 ? String(Math.round(mean)) : Number(mean.toPrecision(4)).toString();
+}
+
 export function TissueWindow() {
   const info = useStore((s) => s.info);
   const channels = useStore((s) => s.channels);
@@ -455,7 +571,7 @@ export function TissueWindow() {
   const [channel, setChannel] = useState(channels[0]?.index ?? 0);
   const [threshold, setThreshold] = useState(() => {
     const h = histograms?.channels.find((c) => c.index === (channels[0]?.index ?? 0));
-    return h ? String(Math.round(h.mean)) : '0';
+    return h ? formatDefaultThreshold(h.mean) : '0';
   });
   const [minArea, setMinArea] = useState(um ? '50000' : '10000');
   const [cls, setCls] = useState(classes.find((c) => /tissue/i.test(c.name))?.name ?? 'Tissue');
@@ -492,7 +608,7 @@ export function TissueWindow() {
               const c = Number(e.target.value);
               setChannel(c);
               const h = histograms?.channels.find((x) => x.index === c);
-              if (h) setThreshold(String(Math.round(h.mean)));
+              if (h) setThreshold(formatDefaultThreshold(h.mean));
             }}
           >
             {channels.map((c) => (

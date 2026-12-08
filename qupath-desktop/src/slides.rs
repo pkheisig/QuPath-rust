@@ -10,8 +10,9 @@ use parking_lot::{Mutex, RwLock};
 use qupath_rust_core::cache::{self, OverviewData};
 use qupath_rust_core::compositor::composite_overview_subregion;
 use qupath_rust_core::qpdata::{
-    write_store_file_rust, CompactObject, QpRustStore, KIND_ANNOTATION, KIND_CELL, KIND_DETECTION,
-    KIND_ROOT, KIND_TILE, ROI_ELLIPSE, ROI_NONE, ROI_POLYGON, ROI_RECTANGLE, ROI_WKB_GEOMETRY,
+    patch_store_source_meta, write_store_file_rust, CompactObject, QpRustStore, KIND_ANNOTATION,
+    KIND_CELL, KIND_DETECTION, KIND_ROOT, KIND_TILE, ROI_ELLIPSE, ROI_NONE, ROI_POLYGON,
+    ROI_RECTANGLE, ROI_WKB_GEOMETRY,
 };
 use qupath_rust_core::qpdata_transcode::transcode_qpdata_to_qprust;
 use qupath_rust_core::qpdata_write::write_store_to_qpdata;
@@ -238,6 +239,9 @@ pub struct LiveSlideState {
     pub annotations: Vec<LiveAnnotation>,
     pub channels: Vec<ChannelDisplay>,
     pub dirty: bool,
+    /// Monotonic counter incremented on every annotation/classification/store change (invalidates
+    /// cached counts and prevents mid-save edits from having `dirty` cleared prematurely).
+    pub edit_gen: u64,
 }
 
 pub struct OpenedSlide {
@@ -247,13 +251,18 @@ pub struct OpenedSlide {
     pub fast_meta: SlideFastMeta,
     tiff_slot: RwLock<Option<Arc<TiffHandle>>>,
     tiff_load_lock: Mutex<()>,
+    // Canonical lock hierarchy (never invert): `store` -> `store_meta` -> `qprust_path` -> `live` -> `counts_cache`.
     pub store: RwLock<Option<Arc<QpRustStore>>>,
     pub store_meta: RwLock<StoreMetaParsed>,
     pub qprust_path: RwLock<Option<PathBuf>>,
     store_loaded: AtomicBool,
     store_load_lock: Mutex<()>,
+    /// Serializes `save_slide` and `classify_slide` so `object_class_overrides` can never
+    /// become misaligned with `store.objects()` across a store rebuild/swap.
+    store_mutate_lock: Mutex<()>,
     store_pins: AtomicU64,
     pub live: RwLock<LiveSlideState>,
+    counts_cache: RwLock<Option<(u64, usize, Value, Vec<Value>)>>,
     pub stats_applied: AtomicBool,
     last_used: AtomicU64,
 }
@@ -300,6 +309,12 @@ impl OpenedSlide {
         guard
     }
 
+    /// Return the cached `TiffHandle` only if already opened (never blocks on disk/SMB I/O).
+    #[inline]
+    pub fn tiff_if_open(&self) -> Option<Arc<TiffHandle>> {
+        self.tiff_slot.read().clone()
+    }
+
     /// Lazily open and cache the underlying `TiffHandle` (only needed for full-res tile reads or
     /// when a slide has no cached compact preview yet).
     pub fn tiff(&self) -> Result<Arc<TiffHandle>, String> {
@@ -313,6 +328,25 @@ impl OpenedSlide {
         let opened = Arc::new(TiffHandle::open(&self.entry.image_path, self.entry.series)?);
         *self.tiff_slot.write() = Some(Arc::clone(&opened));
         Ok(opened)
+    }
+
+    /// Return cached `(object_counts, class_counts)` keyed by `(live.edit_gen, store_ptr)` so
+    /// repeated `/info`, `/annotations`, and post-mutation responses avoid re-scanning 417k cells.
+    pub fn cached_counts(
+        &self,
+        store: Option<&Arc<QpRustStore>>,
+        live: &LiveSlideState,
+    ) -> (Value, Vec<Value>) {
+        let store_ptr = store.map(|s| Arc::as_ptr(s) as usize).unwrap_or(0);
+        if let Some((c_gen, ptr, obj_c, cls_c)) = self.counts_cache.read().as_ref() {
+            if *c_gen == live.edit_gen && *ptr == store_ptr {
+                return (obj_c.clone(), cls_c.clone());
+            }
+        }
+        let obj_c = compute_object_counts(store, live);
+        let cls_c = compute_class_counts(store, live);
+        *self.counts_cache.write() = Some((live.edit_gen, store_ptr, obj_c.clone(), cls_c.clone()));
+        (obj_c, cls_c)
     }
 
     /// Ensure `.qpdata` / `.qprust` object store, classes, and annotations are loaded once.
@@ -353,6 +387,7 @@ impl OpenedSlide {
             if !live.dirty {
                 live.classes = classes;
                 live.annotations = annotations;
+                live.edit_gen = live.edit_gen.wrapping_add(1);
             }
         }
         self.store_loaded.store(true, Ordering::SeqCst);
@@ -400,7 +435,9 @@ impl OpenedSlide {
             live.classes.shrink_to_fit();
             live.object_class_overrides.clear();
             live.object_class_overrides.shrink_to_fit();
+            live.edit_gen = live.edit_gen.wrapping_add(1);
         }
+        *self.counts_cache.write() = None;
         let old_store = self.store.write().take();
         *self.store_meta.write() = StoreMetaParsed::default();
         *self.qprust_path.write() = None;
@@ -415,16 +452,21 @@ impl Drop for OpenedSlide {
     }
 }
 
-struct PrefetchJob {
-    slide: Arc<OpenedSlide>,
-    level: usize,
-    tx0: u32,
-    ty0: u32,
-    tx1: u32,
-    ty1: u32,
-    z: u32,
-    t: u32,
-    channels: Vec<u32>,
+enum PrefetchJob {
+    WarmTiff {
+        slide: Arc<OpenedSlide>,
+    },
+    Halo {
+        slide: Arc<OpenedSlide>,
+        level: usize,
+        tx0: u32,
+        ty0: u32,
+        tx1: u32,
+        ty1: u32,
+        z: u32,
+        t: u32,
+        channels: Vec<u32>,
+    },
 }
 
 pub struct SlideManager {
@@ -478,18 +520,37 @@ impl SlideManager {
                 if cache::is_foreground_busy() {
                     continue;
                 }
-                if let Ok(tiff) = job.slide.tiff() {
-                    let _ = tiff.warm_tiles_region(
-                        job.slide.handle_id,
-                        job.level,
-                        job.tx0,
-                        job.ty0,
-                        job.tx1,
-                        job.ty1,
-                        job.z,
-                        job.t,
-                        &job.channels,
-                    );
+                match job {
+                    PrefetchJob::WarmTiff { slide } => {
+                        if slide.tiff_if_open().is_none() {
+                            let _ = slide.tiff();
+                        }
+                    }
+                    PrefetchJob::Halo {
+                        slide,
+                        level,
+                        tx0,
+                        ty0,
+                        tx1,
+                        ty1,
+                        z,
+                        t,
+                        channels,
+                    } => {
+                        if let Ok(tiff) = slide.tiff() {
+                            let _ = tiff.warm_tiles_region(
+                                slide.handle_id,
+                                level,
+                                tx0,
+                                ty0,
+                                tx1,
+                                ty1,
+                                z,
+                                t,
+                                &channels,
+                            );
+                        }
+                    }
                 }
             });
         Self {
@@ -881,6 +942,7 @@ impl SlideManager {
                 qprust_path: RwLock::new(None),
                 store_loaded: AtomicBool::new(false),
                 store_load_lock: Mutex::new(()),
+                store_mutate_lock: Mutex::new(()),
                 store_pins: AtomicU64::new(0),
                 live: RwLock::new(LiveSlideState {
                     classes: Vec::new(),
@@ -888,7 +950,9 @@ impl SlideManager {
                     annotations: Vec::new(),
                     channels,
                     dirty: false,
+                    edit_gen: 0,
                 }),
+                counts_cache: RwLock::new(None),
                 stats_applied: AtomicBool::new(true),
                 last_used: AtomicU64::new(tick),
             }));
@@ -929,6 +993,7 @@ impl SlideManager {
             qprust_path: RwLock::new(None),
             store_loaded: AtomicBool::new(false),
             store_load_lock: Mutex::new(()),
+            store_mutate_lock: Mutex::new(()),
             store_pins: AtomicU64::new(0),
             live: RwLock::new(LiveSlideState {
                 classes: Vec::new(),
@@ -936,7 +1001,9 @@ impl SlideManager {
                 annotations: Vec::new(),
                 channels,
                 dirty: false,
+                edit_gen: 0,
             }),
+            counts_cache: RwLock::new(None),
             stats_applied: AtomicBool::new(stats_applied || has_persisted),
             last_used: AtomicU64::new(tick),
         }))
@@ -1142,7 +1209,10 @@ impl SlideManager {
         }
 
         if cache_only {
-            return slide.tiff()?.composite_tile_region_cached(
+            let Some(tiff) = slide.tiff_if_open() else {
+                return Ok(false);
+            };
+            return tiff.composite_tile_region_cached(
                 slide.handle_id,
                 level,
                 x,
@@ -1197,6 +1267,22 @@ impl SlideManager {
         Ok(true)
     }
 
+    /// Quietly pre-open `TiffHandle` in the background once a slide settles so the first zoom tick
+    /// pays 0 ms of SMB IFD parsing. Never overwrites a pending tile-halo prefetch job.
+    pub fn enqueue_tiff_warmup(&self, slide: Arc<OpenedSlide>) {
+        if slide.tiff_if_open().is_some() {
+            return;
+        }
+        let (lock, cv) = &*self.prefetch_slot;
+        if let Ok(mut g) = lock.lock() {
+            if matches!(*g, Some(PrefetchJob::Halo { .. })) {
+                return;
+            }
+            *g = Some(PrefetchJob::WarmTiff { slide });
+            cv.notify_one();
+        }
+    }
+
     /// Replace any pending background halo prefetch job with the latest viewport halo.
     #[allow(clippy::too_many_arguments)]
     pub fn enqueue_halo_prefetch(
@@ -1216,7 +1302,7 @@ impl SlideManager {
         }
         let (lock, cv) = &*self.prefetch_slot;
         if let Ok(mut g) = lock.lock() {
-            *g = Some(PrefetchJob {
+            *g = Some(PrefetchJob::Halo {
                 slide,
                 level,
                 tx0,
@@ -1424,6 +1510,7 @@ impl SlideManager {
     ) -> Result<(usize, u64, Vec<Value>, Vec<String>), String> {
         let started = Instant::now();
         let _pin = slide.pin_store();
+        let _mutate = slide.store_mutate_lock.lock();
         let store_arc = slide
             .store
             .read()
@@ -1449,7 +1536,8 @@ impl SlideManager {
             live.classes = outcome.updated_classes;
             live.object_class_overrides = outcome.new_class_indices;
             live.dirty = true;
-            compute_class_counts(Some(&store_arc), &live)
+            live.edit_gen = live.edit_gen.wrapping_add(1);
+            slide.cached_counts(Some(&store_arc), &live).1
         };
 
         let elapsed_ms = started.elapsed().as_millis() as u64;
@@ -1513,6 +1601,7 @@ impl SlideManager {
             if !ann.rings.is_empty() {
                 live.annotations.push(ann.clone());
                 live.dirty = true;
+                live.edit_gen = live.edit_gen.wrapping_add(1);
             }
         }
         Ok((ann, poly_count, total_area))
@@ -1522,6 +1611,7 @@ impl SlideManager {
     /// via `qpdata_write.rs` and refresh the `.qprust` cache + mmap handle.
     pub fn save_slide(&self, slide: &OpenedSlide) -> Result<(String, String, usize), String> {
         let _pin = slide.pin_store();
+        let _mutate = slide.store_mutate_lock.lock();
         let qpdata_path = slide
             .entry
             .qpdata_path
@@ -1537,27 +1627,40 @@ impl SlideManager {
         // - Root object
         // - Live annotations (added / updated / deleted / subtracted)
         // - Existing detections/cells/tiles with live `object_class_overrides`
-        let (meta_bytes, objects, verts, wkb, meas) = build_updated_qprust_payload(slide);
+        let (snap_gen, meta_bytes, objects, verts, wkb, meas) = build_updated_qprust_payload(slide);
         let n_objects = objects.len();
 
-        let stage_qprust = self.data_dir.join(format!(
+        // Stage inside the `.qprust` cache directory so final rename is O(1) same-volume atomic
+        // (avoids writing a 466 MB `.qprust` file twice!).
+        let stage_dir = cache::qprust_cache_path(&qpdata_path.to_string_lossy(), 0, 0)
+            .and_then(|p| p.parent().map(PathBuf::from))
+            .unwrap_or_else(|| self.data_dir.clone());
+        let _ = fs::create_dir_all(&stage_dir);
+        let stage_qprust = stage_dir.join(format!(
             "save_stage_{}_{}.qprust",
             std::process::id(),
             self.lru_tick.fetch_add(1, Ordering::Relaxed)
         ));
-        if let Some(parent) = stage_qprust.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
         write_store_file_rust(&stage_qprust, 0, 0, &meta_bytes, &objects, &verts, &wkb, &meas)?;
+        drop(objects);
+        drop(verts);
+        drop(wkb);
+        drop(meas);
 
         let staged_store = QpRustStore::open(&stage_qprust, 0, 0)?;
-        write_store_to_qpdata(&staged_store, &qpdata_path, None, false)?;
+        let write_qp_res = write_store_to_qpdata(&staged_store, &qpdata_path, None, false);
         drop(staged_store);
-        let _ = fs::remove_file(&stage_qprust);
+        if let Err(e) = write_qp_res {
+            let _ = fs::remove_file(&stage_qprust);
+            return Err(e);
+        }
 
-        // Compute new `.qpdata` size + mtime and write refreshed `.qprust` cache keyed to it
-        let meta = fs::metadata(&qpdata_path)
-            .map_err(|e| format!("stat saved qpdata failed: {e}"))?;
+        // Compute new `.qpdata` size + mtime, patch the 16-byte header in `stage_qprust`, and
+        // move it directly into the keyed `.qprust` cache path (zero second 466 MB write!).
+        let meta = fs::metadata(&qpdata_path).map_err(|e| {
+            let _ = fs::remove_file(&stage_qprust);
+            format!("stat saved qpdata failed: {e}")
+        })?;
         let file_size = meta.len();
         let mtime_ms = meta
             .modified()
@@ -1573,38 +1676,48 @@ impl SlideManager {
         )
         .unwrap_or_else(|| qpdata_path.with_extension("qprust"));
 
-        write_store_file_rust(
-            &refreshed_qprust,
-            file_size,
-            mtime_ms,
-            &meta_bytes,
-            &objects,
-            &verts,
-            &wkb,
-            &meas,
-        )?;
+        if let Err(e) = patch_store_source_meta(&stage_qprust, file_size, mtime_ms) {
+            let _ = fs::remove_file(&stage_qprust);
+            return Err(e);
+        }
+        if let Some(parent) = refreshed_qprust.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        if fs::rename(&stage_qprust, &refreshed_qprust).is_err() {
+            let _ = fs::remove_file(&refreshed_qprust);
+            if fs::rename(&stage_qprust, &refreshed_qprust).is_err() {
+                fs::copy(&stage_qprust, &refreshed_qprust).map_err(|e| {
+                    let _ = fs::remove_file(&stage_qprust);
+                    format!("copy staged .qprust failed: {e}")
+                })?;
+                let _ = fs::remove_file(&stage_qprust);
+            }
+        }
+
         let new_store = Arc::new(QpRustStore::open(&refreshed_qprust, file_size, mtime_ms)?);
         let new_meta: StoreMetaParsed =
             serde_json::from_slice(&meta_bytes).unwrap_or_default();
 
-        // Swap live store & clear dirty flag
+        // Atomically swap live store + metadata + overrides under canonical lock order
+        // (`store` -> `store_meta` -> `qprust_path` -> `live` -> `counts_cache`).
+        // `store_mutate_lock` guarantees no `classify_slide` overlapped this save, so `new_store`
+        // already bakes in every `object_class_overrides` entry and clearing them stays aligned
+        // with `new_store`. Clear `dirty` ONLY if no annotation edit landed mid-save.
         {
             let mut s_lock = slide.store.write();
-            *s_lock = Some(Arc::clone(&new_store));
-        }
-        {
             let mut m_lock = slide.store_meta.write();
-            *m_lock = new_meta;
-        }
-        {
             let mut p_lock = slide.qprust_path.write();
-            *p_lock = Some(refreshed_qprust.clone());
-        }
-        {
             let mut live = slide.live.write();
+            *s_lock = Some(Arc::clone(&new_store));
+            *m_lock = new_meta;
+            *p_lock = Some(refreshed_qprust.clone());
             live.object_class_overrides.clear();
             live.object_class_overrides.shrink_to_fit();
-            live.dirty = false;
+            if live.edit_gen == snap_gen {
+                live.dirty = false;
+            }
+            live.edit_gen = live.edit_gen.wrapping_add(1);
+            *slide.counts_cache.write() = None;
         }
 
         // Warm R*-tree on refreshed store in background
@@ -2005,20 +2118,19 @@ pub fn compute_object_counts(store: Option<&Arc<QpRustStore>>, live: &LiveSlideS
 }
 
 pub fn compute_class_counts(store: Option<&Arc<QpRustStore>>, live: &LiveSlideState) -> Vec<Value> {
-    let mut counts: HashMap<i32, usize> = HashMap::new();
+    let n_classes = live.classes.len();
+    let mut counts = vec![0usize; n_classes];
     let mut unclassified = 0usize;
     if let Some(s) = store {
+        let overrides = live.object_class_overrides.as_slice();
+        let has_ov = overrides.len() == s.objects().len();
         for (i, o) in s.objects().iter().enumerate() {
             if !matches!(o.kind, KIND_CELL | KIND_DETECTION | KIND_TILE) {
                 continue;
             }
-            let cidx = live
-                .object_class_overrides
-                .get(i)
-                .copied()
-                .unwrap_or(o.class_idx);
-            if cidx >= 0 {
-                *counts.entry(cidx).or_insert(0) += 1;
+            let cidx = if has_ov { overrides[i] } else { o.class_idx };
+            if cidx >= 0 && (cidx as usize) < n_classes {
+                counts[cidx as usize] += 1;
             } else {
                 unclassified += 1;
             }
@@ -2026,10 +2138,9 @@ pub fn compute_class_counts(store: Option<&Arc<QpRustStore>>, live: &LiveSlideSt
     }
     let mut rows: Vec<(String, i32, usize)> = Vec::new();
     for (ci, spec) in live.classes.iter().enumerate() {
-        if let Some(&cnt) = counts.get(&(ci as i32)) {
-            if cnt > 0 {
-                rows.push((spec.name.clone(), spec.color, cnt));
-            }
+        let cnt = counts[ci];
+        if cnt > 0 {
+            rows.push((spec.name.clone(), spec.color, cnt));
         }
     }
     rows.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
@@ -2098,10 +2209,11 @@ pub fn subtract_artefact_from_annotations(
 
 fn build_updated_qprust_payload(
     slide: &OpenedSlide,
-) -> (Vec<u8>, Vec<CompactObject>, Vec<f32>, Vec<u8>, Vec<f32>) {
+) -> (u64, Vec<u8>, Vec<CompactObject>, Vec<f32>, Vec<u8>, Vec<f32>) {
     let store_opt = slide.store.read().clone();
     let old_meta = slide.store_meta.read().clone();
     let live = slide.live.read();
+    let snap_gen = live.edit_gen;
 
     let mut classes: Vec<StoreClassEntry> = live
         .classes
@@ -2118,10 +2230,25 @@ fn build_updated_qprust_payload(
         .collect();
 
     let mut names = old_meta.names.clone();
-    let mut objects = Vec::new();
-    let mut verts = Vec::new();
-    let mut wkb = Vec::new();
-    let mut meas = Vec::new();
+    let ann_verts_est: usize = live
+        .annotations
+        .iter()
+        .map(|a| a.rings.first().map_or(0, |r| r.len() * 2))
+        .sum();
+    let (cap_objs, cap_verts, cap_wkb, cap_meas) = if let Some(ref s) = store_opt {
+        (
+            s.objects().len() + live.annotations.len() + 1,
+            s.verts().len() + ann_verts_est,
+            s.wkb().len() + 64 * 1024,
+            s.meas().len(),
+        )
+    } else {
+        (live.annotations.len() + 1, ann_verts_est, 64 * 1024, 0)
+    };
+    let mut objects = Vec::with_capacity(cap_objs);
+    let mut verts = Vec::with_capacity(cap_verts);
+    let mut wkb = Vec::with_capacity(cap_wkb);
+    let mut meas = Vec::with_capacity(cap_meas);
 
     // 1. Root object (index 0)
     let (root_hi, root_lo) = store_opt
@@ -2238,6 +2365,11 @@ fn build_updated_qprust_payload(
         let old_verts = s.verts();
         let old_wkb = s.wkb();
         let old_meas = s.meas();
+        let overrides = if live.object_class_overrides.len() == s.objects().len() {
+            Some(live.object_class_overrides.as_slice())
+        } else {
+            None
+        };
 
         for (i, o) in s.objects().iter().enumerate() {
             if o.kind == KIND_ROOT || o.kind == KIND_ANNOTATION {
@@ -2245,10 +2377,8 @@ fn build_updated_qprust_payload(
             }
             let mut copy = *o;
             copy.parent_idx = 0;
-            copy.class_idx = live
-                .object_class_overrides
-                .get(i)
-                .copied()
+            copy.class_idx = overrides
+                .and_then(|ov| ov.get(i).copied())
                 .unwrap_or(o.class_idx);
 
             // Remap ROI vertices/WKB
@@ -2311,5 +2441,5 @@ fn build_updated_qprust_payload(
     new_meta.classes = classes;
     new_meta.names = names;
     let meta_bytes = serde_json::to_vec(&new_meta).unwrap_or_else(|_| b"{}".to_vec());
-    (meta_bytes, objects, verts, wkb, meas)
+    (snap_gen, meta_bytes, objects, verts, wkb, meas)
 }

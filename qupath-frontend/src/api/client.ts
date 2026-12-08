@@ -120,6 +120,7 @@ function normChange(r: AnnotationChange): AnnotationChange {
     ...r,
     annotation: r.annotation ? normAnnotation(r.annotation) : undefined,
     annotations: r.annotations ? r.annotations.map(normAnnotation) : undefined,
+    class_counts: r.class_counts ? r.class_counts.map(withColor) : undefined,
   };
 }
 
@@ -257,7 +258,7 @@ export const api = {
         max_y: Math.ceil(b.maxY),
         z,
         t,
-        max: 8000,
+        max: 1500,
       })}`,
       signal,
     );
@@ -324,10 +325,17 @@ function flattenMeasurements(t: MeasurementTable): MeasurementTable {
   return { ...t, rows };
 }
 
-export async function fetchBinary(url: string, signal?: AbortSignal): Promise<{ buffer: ArrayBuffer; headers: Headers }> {
+export async function fetchBinary(
+  url: string,
+  signal?: AbortSignal,
+): Promise<{ buffer: ArrayBuffer; headers: Headers; status: number }> {
   const res = await fetch(url, { signal });
   if (!res.ok) throw await failure(res);
-  return { buffer: await res.arrayBuffer(), headers: res.headers };
+  return {
+    buffer: res.status === 204 ? new ArrayBuffer(0) : await res.arrayBuffer(),
+    headers: res.headers,
+    status: res.status,
+  };
 }
 
 /**

@@ -817,6 +817,40 @@ pub fn write_store_file_rust(
     }
 }
 
+/// Patch only the 16-byte `(src_size, src_mtime_ms)` header fields of an existing `.qprust` file
+/// in place so `save_slide` never has to write a multi-hundred-MB `.qprust` file twice.
+pub fn patch_store_source_meta(
+    path: &Path,
+    src_size: u64,
+    src_mtime_ms: u64,
+) -> Result<(), String> {
+    use std::io::{Seek, SeekFrom};
+    let norm = crate::cache::normalize_os_path(path);
+    let mut f = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&norm)
+        .map_err(|e| format!("open .qprust for header patch failed: {e}"))?;
+    let mut magic = [0u8; 8];
+    use std::io::Read;
+    f.read_exact(&mut magic)
+        .map_err(|e| format!("read .qprust magic failed: {e}"))?;
+    if magic != MAGIC {
+        return Err("invalid .qprust magic".into());
+    }
+    let off = std::mem::offset_of!(FileHeader, src_size) as u64;
+    let mut buf = [0u8; 16];
+    buf[..8].copy_from_slice(&src_size.to_le_bytes());
+    buf[8..].copy_from_slice(&src_mtime_ms.to_le_bytes());
+    f.seek(SeekFrom::Start(off))
+        .map_err(|e| format!("seek .qprust header failed: {e}"))?;
+    f.write_all(&buf)
+        .map_err(|e| format!("patch .qprust header failed: {e}"))?;
+    f.flush()
+        .map_err(|e| format!("flush .qprust header failed: {e}"))?;
+    Ok(())
+}
+
 /// Write a `.qprust` binary columnar file atomically (via `.tmp` + rename).
 pub(crate) fn write_store_file(
     dst_path_str: &str,
