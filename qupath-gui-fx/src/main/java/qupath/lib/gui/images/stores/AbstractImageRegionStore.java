@@ -766,6 +766,19 @@ abstract class AbstractImageRegionStore<T> implements ImageRegionStore<T> {
 	}
 
 	/**
+	 * Optional hook invoked on the background {@code region-store-*} worker thread right after a tile
+	 * is obtained and before {@link #workerComplete} notifies listeners on the UI thread.
+	 * Subclasses may use this to pre-composite display RGB tiles off the JavaFX Application Thread.
+	 */
+	protected void onTileLoadedOffThread(
+			final ImageServer<T> server,
+			final RegionRequest request,
+			final T imgTile,
+			final Map<RegionRequest, T> targetCache) {
+		// Default no-op
+	}
+
+	/**
 	 * Worker for fetching image tiles asynchronously & adding to the tile cache.
 	 */
 	class DefaultTileWorker extends FutureTask<T> implements TileWorker<T> {
@@ -781,8 +794,14 @@ abstract class AbstractImageRegionStore<T> implements ImageRegionStore<T> {
 					// Check if the cache now contains the region
 					// (e.g. it came from a different viewer... probably shouldn't occur now)
 					T imgTile = cache.get(request);
-					if (imgTile != null)
+					if (imgTile != null) {
+						try {
+							onTileLoadedOffThread(server, request, imgTile, cache);
+						} catch (Throwable ex) {
+							logger.debug("Off-thread tile post-processing failed for {}: {}", request, ex.getMessage());
+						}
 						return imgTile;
+					}
 					// Check if any listener still requires this tile before issuing expensive SMB/disk I/O
 					if (!ensureTileReturned && !isTileRegionRequired(request))
 						return null;
@@ -790,18 +809,28 @@ abstract class AbstractImageRegionStore<T> implements ImageRegionStore<T> {
 					if (trackForegroundIo) {
 						qupath.lib.rust.RustSlideCache.beginForegroundIo();
 					}
+					T tile;
 					try {
 						if (server instanceof qupath.lib.images.servers.AbstractTileableImageServer tileable) {
 							@SuppressWarnings("unchecked")
-							T tile = (T) tileable.readTileForCache(request, cache);
-							return tile;
+							T t = (T) tileable.readTileForCache(request, cache);
+							tile = t;
+						} else {
+							tile = server.readRegion(request);
 						}
-						return server.readRegion(request);
 					} finally {
 						if (trackForegroundIo) {
 							qupath.lib.rust.RustSlideCache.endForegroundIo();
 						}
 					}
+					if (tile != null) {
+						try {
+							onTileLoadedOffThread(server, request, tile, cache);
+						} catch (Throwable ex) {
+							logger.debug("Off-thread tile post-processing failed for {}: {}", request, ex.getMessage());
+						}
+					}
+					return tile;
 				}
 
 			});

@@ -699,7 +699,7 @@ public class PathObjectPainter {
 
 
 		public Shape getShape(final ROI roi, final double downsample, final Rectangle clip) {
-			var shape = getShape(roi, downsample);
+			var shape = getShapeInternal(roi, downsample, clip);
 			// Painting performance is poor for extremely complex shapes
 			// Here, we try to get a cropped version of the shape when required
 			if (shape instanceof Area area && clip != null) {
@@ -709,7 +709,7 @@ public class PathObjectPainter {
 			return shape;
 		}
 
-		private Shape getShape(final ROI roi, final double downsample) {
+		private Shape getShapeInternal(final ROI roi, final double downsample, final Rectangle clip) {
 			if (roi instanceof RectangleROI) {
 				Rectangle2D rectangle = rectanglePool.getShape();
 				rectangle.setFrame(roi.getBoundsX(), roi.getBoundsY(), roi.getBoundsWidth(), roi.getBoundsHeight());
@@ -728,7 +728,7 @@ public class PathObjectPainter {
 				return line;
 			}
 
-			return DownsampledShapeCache.getShapeForDownsample(roi, downsample);
+			return DownsampledShapeCache.getShapeForDownsample(roi, downsample, clip);
 		}
 
     }

@@ -1382,6 +1382,33 @@ impl TiffHandle {
     where
         F: FnOnce(&[u8]),
     {
+        self.decompress_block_tls_maybe_swap_with(
+            ifd,
+            block_idx,
+            compressed,
+            block_w,
+            block_h,
+            samples,
+            false,
+            |buf, _| f(buf),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn decompress_block_tls_maybe_swap_with<F>(
+        &self,
+        ifd: &Ifd,
+        block_idx: usize,
+        compressed: &[u8],
+        block_w: usize,
+        block_h: usize,
+        samples: usize,
+        defer_endian_swap: bool,
+        f: F,
+    ) -> Result<(), String>
+    where
+        F: FnOnce(&[u8], bool),
+    {
         let bps = (ifd.bits_per_sample / 8) as usize;
         let expected_len = block_w * block_h * samples * bps;
 
@@ -1390,6 +1417,7 @@ impl TiffHandle {
             if tls.tile_buf.len() < expected_len {
                 tls.tile_buf.resize(expected_len, 0);
             }
+            let mut deferred_swap = false;
             let res = if ifd.predictor == 3 {
                 if tls.raw_buf.len() < expected_len {
                     tls.raw_buf.resize(expected_len, 0);
@@ -1441,13 +1469,19 @@ impl TiffHandle {
                             bps,
                             self.endian,
                         ),
-                        _ => fix_endianness(&mut tile_buf[..expected_len], bps, self.endian),
+                        _ => {
+                            if defer_endian_swap {
+                                deferred_swap = self.needs_endian_swap(bps);
+                            } else {
+                                fix_endianness(&mut tile_buf[..expected_len], bps, self.endian);
+                            }
+                        }
                     }
                 }
                 r
             };
             if res.is_ok() {
-                f(&tls.tile_buf[..expected_len]);
+                f(&tls.tile_buf[..expected_len], deferred_swap);
             }
             trim_tls_buf(&mut tls.tile_buf);
             res
@@ -1510,67 +1544,19 @@ impl TiffHandle {
         }
 
         if lvl.channels_per_ifd > 1 {
-            // Interleaved multi-sample IFD (e.g., RGB)
+            // Interleaved multi-sample IFD (e.g., RGB or chunky multiplex BigTIFF)
             let p_idx = self.plane_index(z, 0, t);
             let ifd = &lvl.planes[p_idx];
             let spp = ifd.samples_per_pixel as usize;
+            for &ch in channels {
+                if (ch as usize) >= spp {
+                    return Err(format!("Channel index {ch} out of bounds ({spp})"));
+                }
+            }
             let raw = self.read_single_ifd_region_decoupled_inner(ifd, x, y, w, h, spp, background)?;
             let npix = (w as usize) * (h as usize);
             if ifd.planar_config == 1 {
-                let ch_planes: Vec<(usize, &mut [u8])> = channels
-                    .iter()
-                    .map(|&ch| ch as usize)
-                    .zip(out.chunks_exact_mut(plane_bytes))
-                    .collect();
-                ch_planes.into_par_iter().for_each(|(ch, dst)| {
-                    if bps == 4 {
-                        if let (Ok(raw_u32), Ok(dst_u32)) = (
-                            bytemuck::try_cast_slice::<u8, u32>(&raw),
-                            bytemuck::try_cast_slice_mut::<u8, u32>(dst),
-                        ) {
-                            let mut src_i = ch;
-                            for d in dst_u32.iter_mut() {
-                                *d = raw_u32[src_i];
-                                src_i += spp;
-                            }
-                        } else {
-                            for i in 0..npix {
-                                let s0 = (i * spp + ch) * 4;
-                                let d0 = i * 4;
-                                dst[d0..d0 + 4].copy_from_slice(&raw[s0..s0 + 4]);
-                            }
-                        }
-                    } else if bps == 2 {
-                        if let (Ok(raw_u16), Ok(dst_u16)) = (
-                            bytemuck::try_cast_slice::<u8, u16>(&raw),
-                            bytemuck::try_cast_slice_mut::<u8, u16>(dst),
-                        ) {
-                            let mut src_i = ch;
-                            for d in dst_u16.iter_mut() {
-                                *d = raw_u16[src_i];
-                                src_i += spp;
-                            }
-                        } else {
-                            for i in 0..npix {
-                                let s0 = (i * spp + ch) * 2;
-                                let d0 = i * 2;
-                                dst[d0..d0 + 2].copy_from_slice(&raw[s0..s0 + 2]);
-                            }
-                        }
-                    } else if bps == 1 {
-                        let mut src_i = ch;
-                        for d in dst.iter_mut() {
-                            *d = raw[src_i];
-                            src_i += spp;
-                        }
-                    } else {
-                        for i in 0..npix {
-                            let s0 = (i * spp + ch) * bps;
-                            let d0 = i * bps;
-                            dst[d0..d0 + bps].copy_from_slice(&raw[s0..s0 + bps]);
-                        }
-                    }
-                });
+                deinterleave_chunky_region_into(&raw, npix, spp, bps, channels, out, plane_bytes);
             } else {
                 // Planar within single IFD
                 for (ci, &ch) in channels.iter().enumerate() {
@@ -2237,24 +2223,31 @@ impl TiffHandle {
             }
         }
 
-        // Fast hit: if requesting the exact full preferred overview level and it is already in OVERVIEW_RAM
-        if level == self.preferred_overview_level()
-            && x == 0
-            && y == 0
-            && w == lvl.meta.width
-            && h == lvl.meta.height
-        {
-            if let Some(ov) = crate::cache::get_overview_ram(handle_id, z, t) {
-                return crate::compositor::composite_overview_planes(
-                    &ov, ch_indices, mins, maxs, colors, invert, gamma, dst_w, dst_h, out,
-                )
-                .map_err(CompositeTileError::Error);
-            }
-        }
-
         if x >= lvl.meta.width || y >= lvl.meta.height {
             out.fill(bg);
             return Ok(());
+        }
+
+        // Fast hit: ANY full OR sub-region request at preferred_overview_level() hits OVERVIEW_RAM / .qpov!
+        // Avoids SMB tile reads AND keeps overview-level tiles from polluting TILE_RAM (reserved for Level 0/1).
+        let ov_lvl = self.preferred_overview_level();
+        if level == ov_lvl {
+            let ov_opt = crate::cache::get_overview_ram(handle_id, z, t).or_else(|| {
+                if !cache_only && ov_lvl > 0 {
+                    self.get_or_load_overview(handle_id, z, t).ok()
+                } else {
+                    None
+                }
+            });
+            if let Some(ov) = ov_opt {
+                if ov.width == lvl.meta.width && ov.height == lvl.meta.height {
+                    return crate::compositor::composite_overview_subregion(
+                        &ov, x, y, w, h, ch_indices, mins, maxs, colors, invert, gamma, dst_w,
+                        dst_h, out,
+                    )
+                    .map_err(CompositeTileError::Error);
+                }
+            }
         }
 
         let tw = lvl.meta.tile_width.max(1);
@@ -2343,6 +2336,15 @@ impl TiffHandle {
                     .planes
                     .get(self.plane_index(z, unique_ch[0], t))
                     .is_some_and(|ifd| ifd.is_tiled && ifd.tile_width == tw && ifd.tile_height == th);
+            let p0_idx = self.plane_index(z, 0, t);
+            let use_chunky_tiled = lvl.channels_per_ifd > 1
+                && lvl.planes.get(p0_idx).is_some_and(|ifd| {
+                    ifd.is_tiled
+                        && ifd.tile_width == tw
+                        && ifd.tile_height == th
+                        && ifd.planar_config == 1
+                        && (ifd.samples_per_pixel as u32) >= size_c
+                });
 
             if use_direct_tiled {
                 // Fast batched tiled OME-TIFF path: coalesce all missing (tile, ch) SMB reads on io_pool,
@@ -2518,8 +2520,189 @@ impl TiffHandle {
                     );
                     cached_tiles[grid_idx] = Some(updated);
                 }
+            } else if use_chunky_tiled {
+                // Fast batched chunky (planar=1) tiled IFD path: coalesce ALL missing tiles across
+                // the viewport into ONE parallel io_pool() read, then decompress + endian-swap +
+                // single-pass deinterleave ALL tiles in parallel on the global Rayon pool!
+                struct MissingChunkyTile {
+                    spec_idx: usize,
+                    block_idx: usize,
+                    off: u64,
+                    count: u64,
+                    target_w: u32,
+                    target_h: u32,
+                }
+
+                let ifd = &lvl.planes[p0_idx];
+                let spp = ifd.samples_per_pixel as usize;
+                let nc = size_c as usize;
+                let tiles_x = ifd.width.div_ceil(tw);
+                let expected_tile_bytes = (tw as usize) * (th as usize) * spp * bps;
+                let raw_uncompressed = ifd.compression == 1 && ifd.predictor <= 1;
+                let raw_swap_endian = self.needs_endian_swap(bps);
+
+                let mut spec_dims: Vec<(u32, u32)> = Vec::with_capacity(missing_specs.len());
+                let mut per_spec_decoded: Vec<Vec<(u32, Arc<Vec<u8>>)>> =
+                    (0..missing_specs.len()).map(|_| Vec::new()).collect();
+                let mut io_reqs: Vec<MissingChunkyTile> = Vec::with_capacity(missing_specs.len());
+
+                for (si, &(_, tx, ty, _)) in missing_specs.iter().enumerate() {
+                    let tile_x0 = tx * tw;
+                    let tile_y0 = ty * th;
+                    let target_w = (lvl.meta.width - tile_x0).min(tw);
+                    let target_h = (lvl.meta.height - tile_y0).min(th);
+                    spec_dims.push((target_w, target_h));
+                    let target_plane_bytes = (target_w as usize) * (target_h as usize) * bps;
+
+                    let b_idx = (ty * tiles_x + tx) as usize;
+                    let (off, count) =
+                        if b_idx < ifd.offsets.len() && b_idx < ifd.byte_counts.len() {
+                            (ifd.offsets[b_idx], ifd.byte_counts[b_idx])
+                        } else {
+                            (0, 0)
+                        };
+                    if off == 0 || count == 0 {
+                        let mut zeros = Vec::with_capacity(nc);
+                        for c in 0..size_c {
+                            zeros.push((c, Arc::new(vec![0u8; target_plane_bytes])));
+                        }
+                        per_spec_decoded[si] = zeros;
+                        continue;
+                    }
+                    if off.saturating_add(count) > self.file_len {
+                        return Err(CompositeTileError::Error(format!(
+                            "TIFF tile out of bounds: off={off} count={count}"
+                        )));
+                    }
+                    io_reqs.push(MissingChunkyTile {
+                        spec_idx: si,
+                        block_idx: b_idx,
+                        off,
+                        count,
+                        target_w,
+                        target_h,
+                    });
+                }
+
+                if !io_reqs.is_empty() {
+                    io_reqs.sort_by_key(|r| r.off);
+                    let mut chunks: Vec<CoalescedChunk> = Vec::with_capacity(io_reqs.len().min(32));
+                    for (i, r) in io_reqs.iter().enumerate() {
+                        let r_end = r.off.saturating_add(r.count);
+                        if let Some(last) = chunks.last_mut() {
+                            let merged_end = last.end_off.max(r_end);
+                            if r.off <= last.end_off.saturating_add(COALESCE_MAX_GAP)
+                                && merged_end.saturating_sub(last.start_off) <= COALESCE_MAX_CHUNK
+                            {
+                                last.end_off = merged_end;
+                                last.block_range.end = i + 1;
+                                continue;
+                            }
+                        }
+                        chunks.push(CoalescedChunk {
+                            start_off: r.off,
+                            end_off: r_end,
+                            block_range: i..i + 1,
+                        });
+                    }
+
+                    // Phase 1: Foreground SMB I/O on io_pool()
+                    let chunk_bufs = self
+                        .read_coalesced_chunks(&chunks, false)
+                        .map_err(CompositeTileError::Error)?;
+
+                    let mut tasks: Vec<(usize, usize)> = Vec::with_capacity(io_reqs.len());
+                    for (ci, chunk) in chunks.iter().enumerate() {
+                        for ri in chunk.block_range.clone() {
+                            tasks.push((ci, ri));
+                        }
+                    }
+
+                    // Phase 2: Parallel decompression + fused endian-swap + single-pass deinterleave
+                    let decode_one = |&(ci, ri): &(usize, usize)| -> Result<(usize, Vec<(u32, Arc<Vec<u8>>)>), String> {
+                        let chunk = &chunks[ci];
+                        let req = &io_reqs[ri];
+                        let rel = (req.off - chunk.start_off) as usize;
+                        let comp = &chunk_bufs[ci][rel..rel + req.count as usize];
+                        if raw_uncompressed && comp.len() >= expected_tile_bytes {
+                            let pairs = deinterleave_chunky_tile_to_planes(
+                                comp,
+                                tw as usize,
+                                req.target_w as usize,
+                                req.target_h as usize,
+                                spp,
+                                nc,
+                                bps,
+                                raw_swap_endian,
+                            );
+                            return Ok((req.spec_idx, pairs));
+                        }
+                        let mut out_pairs = Vec::new();
+                        self.decompress_block_tls_maybe_swap_with(
+                            ifd,
+                            req.block_idx,
+                            comp,
+                            tw as usize,
+                            th as usize,
+                            spp,
+                            true,
+                            |raw_tile, deferred_swap| {
+                                out_pairs = deinterleave_chunky_tile_to_planes(
+                                    raw_tile,
+                                    tw as usize,
+                                    req.target_w as usize,
+                                    req.target_h as usize,
+                                    spp,
+                                    nc,
+                                    bps,
+                                    deferred_swap,
+                                );
+                            },
+                        )?;
+                        Ok((req.spec_idx, out_pairs))
+                    };
+
+                    let decoded: Vec<(usize, Vec<(u32, Arc<Vec<u8>>)>)> = if tasks.len() > 1 {
+                        tasks
+                            .par_iter()
+                            .map(decode_one)
+                            .collect::<Result<Vec<_>, String>>()
+                            .map_err(CompositeTileError::Error)?
+                    } else {
+                        tasks
+                            .iter()
+                            .map(decode_one)
+                            .collect::<Result<Vec<_>, String>>()
+                            .map_err(CompositeTileError::Error)?
+                    };
+
+                    for (si, pairs) in decoded {
+                        per_spec_decoded[si] = pairs;
+                    }
+                }
+
+                for (si, (grid_idx, tx, ty, _)) in missing_specs.into_iter().enumerate() {
+                    let (target_w, target_h) = spec_dims[si];
+                    let key = TileCacheKey {
+                        handle_id,
+                        level: level as u32,
+                        tx,
+                        ty,
+                        z,
+                        t,
+                    };
+                    let updated = merge_tile_ram(
+                        key,
+                        target_w,
+                        target_h,
+                        ptype,
+                        size_c,
+                        std::mem::take(&mut per_spec_decoded[si]),
+                    );
+                    cached_tiles[grid_idx] = Some(updated);
+                }
             } else {
-                // General fallback for stripped or interleaved multi-sample IFDs
+                // General fallback for stripped or planar-in-IFD multi-sample IFDs
                 for (grid_idx, tx, ty, missing) in missing_specs {
                     let tile_x0 = tx * tw;
                     let tile_y0 = ty * th;
@@ -3369,21 +3552,454 @@ fn fix_endianness(buf: &mut [u8], bps: usize, endian: Endian) {
     }
     match bps {
         2 => {
-            for c in buf.chunks_exact_mut(2) {
-                c.swap(0, 1);
+            if let Ok(u16s) = bytemuck::try_cast_slice_mut::<u8, u16>(buf) {
+                for v in u16s.iter_mut() {
+                    *v = v.swap_bytes();
+                }
+            } else {
+                for c in buf.chunks_exact_mut(2) {
+                    c.swap(0, 1);
+                }
             }
         }
         4 => {
-            for c in buf.chunks_exact_mut(4) {
-                c.reverse();
+            if let Ok(u32s) = bytemuck::try_cast_slice_mut::<u8, u32>(buf) {
+                for v in u32s.iter_mut() {
+                    *v = v.swap_bytes();
+                }
+            } else {
+                for c in buf.chunks_exact_mut(4) {
+                    c.reverse();
+                }
             }
         }
         8 => {
-            for c in buf.chunks_exact_mut(8) {
-                c.reverse();
+            if let Ok(u64s) = bytemuck::try_cast_slice_mut::<u8, u64>(buf) {
+                for v in u64s.iter_mut() {
+                    *v = v.swap_bytes();
+                }
+            } else {
+                for c in buf.chunks_exact_mut(8) {
+                    c.reverse();
+                }
             }
         }
         _ => {}
+    }
+}
+
+/// Single-pass cache-friendly deinterleave (+ optional fused endian swap) of one chunky (`planar=1`)
+/// TIFF tile (`src_w` pixels per row, `spp` interleaved samples per pixel) into `nc` planar `Vec<u8>`
+/// buffers of dimensions `target_w x target_h`.
+#[allow(clippy::too_many_arguments)]
+fn deinterleave_chunky_tile_to_planes(
+    src: &[u8],
+    src_w: usize,
+    target_w: usize,
+    target_h: usize,
+    spp: usize,
+    nc: usize,
+    bps: usize,
+    swap_endian: bool,
+) -> Vec<(u32, Arc<Vec<u8>>)> {
+    let plane_bytes = target_w * target_h * bps;
+    let mut planes: Vec<Vec<u8>> = (0..nc).map(|_| vec![0u8; plane_bytes]).collect();
+    if target_w == 0 || target_h == 0 || nc == 0 {
+        return planes
+            .into_iter()
+            .enumerate()
+            .map(|(c, v)| (c as u32, Arc::new(v)))
+            .collect();
+    }
+
+    const CH_BLOCK: usize = 16;
+    match bps {
+        4 => {
+            if let Ok(src_u32) = bytemuck::try_cast_slice::<u8, u32>(src) {
+                let mut dst_u32s: Vec<&mut [u32]> = Vec::with_capacity(nc);
+                let mut all_aligned = true;
+                for p in &mut planes {
+                    if let Ok(s) = bytemuck::try_cast_slice_mut::<u8, u32>(p) {
+                        dst_u32s.push(s);
+                    } else {
+                        all_aligned = false;
+                        break;
+                    }
+                }
+                if all_aligned {
+                    let row_elems = src_w * spp;
+                    for ch0 in (0..nc).step_by(CH_BLOCK) {
+                        let ch1 = (ch0 + CH_BLOCK).min(nc);
+                        let sub_dst = &mut dst_u32s[ch0..ch1];
+                        if swap_endian {
+                            for ry in 0..target_h {
+                                let s_row = &src_u32[ry * row_elems..ry * row_elems + target_w * spp];
+                                let d_base = ry * target_w;
+                                for px in 0..target_w {
+                                    let base = px * spp + ch0;
+                                    for (k, dst) in sub_dst.iter_mut().enumerate() {
+                                        dst[d_base + px] = s_row[base + k].swap_bytes();
+                                    }
+                                }
+                            }
+                        } else {
+                            for ry in 0..target_h {
+                                let s_row = &src_u32[ry * row_elems..ry * row_elems + target_w * spp];
+                                let d_base = ry * target_w;
+                                for px in 0..target_w {
+                                    let base = px * spp + ch0;
+                                    for (k, dst) in sub_dst.iter_mut().enumerate() {
+                                        dst[d_base + px] = s_row[base + k];
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    return planes
+                        .into_iter()
+                        .enumerate()
+                        .map(|(c, v)| (c as u32, Arc::new(v)))
+                        .collect();
+                }
+            }
+            let row_bytes = src_w * spp * 4;
+            for ry in 0..target_h {
+                let s_row = &src[ry * row_bytes..];
+                let d_row = ry * target_w * 4;
+                for px in 0..target_w {
+                    let px_off = px * spp * 4;
+                    let d0 = d_row + px * 4;
+                    for c in 0..nc {
+                        let s0 = px_off + c * 4;
+                        let mut b = [s_row[s0], s_row[s0 + 1], s_row[s0 + 2], s_row[s0 + 3]];
+                        if swap_endian {
+                            b.reverse();
+                        }
+                        planes[c][d0..d0 + 4].copy_from_slice(&b);
+                    }
+                }
+            }
+        }
+        2 => {
+            if let Ok(src_u16) = bytemuck::try_cast_slice::<u8, u16>(src) {
+                let mut dst_u16s: Vec<&mut [u16]> = Vec::with_capacity(nc);
+                let mut all_aligned = true;
+                for p in &mut planes {
+                    if let Ok(s) = bytemuck::try_cast_slice_mut::<u8, u16>(p) {
+                        dst_u16s.push(s);
+                    } else {
+                        all_aligned = false;
+                        break;
+                    }
+                }
+                if all_aligned {
+                    let row_elems = src_w * spp;
+                    for ch0 in (0..nc).step_by(CH_BLOCK) {
+                        let ch1 = (ch0 + CH_BLOCK).min(nc);
+                        let sub_dst = &mut dst_u16s[ch0..ch1];
+                        if swap_endian {
+                            for ry in 0..target_h {
+                                let s_row = &src_u16[ry * row_elems..ry * row_elems + target_w * spp];
+                                let d_base = ry * target_w;
+                                for px in 0..target_w {
+                                    let base = px * spp + ch0;
+                                    for (k, dst) in sub_dst.iter_mut().enumerate() {
+                                        dst[d_base + px] = s_row[base + k].swap_bytes();
+                                    }
+                                }
+                            }
+                        } else {
+                            for ry in 0..target_h {
+                                let s_row = &src_u16[ry * row_elems..ry * row_elems + target_w * spp];
+                                let d_base = ry * target_w;
+                                for px in 0..target_w {
+                                    let base = px * spp + ch0;
+                                    for (k, dst) in sub_dst.iter_mut().enumerate() {
+                                        dst[d_base + px] = s_row[base + k];
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    return planes
+                        .into_iter()
+                        .enumerate()
+                        .map(|(c, v)| (c as u32, Arc::new(v)))
+                        .collect();
+                }
+            }
+            let row_bytes = src_w * spp * 2;
+            for ry in 0..target_h {
+                let s_row = &src[ry * row_bytes..];
+                let d_row = ry * target_w * 2;
+                for px in 0..target_w {
+                    let px_off = px * spp * 2;
+                    let d0 = d_row + px * 2;
+                    for c in 0..nc {
+                        let s0 = px_off + c * 2;
+                        let mut b = [s_row[s0], s_row[s0 + 1]];
+                        if swap_endian {
+                            b.swap(0, 1);
+                        }
+                        planes[c][d0..d0 + 2].copy_from_slice(&b);
+                    }
+                }
+            }
+        }
+        1 => {
+            let row_bytes = src_w * spp;
+            for ch0 in (0..nc).step_by(CH_BLOCK) {
+                let ch1 = (ch0 + CH_BLOCK).min(nc);
+                let sub_dst = &mut planes[ch0..ch1];
+                for ry in 0..target_h {
+                    let s_row = &src[ry * row_bytes..ry * row_bytes + target_w * spp];
+                    let d_base = ry * target_w;
+                    for px in 0..target_w {
+                        let base = px * spp + ch0;
+                        for (k, dst) in sub_dst.iter_mut().enumerate() {
+                            dst[d_base + px] = s_row[base + k];
+                        }
+                    }
+                }
+            }
+        }
+        8 => {
+            if let Ok(src_u64) = bytemuck::try_cast_slice::<u8, u64>(src) {
+                let mut dst_u64s: Vec<&mut [u64]> = Vec::with_capacity(nc);
+                let mut all_aligned = true;
+                for p in &mut planes {
+                    if let Ok(s) = bytemuck::try_cast_slice_mut::<u8, u64>(p) {
+                        dst_u64s.push(s);
+                    } else {
+                        all_aligned = false;
+                        break;
+                    }
+                }
+                if all_aligned {
+                    let row_elems = src_w * spp;
+                    for ch0 in (0..nc).step_by(CH_BLOCK) {
+                        let ch1 = (ch0 + CH_BLOCK).min(nc);
+                        let sub_dst = &mut dst_u64s[ch0..ch1];
+                        for ry in 0..target_h {
+                            let s_row = &src_u64[ry * row_elems..ry * row_elems + target_w * spp];
+                            let d_base = ry * target_w;
+                            for px in 0..target_w {
+                                let base = px * spp + ch0;
+                                for (k, dst) in sub_dst.iter_mut().enumerate() {
+                                    let v = s_row[base + k];
+                                    dst[d_base + px] = if swap_endian { v.swap_bytes() } else { v };
+                                }
+                            }
+                        }
+                    }
+                    return planes
+                        .into_iter()
+                        .enumerate()
+                        .map(|(c, v)| (c as u32, Arc::new(v)))
+                        .collect();
+                }
+            }
+            let row_bytes = src_w * spp * 8;
+            for ry in 0..target_h {
+                let s_row = &src[ry * row_bytes..];
+                let d_row = ry * target_w * 8;
+                for px in 0..target_w {
+                    let px_off = px * spp * 8;
+                    let d0 = d_row + px * 8;
+                    for c in 0..nc {
+                        let s0 = px_off + c * 8;
+                        let mut b = [0u8; 8];
+                        b.copy_from_slice(&s_row[s0..s0 + 8]);
+                        if swap_endian {
+                            b.reverse();
+                        }
+                        planes[c][d0..d0 + 8].copy_from_slice(&b);
+                    }
+                }
+            }
+        }
+        _ => {
+            let row_bytes = src_w * spp * bps;
+            for ry in 0..target_h {
+                let s_row = &src[ry * row_bytes..];
+                let d_row = ry * target_w * bps;
+                for px in 0..target_w {
+                    let px_off = px * spp * bps;
+                    let d0 = d_row + px * bps;
+                    for c in 0..nc {
+                        let s0 = px_off + c * bps;
+                        let dst_s = &mut planes[c][d0..d0 + bps];
+                        dst_s.copy_from_slice(&s_row[s0..s0 + bps]);
+                        if swap_endian {
+                            dst_s.reverse();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    planes
+        .into_iter()
+        .enumerate()
+        .map(|(c, v)| (c as u32, Arc::new(v)))
+        .collect()
+}
+
+/// Block-parallel single-pass deinterleave of chunky (`planar=1`) pixels into planar `out` slices.
+/// Reads `raw` sequentially once per block instead of scanning `raw` once per channel!
+fn deinterleave_chunky_region_into(
+    raw: &[u8],
+    npix: usize,
+    spp: usize,
+    bps: usize,
+    channels: &[u32],
+    out: &mut [u8],
+    plane_bytes: usize,
+) {
+    let nc = channels.len();
+    if npix == 0 || nc == 0 {
+        return;
+    }
+    const BLOCK_PIX: usize = 4096;
+    const CH_BLOCK: usize = 16;
+    let n_blocks = npix.div_ceil(BLOCK_PIX);
+    let sync_out = SyncMutBytes::new(out);
+
+    let process_block = |blk: usize| {
+        let px0 = blk * BLOCK_PIX;
+        let len = (npix - px0).min(BLOCK_PIX);
+        let blk_bytes = len * bps;
+        let blk_byte_off = px0 * bps;
+
+        for ch_slot0 in (0..nc).step_by(CH_BLOCK) {
+            let ch_slot1 = (ch_slot0 + CH_BLOCK).min(nc);
+            let sub_ch = &channels[ch_slot0..ch_slot1];
+            let sub_n = sub_ch.len();
+
+            match bps {
+                4 => {
+                    let src_ok = bytemuck::try_cast_slice::<u8, u32>(raw).ok();
+                    let mut dst_u32s: Vec<&mut [u32]> = Vec::with_capacity(sub_n);
+                    let mut all_aligned = src_ok.is_some();
+                    if all_aligned {
+                        for k in 0..sub_n {
+                            let ci = ch_slot0 + k;
+                            // Safety: distinct blocks [px0..px0+len) and distinct slots `ci` are strictly disjoint in `out`.
+                            let dst_b = unsafe {
+                                sync_out.slice_disjoint_mut(ci * plane_bytes + blk_byte_off, blk_bytes)
+                            };
+                            if let Ok(s) = bytemuck::try_cast_slice_mut::<u8, u32>(dst_b) {
+                                dst_u32s.push(s);
+                            } else {
+                                all_aligned = false;
+                                break;
+                            }
+                        }
+                    }
+                    if all_aligned {
+                        let raw_u32 = &src_ok.unwrap()[px0 * spp..(px0 + len) * spp];
+                        for i in 0..len {
+                            let base = i * spp;
+                            for k in 0..sub_n {
+                                dst_u32s[k][i] = raw_u32[base + sub_ch[k] as usize];
+                            }
+                        }
+                    } else {
+                        let raw_b = &raw[px0 * spp * 4..(px0 + len) * spp * 4];
+                        for k in 0..sub_n {
+                            let ci = ch_slot0 + k;
+                            let ch = sub_ch[k] as usize;
+                            let dst_b = unsafe {
+                                sync_out.slice_disjoint_mut(ci * plane_bytes + blk_byte_off, blk_bytes)
+                            };
+                            for i in 0..len {
+                                let s0 = (i * spp + ch) * 4;
+                                dst_b[i * 4..i * 4 + 4].copy_from_slice(&raw_b[s0..s0 + 4]);
+                            }
+                        }
+                    }
+                }
+                2 => {
+                    let src_ok = bytemuck::try_cast_slice::<u8, u16>(raw).ok();
+                    let mut dst_u16s: Vec<&mut [u16]> = Vec::with_capacity(sub_n);
+                    let mut all_aligned = src_ok.is_some();
+                    if all_aligned {
+                        for k in 0..sub_n {
+                            let ci = ch_slot0 + k;
+                            let dst_b = unsafe {
+                                sync_out.slice_disjoint_mut(ci * plane_bytes + blk_byte_off, blk_bytes)
+                            };
+                            if let Ok(s) = bytemuck::try_cast_slice_mut::<u8, u16>(dst_b) {
+                                dst_u16s.push(s);
+                            } else {
+                                all_aligned = false;
+                                break;
+                            }
+                        }
+                    }
+                    if all_aligned {
+                        let raw_u16 = &src_ok.unwrap()[px0 * spp..(px0 + len) * spp];
+                        for i in 0..len {
+                            let base = i * spp;
+                            for k in 0..sub_n {
+                                dst_u16s[k][i] = raw_u16[base + sub_ch[k] as usize];
+                            }
+                        }
+                    } else {
+                        let raw_b = &raw[px0 * spp * 2..(px0 + len) * spp * 2];
+                        for k in 0..sub_n {
+                            let ci = ch_slot0 + k;
+                            let ch = sub_ch[k] as usize;
+                            let dst_b = unsafe {
+                                sync_out.slice_disjoint_mut(ci * plane_bytes + blk_byte_off, blk_bytes)
+                            };
+                            for i in 0..len {
+                                let s0 = (i * spp + ch) * 2;
+                                dst_b[i * 2..i * 2 + 2].copy_from_slice(&raw_b[s0..s0 + 2]);
+                            }
+                        }
+                    }
+                }
+                1 => {
+                    let raw_b = &raw[px0 * spp..(px0 + len) * spp];
+                    let mut dsts: Vec<&mut [u8]> = Vec::with_capacity(sub_n);
+                    for k in 0..sub_n {
+                        let ci = ch_slot0 + k;
+                        dsts.push(unsafe {
+                            sync_out.slice_disjoint_mut(ci * plane_bytes + blk_byte_off, blk_bytes)
+                        });
+                    }
+                    for i in 0..len {
+                        let base = i * spp;
+                        for k in 0..sub_n {
+                            dsts[k][i] = raw_b[base + sub_ch[k] as usize];
+                        }
+                    }
+                }
+                _ => {
+                    let raw_b = &raw[px0 * spp * bps..(px0 + len) * spp * bps];
+                    for k in 0..sub_n {
+                        let ci = ch_slot0 + k;
+                        let ch = sub_ch[k] as usize;
+                        let dst_b = unsafe {
+                            sync_out.slice_disjoint_mut(ci * plane_bytes + blk_byte_off, blk_bytes)
+                        };
+                        for i in 0..len {
+                            let s0 = (i * spp + ch) * bps;
+                            let d0 = i * bps;
+                            dst_b[d0..d0 + bps].copy_from_slice(&raw_b[s0..s0 + bps]);
+                        }
+                    }
+                }
+            }
+        }
+    };
+
+    if n_blocks > 1 {
+        (0..n_blocks).into_par_iter().for_each(process_block);
+    } else {
+        process_block(0);
     }
 }
 
@@ -3556,7 +4172,9 @@ fn reverse_predictor_3_into(
                 row[i] = row[i].wrapping_add(row[i - samples]);
             }
         }
-        if cfg!(target_endian = "little") {
+        if bps == 4 {
+            unshuffle_4_planes_row(row, out_row, row_elems);
+        } else if cfg!(target_endian = "little") {
             for e in 0..row_elems {
                 for b in 0..bps {
                     out_row[e * bps + (bps - 1 - b)] = row[b * row_elems + e];
@@ -3669,7 +4287,7 @@ fn tile_ram_cap_for_total_bytes(total: Option<u64>) -> usize {
     const GIB: u64 = 1024 * 1024 * 1024;
     const MIB: usize = 1024 * 1024;
     match total {
-        Some(t) if t > 36 * GIB => 2048 * MIB,
+        Some(t) if t > 36 * GIB => 3072 * MIB,
         Some(t) if t >= 16 * GIB => 1024 * MIB,
         Some(t) if t >= 8 * GIB => 384 * MIB,
         Some(_) => 192 * MIB,
@@ -4020,20 +4638,78 @@ pub unsafe extern "C" fn qupath_tiff_read_region(
         unsafe { std::slice::from_raw_parts(channels_ptr, n_channels as usize).to_vec() }
     };
     let out = unsafe { std::slice::from_raw_parts_mut(out_ptr, out_len) };
-    // Fast path: if reading the exact full overview level for all channels, hit off-heap RAM / NVMe cache!
+    // Fast path: ANY full OR sub-region read at preferred_overview_level() (for ANY channel subset)
+    // slices directly from off-heap OVERVIEW_RAM / local NVMe .qpov without polluting TILE_RAM!
     let ov_lvl = handle.preferred_overview_level();
-    if (level as usize) == ov_lvl
-        && x == 0
-        && y == 0
-        && w == handle.levels[ov_lvl].meta.width
-        && h == handle.levels[ov_lvl].meta.height
-        && channels.len() == (handle.meta.size_c as usize)
-        && channels.iter().enumerate().all(|(i, &c)| c as usize == i)
-    {
-        if let Ok(ov) = handle.get_or_load_overview(handle_id, z, t) {
-            if out.len() >= ov.planes.len() {
-                out[..ov.planes.len()].copy_from_slice(&ov.planes);
-                return 0;
+    if (level as usize) == ov_lvl && z < handle.meta.size_z && t < handle.meta.size_t {
+        let lvl = &handle.levels[ov_lvl];
+        if x.checked_add(w).is_some_and(|x1| x1 <= lvl.meta.width)
+            && y.checked_add(h).is_some_and(|y1| y1 <= lvl.meta.height)
+            && channels.iter().all(|&c| c < handle.meta.size_c)
+        {
+            let bps = handle.meta.bytes_per_sample as usize;
+            let dst_plane_opt = (w as usize)
+                .checked_mul(h as usize)
+                .and_then(|px| px.checked_mul(bps));
+            let total_out_opt = dst_plane_opt.and_then(|pb| pb.checked_mul(channels.len()));
+            if let (Some(dst_plane_bytes), Some(total_out)) = (dst_plane_opt, total_out_opt) {
+                if out.len() >= total_out {
+                    let full_req = x == 0 && y == 0 && w == lvl.meta.width && h == lvl.meta.height;
+                    let ov_opt = crate::cache::get_overview_ram(handle_id, z, t).or_else(|| {
+                        if ov_lvl > 0 || full_req {
+                            handle.get_or_load_overview(handle_id, z, t).ok()
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some(ov) = ov_opt {
+                        if ov.width == lvl.meta.width
+                            && ov.height == lvl.meta.height
+                            && ov.bytes_per_sample == handle.meta.bytes_per_sample
+                        {
+                            let ov_w = ov.width as usize;
+                            let ov_h = ov.height as usize;
+                            let ov_plane_bytes = ov_w * ov_h * bps;
+                            if full_req
+                                && channels.len() == (ov.size_c as usize)
+                                && channels.iter().enumerate().all(|(i, &c)| c as usize == i)
+                            {
+                                out[..ov.planes.len()].copy_from_slice(&ov.planes);
+                            } else if full_req {
+                                for (ci, &c) in channels.iter().enumerate() {
+                                    let src = &ov.planes
+                                        [(c as usize) * ov_plane_bytes..(c as usize + 1) * ov_plane_bytes];
+                                    out[ci * dst_plane_bytes..(ci + 1) * dst_plane_bytes]
+                                        .copy_from_slice(src);
+                                }
+                            } else {
+                                let src_stride = ov_w * bps;
+                                let dst_stride = (w as usize) * bps;
+                                let x_byte_off = (x as usize) * bps;
+                                let y0 = y as usize;
+                                let hh = h as usize;
+                                for (ci, &c) in channels.iter().enumerate() {
+                                    let src_plane = &ov.planes
+                                        [(c as usize) * ov_plane_bytes..(c as usize + 1) * ov_plane_bytes];
+                                    let dst_plane =
+                                        &mut out[ci * dst_plane_bytes..(ci + 1) * dst_plane_bytes];
+                                    if w == ov.width {
+                                        let s0 = y0 * src_stride;
+                                        dst_plane.copy_from_slice(&src_plane[s0..s0 + dst_plane_bytes]);
+                                    } else {
+                                        for ry in 0..hh {
+                                            let s0 = (y0 + ry) * src_stride + x_byte_off;
+                                            let d0 = ry * dst_stride;
+                                            dst_plane[d0..d0 + dst_stride]
+                                                .copy_from_slice(&src_plane[s0..s0 + dst_stride]);
+                                        }
+                                    }
+                                }
+                            }
+                            return 0;
+                        }
+                    }
+                }
             }
         }
     }
@@ -5424,7 +6100,8 @@ mod tests {
         assert_eq!(tile_ram_cap_for_total_bytes(Some(12 * GIB)), 384 * MIB);
         assert_eq!(tile_ram_cap_for_total_bytes(Some(16 * GIB)), 1024 * MIB);
         assert_eq!(tile_ram_cap_for_total_bytes(Some(36 * GIB)), 1024 * MIB);
-        assert_eq!(tile_ram_cap_for_total_bytes(Some(48 * GIB)), 2048 * MIB);
+        assert_eq!(tile_ram_cap_for_total_bytes(Some(48 * GIB)), 3072 * MIB);
+        assert_eq!(tile_ram_cap_for_total_bytes(Some(64 * GIB)), 3072 * MIB);
     }
 
     #[test]
@@ -5487,6 +6164,690 @@ mod tests {
         let got = u16::from_ne_bytes([unaligned_out[off], unaligned_out[off + 1]]);
         assert_eq!(got, 32);
 
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Write a 2-level flattened-pyramid 2-channel FLOAT32 tiled TIFF (Little-Endian, uncompressed):
+    /// Level 0 = `l0_w x l0_h` (e.g. 1280x1024 > 1M px) with sparse/zero tile offsets so it's tiny on disk,
+    /// Level 1 = `l1_w x l1_h` (e.g. 320x256 <= 1M px -> `preferred_overview_level() == 1`) with real pixel data!
+    fn write_2level_pyramid_2ch_f32_tiff(
+        path: &Path,
+        l0_w: u32,
+        l0_h: u32,
+        l1_w: u32,
+        l1_h: u32,
+        tw: u32,
+        th: u32,
+        l1_planes: &[Vec<u8>; 2],
+    ) {
+        let mut buf: Vec<u8> = Vec::new();
+        buf.extend_from_slice(b"II");
+        buf.extend_from_slice(&42u16.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes()); // patched @ 4
+
+        let l0_nx = l0_w.div_ceil(tw);
+        let l0_ny = l0_h.div_ceil(th);
+        let l0_ntiles = (l0_nx * l0_ny) as usize;
+
+        let l1_nx = l1_w.div_ceil(tw);
+        let l1_ny = l1_h.div_ceil(th);
+        let l1_ntiles = (l1_nx * l1_ny) as usize;
+
+        let mut ifd_offsets: Vec<u32> = Vec::with_capacity(4);
+        let mut next_ptr_locs: Vec<usize> = Vec::with_capacity(4);
+
+        let push_entry = |b: &mut Vec<u8>, tag: u16, ty: u16, count: u32, val: u32| {
+            b.extend_from_slice(&tag.to_le_bytes());
+            b.extend_from_slice(&ty.to_le_bytes());
+            b.extend_from_slice(&count.to_le_bytes());
+            b.extend_from_slice(&val.to_le_bytes());
+        };
+
+        // Level 0 IFDs (2 channels, sparse zero offsets so file stays tiny)
+        let l0_zero_offs_off = buf.len() as u32;
+        for _ in 0..l0_ntiles {
+            buf.extend_from_slice(&0u32.to_le_bytes());
+        }
+        let l0_zero_cnts_off = buf.len() as u32;
+        for _ in 0..l0_ntiles {
+            buf.extend_from_slice(&0u32.to_le_bytes());
+        }
+        for _ch in 0..2 {
+            while buf.len() % 4 != 0 {
+                buf.push(0);
+            }
+            ifd_offsets.push(buf.len() as u32);
+            buf.extend_from_slice(&11u16.to_le_bytes());
+            push_entry(&mut buf, TAG_IMAGE_WIDTH, 4, 1, l0_w);
+            push_entry(&mut buf, TAG_IMAGE_LENGTH, 4, 1, l0_h);
+            push_entry(&mut buf, TAG_BITS_PER_SAMPLE, 3, 1, 32);
+            push_entry(&mut buf, TAG_COMPRESSION, 3, 1, 1);
+            push_entry(&mut buf, TAG_SAMPLES_PER_PIXEL, 3, 1, 1);
+            push_entry(&mut buf, TAG_PREDICTOR, 3, 1, 1);
+            push_entry(&mut buf, TAG_TILE_WIDTH, 4, 1, tw);
+            push_entry(&mut buf, TAG_TILE_LENGTH, 4, 1, th);
+            push_entry(&mut buf, TAG_TILE_OFFSETS, 4, l0_ntiles as u32, l0_zero_offs_off);
+            push_entry(&mut buf, TAG_TILE_BYTE_COUNTS, 4, l0_ntiles as u32, l0_zero_cnts_off);
+            push_entry(&mut buf, TAG_SAMPLE_FORMAT, 3, 1, 3);
+            next_ptr_locs.push(buf.len());
+            buf.extend_from_slice(&0u32.to_le_bytes());
+        }
+
+        // Level 1 IFDs (2 channels, real tiled F32 data)
+        for ch in 0..2 {
+            let mut tile_offs = Vec::with_capacity(l1_ntiles);
+            let mut tile_cnts = Vec::with_capacity(l1_ntiles);
+            for ty in 0..l1_ny {
+                for tx in 0..l1_nx {
+                    let mut tile_raw = vec![0u8; (tw * th * 4) as usize];
+                    for ry in 0..th {
+                        let gy = ty * th + ry;
+                        if gy >= l1_h {
+                            continue;
+                        }
+                        for rx in 0..tw {
+                            let gx = tx * tw + rx;
+                            if gx >= l1_w {
+                                continue;
+                            }
+                            let s = ((gy * l1_w + gx) as usize) * 4;
+                            let d = ((ry * tw + rx) as usize) * 4;
+                            tile_raw[d..d + 4].copy_from_slice(&l1_planes[ch][s..s + 4]);
+                        }
+                    }
+                    tile_offs.push(buf.len() as u32);
+                    tile_cnts.push(tile_raw.len() as u32);
+                    buf.extend_from_slice(&tile_raw);
+                }
+            }
+            while buf.len() % 4 != 0 {
+                buf.push(0);
+            }
+            let offs_off = buf.len() as u32;
+            for &o in &tile_offs {
+                buf.extend_from_slice(&o.to_le_bytes());
+            }
+            let cnts_off = buf.len() as u32;
+            for &c in &tile_cnts {
+                buf.extend_from_slice(&c.to_le_bytes());
+            }
+            while buf.len() % 4 != 0 {
+                buf.push(0);
+            }
+            ifd_offsets.push(buf.len() as u32);
+            buf.extend_from_slice(&11u16.to_le_bytes());
+            push_entry(&mut buf, TAG_IMAGE_WIDTH, 4, 1, l1_w);
+            push_entry(&mut buf, TAG_IMAGE_LENGTH, 4, 1, l1_h);
+            push_entry(&mut buf, TAG_BITS_PER_SAMPLE, 3, 1, 32);
+            push_entry(&mut buf, TAG_COMPRESSION, 3, 1, 1);
+            push_entry(&mut buf, TAG_SAMPLES_PER_PIXEL, 3, 1, 1);
+            push_entry(&mut buf, TAG_PREDICTOR, 3, 1, 1);
+            push_entry(&mut buf, TAG_TILE_WIDTH, 4, 1, tw);
+            push_entry(&mut buf, TAG_TILE_LENGTH, 4, 1, th);
+            push_entry(&mut buf, TAG_TILE_OFFSETS, 4, l1_ntiles as u32, offs_off);
+            push_entry(&mut buf, TAG_TILE_BYTE_COUNTS, 4, l1_ntiles as u32, cnts_off);
+            push_entry(&mut buf, TAG_SAMPLE_FORMAT, 3, 1, 3);
+            next_ptr_locs.push(buf.len());
+            buf.extend_from_slice(&0u32.to_le_bytes());
+        }
+
+        buf[4..8].copy_from_slice(&ifd_offsets[0].to_le_bytes());
+        for i in 0..3 {
+            let loc = next_ptr_locs[i];
+            buf[loc..loc + 4].copy_from_slice(&ifd_offsets[i + 1].to_le_bytes());
+        }
+        std::fs::write(path, &buf).unwrap();
+    }
+
+    #[test]
+    fn overview_subregion_read_and_cached_composite_hit_overview_ram_without_polluting_tile_ram() {
+        let pid = std::process::id();
+        let path = std::env::temp_dir().join(format!("qupath_test_ov_subregion_{pid}.tif"));
+
+        // Level 0: 1280x1024 (> 1M px), Level 1: 320x256 (<= 1M px -> preferred_overview_level() == 1!)
+        let (l0_w, l0_h) = (1280u32, 1024u32);
+        let (l1_w, l1_h) = (320u32, 256u32);
+        let (tw, th) = (128u32, 128u32);
+        let mut l1_planes: [Vec<u8>; 2] = [
+            vec![0u8; (l1_w * l1_h * 4) as usize],
+            vec![0u8; (l1_w * l1_h * 4) as usize],
+        ];
+        for ch in 0..2usize {
+            for y in 0..l1_h as usize {
+                for x in 0..l1_w as usize {
+                    let v = ((x * 7 + y * 13 + ch * 97) % 256) as f32;
+                    let off = (y * l1_w as usize + x) * 4;
+                    l1_planes[ch][off..off + 4].copy_from_slice(&v.to_ne_bytes());
+                }
+            }
+        }
+        write_2level_pyramid_2ch_f32_tiff(&path, l0_w, l0_h, l1_w, l1_h, tw, th, &l1_planes);
+
+        let path_c = CString::new(path.to_string_lossy().as_bytes()).unwrap();
+        let hid = unsafe { qupath_tiff_open(path_c.as_ptr(), 0, std::ptr::null_mut()) };
+        assert!(hid > 0);
+        assert_eq!(qupath_tiff_is_overview_in_ram(hid, 0, 0), 0);
+
+        // 1. Cold tile-aligned sub-region read at overview level (level=1) for channel subset [1]:
+        //    MUST populate OVERVIEW_RAM, match full level pixel-for-pixel, and NOT insert into TILE_RAM!
+        let (rx, ry, rw, rh) = (128u32, 0u32, 128u32, 128u32);
+        let mut sub_ch1 = vec![0u8; (rw * rh * 4) as usize];
+        let ch_sub = [1u32];
+        let rc = unsafe {
+            qupath_tiff_read_region(
+                hid,
+                1,
+                rx,
+                ry,
+                rw,
+                rh,
+                0,
+                0,
+                ch_sub.as_ptr(),
+                1,
+                sub_ch1.as_mut_ptr(),
+                sub_ch1.len(),
+            )
+        };
+        assert_eq!(rc, 0);
+        assert_eq!(
+            qupath_tiff_is_overview_in_ram(hid, 0, 0),
+            1,
+            "sub-region read at preferred_overview_level() must warm OVERVIEW_RAM"
+        );
+        // Verify exact pixel match vs ground truth l1_planes[1]
+        for y in 0..rh as usize {
+            let s0 = ((ry as usize + y) * l1_w as usize + rx as usize) * 4;
+            let d0 = y * (rw as usize) * 4;
+            assert_eq!(
+                &sub_ch1[d0..d0 + (rw as usize) * 4],
+                &l1_planes[1][s0..s0 + (rw as usize) * 4]
+            );
+        }
+        // Verify TILE_RAM was NOT polluted by overview-level tiles!
+        for ty in 0..2u32 {
+            for tx in 0..3u32 {
+                let key = TileCacheKey {
+                    handle_id: hid,
+                    level: 1,
+                    tx,
+                    ty,
+                    z: 0,
+                    t: 0,
+                };
+                assert!(
+                    get_tile_ram(key).is_none(),
+                    "overview tile ({tx},{ty}) must NOT pollute TILE_RAM"
+                );
+            }
+        }
+
+        // 2. Arbitrary unaligned sub-region (37, 29, 113, 87) with reversed channel order [1, 0]
+        let (ux, uy, uw, uh) = (37u32, 29u32, 113u32, 87u32);
+        let ch_rev = [1u32, 0u32];
+        let plane_b = (uw * uh * 4) as usize;
+        let mut sub_rev = vec![0u8; plane_b * 2];
+        let rc = unsafe {
+            qupath_tiff_read_region(
+                hid,
+                1,
+                ux,
+                uy,
+                uw,
+                uh,
+                0,
+                0,
+                ch_rev.as_ptr(),
+                2,
+                sub_rev.as_mut_ptr(),
+                sub_rev.len(),
+            )
+        };
+        assert_eq!(rc, 0);
+        for (slot, &ch) in ch_rev.iter().enumerate() {
+            let dst_p = &sub_rev[slot * plane_b..(slot + 1) * plane_b];
+            for y in 0..uh as usize {
+                let s0 = ((uy as usize + y) * l1_w as usize + ux as usize) * 4;
+                let d0 = y * (uw as usize) * 4;
+                assert_eq!(
+                    &dst_p[d0..d0 + (uw as usize) * 4],
+                    &l1_planes[ch as usize][s0..s0 + (uw as usize) * 4]
+                );
+            }
+        }
+
+        // 3. qupath_tiff_composite_tile_cached at level == preferred_overview_level() hits OVERVIEW_RAM
+        //    for BOTH 1:1 sub-region AND resampled sub-region (dst_w != w), with exact parity vs full composite_overview_planes!
+        let ch_i = [0i32, 1i32];
+        let mins = [0.0f32, 0.0f32];
+        let maxs = [255.0f32, 255.0f32];
+        let cols_u32 = [0x00FF0000u32, 0x0000FF00u32];
+        let cols_i = [cols_u32[0] as i32, cols_u32[1] as i32];
+
+        // Ground-truth full 1:1 overview composite
+        let mut full_ov_rgb = vec![0u32; (l1_w * l1_h) as usize];
+        let ov_arc = crate::cache::get_overview_ram(hid, 0, 0).expect("overview must be in OVERVIEW_RAM");
+        crate::compositor::composite_overview_planes(
+            &ov_arc,
+            &[0, 1],
+            &mins,
+            &maxs,
+            &cols_u32,
+            false,
+            1.0,
+            l1_w,
+            l1_h,
+            &mut full_ov_rgb,
+        )
+        .unwrap();
+
+        // 3a. 1:1 sub-region (ux, uy, uw, uh) via qupath_tiff_composite_tile_cached -> returns 0!
+        let mut out_sub_1to1 = vec![0i32; (uw * uh) as usize];
+        let rc = unsafe {
+            qupath_tiff_composite_tile_cached(
+                hid as i64,
+                1,
+                ux as i32,
+                uy as i32,
+                uw as i32,
+                uh as i32,
+                0,
+                0,
+                ch_i.as_ptr(),
+                2,
+                mins.as_ptr(),
+                maxs.as_ptr(),
+                cols_i.as_ptr(),
+                0,
+                1.0,
+                uw as i32,
+                uh as i32,
+                out_sub_1to1.as_mut_ptr(),
+            )
+        };
+        assert_eq!(rc, 0, "1:1 overview sub-region must hit OVERVIEW_RAM in composite_tile_cached");
+        for y in 0..uh as usize {
+            for x in 0..uw as usize {
+                let got = out_sub_1to1[y * uw as usize + x] as u32;
+                let exp = full_ov_rgb[(uy as usize + y) * l1_w as usize + (ux as usize + x)];
+                assert_eq!(got, exp, "1:1 overview sub-region pixel mismatch at ({x},{y})");
+            }
+        }
+
+        // 3b. Resampled sub-region (ux, uy, uw, uh) -> (89, 71) with invert=true, gamma=1.4 via composite_tile_cached!
+        let (dw, dh) = (89u32, 71u32);
+        let mut out_sub_res = vec![0i32; (dw * dh) as usize];
+        let rc = unsafe {
+            qupath_tiff_composite_tile_cached(
+                hid as i64,
+                1,
+                ux as i32,
+                uy as i32,
+                uw as i32,
+                uh as i32,
+                0,
+                0,
+                ch_i.as_ptr(),
+                2,
+                mins.as_ptr(),
+                maxs.as_ptr(),
+                cols_i.as_ptr(),
+                1,
+                1.4,
+                dw as i32,
+                dh as i32,
+                out_sub_res.as_mut_ptr(),
+            )
+        };
+        assert_eq!(rc, 0, "resampled overview sub-region must hit OVERVIEW_RAM in composite_tile_cached");
+        // Build cropped OverviewData ground truth and compare against composite_overview_planes!
+        let mut cropped_planes = vec![0u8; (uw * uh * 4 * 2) as usize];
+        for c in 0..2usize {
+            let dst_base = c * (uw * uh * 4) as usize;
+            for y in 0..uh as usize {
+                let s0 = ((uy as usize + y) * l1_w as usize + ux as usize) * 4;
+                let d0 = dst_base + y * (uw as usize) * 4;
+                cropped_planes[d0..d0 + (uw as usize) * 4]
+                    .copy_from_slice(&l1_planes[c][s0..s0 + (uw as usize) * 4]);
+            }
+        }
+        let cropped_ov = crate::cache::OverviewData {
+            level: 1,
+            width: uw,
+            height: uh,
+            size_c: 2,
+            pixel_type_code: PIXEL_FLOAT32,
+            bytes_per_sample: 4,
+            is_rgb: false,
+            planes: cropped_planes,
+            stats: Vec::new(),
+            stats_json: "[]".into(),
+        };
+        let mut ref_res = vec![0u32; (dw * dh) as usize];
+        crate::compositor::composite_overview_planes(
+            &cropped_ov,
+            &[0, 1],
+            &mins,
+            &maxs,
+            &cols_u32,
+            true,
+            1.4,
+            dw,
+            dh,
+            &mut ref_res,
+        )
+        .unwrap();
+        let got_res: Vec<u32> = out_sub_res.iter().map(|&v| v as u32).collect();
+        assert_eq!(got_res, ref_res, "resampled overview sub-region parity mismatch");
+
+        // 3c. Partial out-of-bounds sub-region extending past l1_w x l1_h clips cleanly to bg
+        let (ox, oy, ow, oh) = (280u32, 220u32, 64u32, 64u32);
+        let mut out_oob = vec![0i32; (ow * oh) as usize];
+        let rc = unsafe {
+            qupath_tiff_composite_tile_cached(
+                hid as i64,
+                1,
+                ox as i32,
+                oy as i32,
+                ow as i32,
+                oh as i32,
+                0,
+                0,
+                ch_i.as_ptr(),
+                2,
+                mins.as_ptr(),
+                maxs.as_ptr(),
+                cols_i.as_ptr(),
+                0,
+                1.0,
+                ow as i32,
+                oh as i32,
+                out_oob.as_mut_ptr(),
+            )
+        };
+        assert_eq!(rc, 0);
+        // Valid pixel (0, 0) corresponds to (280, 220)
+        assert_eq!(
+            out_oob[0] as u32,
+            full_ov_rgb[oy as usize * l1_w as usize + ox as usize]
+        );
+        // Out-of-bounds pixel (45, 45) -> (325, 265) >= (320, 256) must be black bg 0xFF000000
+        assert_eq!(out_oob[45 * ow as usize + 45] as u32, 0xFF000000);
+
+        // Still ZERO overview tiles in TILE_RAM!
+        for ty in 0..2u32 {
+            for tx in 0..3u32 {
+                assert!(get_tile_ram(TileCacheKey {
+                    handle_id: hid,
+                    level: 1,
+                    tx,
+                    ty,
+                    z: 0,
+                    t: 0,
+                })
+                .is_none());
+            }
+        }
+
+        qupath_tiff_close(hid);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn batched_chunky_big_endian_f32_10ch_deflate_tiled_parity() {
+        use std::io::Write;
+
+        let pid = std::process::id();
+        let path = std::env::temp_dir().join(format!("qupath_test_chunky_be_f32_10ch_{pid}.tif"));
+
+        // Synthetic 10-ch FLOAT32 Big-Endian ("MM"), planar=1 chunky, Adobe-Deflate (8) tiled BigTIFF,
+        // non-tile-multiple edge dimensions (80x70 with 32x32 tiles -> 3x3 = 9 tiles!).
+        let img_w = 80u32;
+        let img_h = 70u32;
+        let tw = 32u32;
+        let th = 32u32;
+        let spp = 10u32;
+        let tiles_x = img_w.div_ceil(tw);
+        let tiles_y = img_h.div_ceil(th);
+        let n_tiles = (tiles_x * tiles_y) as usize;
+
+        let mut truth_f32: Vec<Vec<f32>> = (0..spp as usize)
+            .map(|c| {
+                let mut v = Vec::with_capacity((img_w * img_h) as usize);
+                for y in 0..img_h {
+                    for x in 0..img_w {
+                        v.push(((x * 3 + y * 5 + (c as u32) * 19) % 256) as f32 + (c as f32) * 0.25);
+                    }
+                }
+                v
+            })
+            .collect();
+
+        // Build Big-Endian TIFF ("MM")
+        let mut buf: Vec<u8> = Vec::new();
+        buf.extend_from_slice(b"MM");
+        buf.extend_from_slice(&42u16.to_be_bytes());
+        buf.extend_from_slice(&0u32.to_be_bytes()); // patch @ 4
+
+        let mut tile_offs = Vec::with_capacity(n_tiles);
+        let mut tile_cnts = Vec::with_capacity(n_tiles);
+        for ty in 0..tiles_y {
+            for tx in 0..tiles_x {
+                let mut raw_be = vec![0u8; (tw * th * spp * 4) as usize];
+                for ry in 0..th {
+                    let gy = ty * th + ry;
+                    if gy >= img_h {
+                        continue;
+                    }
+                    for rx in 0..tw {
+                        let gx = tx * tw + rx;
+                        if gx >= img_w {
+                            continue;
+                        }
+                        let pix_idx = (gy * img_w + gx) as usize;
+                        let dst_px = (ry * tw + rx) as usize;
+                        for c in 0..spp as usize {
+                            let d0 = (dst_px * spp as usize + c) * 4;
+                            raw_be[d0..d0 + 4].copy_from_slice(&truth_f32[c][pix_idx].to_be_bytes());
+                        }
+                    }
+                }
+                let mut enc =
+                    flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+                enc.write_all(&raw_be).unwrap();
+                let comp = enc.finish().unwrap();
+                tile_offs.push(buf.len() as u32);
+                tile_cnts.push(comp.len() as u32);
+                buf.extend_from_slice(&comp);
+            }
+        }
+        while buf.len() % 4 != 0 {
+            buf.push(0);
+        }
+        let bps_off = buf.len() as u32;
+        for _ in 0..spp {
+            buf.extend_from_slice(&32u16.to_be_bytes());
+        }
+        let sf_off = buf.len() as u32;
+        for _ in 0..spp {
+            buf.extend_from_slice(&3u16.to_be_bytes()); // FLOAT
+        }
+        while buf.len() % 4 != 0 {
+            buf.push(0);
+        }
+        let offs_off = buf.len() as u32;
+        for &o in &tile_offs {
+            buf.extend_from_slice(&o.to_be_bytes());
+        }
+        let cnts_off = buf.len() as u32;
+        for &c in &tile_cnts {
+            buf.extend_from_slice(&c.to_be_bytes());
+        }
+        while buf.len() % 4 != 0 {
+            buf.push(0);
+        }
+        let ifd_off = buf.len() as u32;
+        buf[4..8].copy_from_slice(&ifd_off.to_be_bytes());
+
+        // 12 sorted BE TIFF tags
+        let push_be = |b: &mut Vec<u8>, tag: u16, ty: u16, count: u32, val: u32| {
+            b.extend_from_slice(&tag.to_be_bytes());
+            b.extend_from_slice(&ty.to_be_bytes());
+            b.extend_from_slice(&count.to_be_bytes());
+            if ty == 3 && count == 1 {
+                b.extend_from_slice(&(val as u16).to_be_bytes());
+                b.extend_from_slice(&0u16.to_be_bytes());
+            } else {
+                b.extend_from_slice(&val.to_be_bytes());
+            }
+        };
+        buf.extend_from_slice(&12u16.to_be_bytes());
+        push_be(&mut buf, TAG_IMAGE_WIDTH, 4, 1, img_w);
+        push_be(&mut buf, TAG_IMAGE_LENGTH, 4, 1, img_h);
+        push_be(&mut buf, TAG_BITS_PER_SAMPLE, 3, spp, bps_off);
+        push_be(&mut buf, TAG_COMPRESSION, 3, 1, 8); // Adobe-Deflate
+        push_be(&mut buf, TAG_SAMPLES_PER_PIXEL, 3, 1, spp);
+        push_be(&mut buf, TAG_PLANAR_CONFIG, 3, 1, 1); // Chunky!
+        push_be(&mut buf, TAG_PREDICTOR, 3, 1, 1);
+        push_be(&mut buf, TAG_TILE_WIDTH, 4, 1, tw);
+        push_be(&mut buf, TAG_TILE_LENGTH, 4, 1, th);
+        push_be(&mut buf, TAG_TILE_OFFSETS, 4, n_tiles as u32, offs_off);
+        push_be(&mut buf, TAG_TILE_BYTE_COUNTS, 4, n_tiles as u32, cnts_off);
+        push_be(&mut buf, TAG_SAMPLE_FORMAT, 3, spp, sf_off);
+        buf.extend_from_slice(&0u32.to_be_bytes());
+        std::fs::write(&path, &buf).unwrap();
+
+        let path_c = CString::new(path.to_string_lossy().as_bytes()).unwrap();
+        let hid = unsafe { qupath_tiff_open(path_c.as_ptr(), 0, std::ptr::null_mut()) };
+        assert!(hid > 0);
+        let handle = {
+            let reg = registry().read();
+            reg.by_id.get(&hid).cloned().unwrap()
+        };
+        assert_eq!(handle.meta.size_c, spp);
+        assert_eq!(handle.levels[0].channels_per_ifd, spp);
+
+        // 1. Verify read_level_region (single-pass block-parallel deinterleave) matches truth_f32 bit-for-bit!
+        let all_ch: Vec<u32> = (0..spp).collect();
+        let plane_bytes = (img_w * img_h * 4) as usize;
+        let mut raw_read = vec![0u8; plane_bytes * spp as usize];
+        handle
+            .read_level_region(0, 0, 0, img_w, img_h, 0, 0, &all_ch, &mut raw_read)
+            .unwrap();
+        for c in 0..spp as usize {
+            let got_f32: &[f32] =
+                bytemuck::cast_slice(&raw_read[c * plane_bytes..(c + 1) * plane_bytes]);
+            assert_eq!(got_f32, &truth_f32[c][..], "read_level_region mismatch on ch {c}");
+        }
+        // Keep truth_f32 alive check satisfied cleanly
+        let _ = &mut truth_f32;
+
+        // 2. Verify batched chunky tiled composite_tile_region across ALL 9 tiles (1:1 and resampled)
+        //    produces exact pixel parity vs OverviewData ground truth built from read_level_region!
+        let ov_truth = crate::cache::OverviewData {
+            level: 0,
+            width: img_w,
+            height: img_h,
+            size_c: spp,
+            pixel_type_code: PIXEL_FLOAT32,
+            bytes_per_sample: 4,
+            is_rgb: false,
+            planes: raw_read,
+            stats: Vec::new(),
+            stats_json: "[]".into(),
+        };
+        let sel_ch: [u32; 4] = [0, 3, 7, 9];
+        let mins = [0.0f32, 10.0, 5.0, 20.0];
+        let maxs = [255.0f32, 240.0, 250.0, 230.0];
+        let colors = [0x00FF0000u32, 0x0000FF00, 0x000000FF, 0x00FFFF00];
+
+        // 2a. Full 80x70 1:1 (spans all 3x3 = 9 tiles including right/bottom/corner edges!)
+        let mut got_1to1 = vec![0u32; (img_w * img_h) as usize];
+        handle
+            .composite_tile_region(
+                hid, 0, 0, 0, img_w, img_h, 0, 0, &sel_ch, &mins, &maxs, &colors, false, 1.0,
+                img_w, img_h, &mut got_1to1,
+            )
+            .unwrap();
+        let mut exp_1to1 = vec![0u32; (img_w * img_h) as usize];
+        crate::compositor::composite_overview_planes(
+            &ov_truth, &sel_ch, &mins, &maxs, &colors, false, 1.0, img_w, img_h, &mut exp_1to1,
+        )
+        .unwrap();
+        assert_eq!(got_1to1, exp_1to1, "batched chunky 1:1 parity mismatch");
+
+        // 2b. Resampled 61x53 with invert + gamma across all 9 tiles
+        let (dw, dh) = (61u32, 53u32);
+        let mut got_res = vec![0u32; (dw * dh) as usize];
+        handle
+            .composite_tile_region(
+                hid, 0, 0, 0, img_w, img_h, 0, 0, &sel_ch, &mins, &maxs, &colors, true, 1.35,
+                dw, dh, &mut got_res,
+            )
+            .unwrap();
+        let mut exp_res = vec![0u32; (dw * dh) as usize];
+        crate::compositor::composite_overview_planes(
+            &ov_truth, &sel_ch, &mins, &maxs, &colors, true, 1.35, dw, dh, &mut exp_res,
+        )
+        .unwrap();
+        assert_eq!(got_res, exp_res, "batched chunky resampled parity mismatch");
+
+        // 2c. Verify ALL 10 channels of every tile were populated in TILE_RAM in one batched pass:
+        //     querying a COMPLETELY DIFFERENT channel subset [2, 5, 8] via composite_tile_cached returns 0!
+        let alt_ch_i = [2i32, 5i32, 8i32];
+        let alt_mins = [0.0f32; 3];
+        let alt_maxs = [255.0f32; 3];
+        let alt_cols_u32 = [0x00FF00FFu32, 0x0000FFFF, 0x00FFFFFF];
+        let alt_cols_i = [
+            alt_cols_u32[0] as i32,
+            alt_cols_u32[1] as i32,
+            alt_cols_u32[2] as i32,
+        ];
+        let mut out_alt = vec![0i32; (img_w * img_h) as usize];
+        let rc_alt = unsafe {
+            qupath_tiff_composite_tile_cached(
+                hid as i64,
+                0,
+                0,
+                0,
+                img_w as i32,
+                img_h as i32,
+                0,
+                0,
+                alt_ch_i.as_ptr(),
+                3,
+                alt_mins.as_ptr(),
+                alt_maxs.as_ptr(),
+                alt_cols_i.as_ptr(),
+                0,
+                1.0,
+                img_w as i32,
+                img_h as i32,
+                out_alt.as_mut_ptr(),
+            )
+        };
+        assert_eq!(
+            rc_alt, 0,
+            "all 10 chunky channels must be resident in TILE_RAM after batched decode"
+        );
+        let mut exp_alt = vec![0u32; (img_w * img_h) as usize];
+        crate::compositor::composite_overview_planes(
+            &ov_truth,
+            &[2, 5, 8],
+            &alt_mins,
+            &alt_maxs,
+            &alt_cols_u32,
+            false,
+            1.0,
+            img_w,
+            img_h,
+            &mut exp_alt,
+        )
+        .unwrap();
+        let got_alt: Vec<u32> = out_alt.iter().map(|&v| v as u32).collect();
+        assert_eq!(got_alt, exp_alt, "cached alternate chunky channels parity mismatch");
+
+        qupath_tiff_close(hid);
         let _ = std::fs::remove_file(&path);
     }
 }

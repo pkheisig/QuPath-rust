@@ -26,23 +26,31 @@ package qupath.lib.gui.images.stores;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import qupath.lib.awt.common.AwtTools;
+import qupath.lib.display.ImageDisplay;
+import qupath.lib.images.servers.GeneratingImageServer;
 import qupath.lib.images.servers.ImageServer;
 import qupath.lib.images.servers.ImageServerMetadata.ChannelType;
 import qupath.lib.images.servers.PixelType;
 import qupath.lib.regions.RegionRequest;
+import qupath.lib.rust.RustCore;
+import qupath.lib.rust.RustTiffImageServer;
 
 import java.awt.Color;
 import java.awt.Graphics;
 import java.awt.Graphics2D;
 import java.awt.Rectangle;
 import java.awt.Shape;
+import java.awt.geom.AffineTransform;
+import java.awt.geom.Rectangle2D;
 import java.awt.image.BufferedImage;
 import java.awt.image.ImageObserver;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CancellationException;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
@@ -58,9 +66,25 @@ public class DefaultImageRegionStore extends AbstractImageRegionStore<BufferedIm
 
 	private static final int DEFAULT_THUMBNAIL_WIDTH = 1000;
 
+	/**
+	 * Pyramid-gap tolerance for multi-level {@link RustTiffImageServer} slides (e.g. 4x pyramids [1, 4, 16]):
+	 * when the next coarser pyramid level is within 1.25x of the requested downsample (and requested ds > 1.25),
+	 * use the coarser level to avoid exploding tile count over SMB for a sub-25% resolution difference.
+	 */
+	static final double PYRAMID_GAP_TOLERANCE = 1.25;
+
+	private static final int MAX_DIRECT_COMPOSITE_DIM = 4096;
+
 	private static final Logger logger = LoggerFactory.getLogger(DefaultImageRegionStore.class);
 	
 	private static boolean DEBUG_TILES = false;
+
+	private record ActiveDisplaySpec(
+			String displayCachePath,
+			long displayTimestamp,
+			ImageDisplay.DisplaySnapshot snapshot) {}
+
+	private final ConcurrentHashMap<String, ActiveDisplaySpec> activeDisplaySpecs = new ConcurrentHashMap<>();
 
 	DefaultImageRegionStore(int thumbnailWidth, long tileCacheSize) {
 		super(new BufferedImageSizeEstimator(), thumbnailWidth, tileCacheSize);
@@ -68,6 +92,91 @@ public class DefaultImageRegionStore extends AbstractImageRegionStore<BufferedIm
 
 	DefaultImageRegionStore(long tileCacheSize) {
 		this(DEFAULT_THUMBNAIL_WIDTH, tileCacheSize);
+	}
+
+	/**
+	 * Compute the effective paint downsample for {@code server}, applying a 1.25x pyramid-gap tolerance
+	 * on multi-resolution {@link RustTiffImageServer}s when {@code downsampleFactor > 1.25} while keeping
+	 * full resolution for {@code downsampleFactor <= 1.25}.
+	 */
+	public static double effectivePaintDownsample(ImageServer<?> server, double downsampleFactor) {
+		if (!(server instanceof RustTiffImageServer) || server.nResolutions() <= 1 || downsampleFactor <= PYRAMID_GAP_TOLERANCE) {
+			return downsampleFactor;
+		}
+		double limit = downsampleFactor * PYRAMID_GAP_TOLERANCE;
+		double bestCoarser = -1.0;
+		for (double d : server.getPreferredDownsamples()) {
+			if (!Double.isFinite(d))
+				continue;
+			if (d > downsampleFactor && d <= limit) {
+				if (bestCoarser < 0.0 || d < bestCoarser) {
+					bestCoarser = d;
+				}
+			}
+		}
+		return bestCoarser > 0.0 ? bestCoarser : downsampleFactor;
+	}
+
+	private static boolean shouldUseDisplayCache(ImageServer<?> server) {
+		return server != null
+				&& !server.isRGB()
+				&& server.getMetadata().getChannelType() != ChannelType.CLASSIFICATION
+				&& (server.nChannels() > 1 || server.getPixelType() != PixelType.UINT8);
+	}
+
+	/**
+	 * Capture the current immutable {@link ImageDisplay.DisplaySnapshot} for {@code server} so background
+	 * {@code region-store-*} worker threads can pre-composite RGB display tiles off the JavaFX Application Thread.
+	 */
+	public void updateActiveDisplaySnapshot(ImageServer<BufferedImage> server, ImageRenderer imageDisplay) {
+		if (server == null)
+			return;
+		String serverPath = server.getPath();
+		if (serverPath == null)
+			return;
+		if (!shouldUseDisplayCache(server) || !(imageDisplay instanceof ImageDisplay display)) {
+			activeDisplaySpecs.remove(serverPath);
+			return;
+		}
+		long ts = display.getLastChangeTimestamp();
+		String displayCachePath = serverPath + display.getUniqueID();
+		ActiveDisplaySpec existing = activeDisplaySpecs.get(serverPath);
+		if (existing != null
+				&& existing.displayTimestamp() == ts
+				&& existing.displayCachePath().equals(displayCachePath)) {
+			return;
+		}
+		ImageDisplay.DisplaySnapshot snap = display.captureDirectSnapshot();
+		if (snap != null && display.getLastChangeTimestamp() == ts) {
+			activeDisplaySpecs.put(serverPath, new ActiveDisplaySpec(displayCachePath, ts, snap));
+		} else if (snap == null) {
+			activeDisplaySpecs.remove(serverPath);
+		}
+	}
+
+	@Override
+	protected void onTileLoadedOffThread(
+			final ImageServer<BufferedImage> server,
+			final RegionRequest request,
+			final BufferedImage imgTile,
+			final Map<RegionRequest, BufferedImage> targetCache) {
+		if (server == null || request == null || imgTile == null || targetCache == null)
+			return;
+		if (server instanceof GeneratingImageServer || !shouldUseDisplayCache(server))
+			return;
+		String serverPath = server.getPath();
+		if (serverPath == null)
+			return;
+		ActiveDisplaySpec spec = activeDisplaySpecs.get(serverPath);
+		if (spec == null)
+			return;
+		RegionRequest requestCache = RegionRequest.createInstance(spec.displayCachePath(), request.getDownsample(), request);
+		if (targetCache.containsKey(requestCache))
+			return;
+		BufferedImage rgbTile = ImageDisplay.applyTransformsFromSnapshot(imgTile, spec.snapshot(), null);
+		if (rgbTile != null && activeDisplaySpecs.get(serverPath) == spec) {
+			targetCache.put(requestCache, rgbTile);
+		}
 	}
 	
 
@@ -172,18 +281,128 @@ public class DefaultImageRegionStore extends AbstractImageRegionStore<BufferedIm
 
 	@Override
 	public void paintRegion(ImageServer<BufferedImage> server, Graphics g, Shape clipShapeVisible, int zPosition, int tPosition, double downsampleFactor, BufferedImage imgThumbnail, ImageObserver observer, ImageRenderer imageDisplay) {
-		registerRequest(null, server, clipShapeVisible, downsampleFactor, zPosition, tPosition);
-		paintRegionInternal(server, g, clipShapeVisible, zPosition, tPosition, downsampleFactor, imgThumbnail, observer, imageDisplay);
+		paintRegion(server, g, clipShapeVisible, zPosition, tPosition, downsampleFactor, imgThumbnail, observer, imageDisplay, true);
 	}
 
+	/**
+	 * Paint an image region, optionally suppressing new asynchronous tile requests (e.g. during active
+	 * interactive scroll-wheel zooming so transient intermediate zoom levels render from cached tiles /
+	 * off-heap RAM at 60 FPS without flooding I/O).
+	 */
+	public void paintRegion(ImageServer<BufferedImage> server, Graphics g, Shape clipShapeVisible, int zPosition, int tPosition, double downsampleFactor, BufferedImage imgThumbnail, ImageObserver observer, ImageRenderer imageDisplay, boolean allowNewTileRequests) {
+		double effectiveDs = effectivePaintDownsample(server, downsampleFactor);
+		updateActiveDisplaySnapshot(server, imageDisplay);
+		boolean paintedDirect = paintRegionInternal(server, g, clipShapeVisible, zPosition, tPosition, effectiveDs, imgThumbnail, observer, imageDisplay, allowNewTileRequests);
+		if (allowNewTileRequests && !paintedDirect) {
+			registerRequest(null, server, clipShapeVisible, effectiveDs, zPosition, tPosition);
+		}
+	}
 
-	private void paintRegionInternal(ImageServer<BufferedImage> server, Graphics g, Shape clipShapeVisible, int zPosition, int tPosition, double downsampleFactor, BufferedImage imgThumbnail, ImageObserver observer, ImageRenderer imageDisplay) {
+	private boolean tryPaintViewportDirectCached(
+			RustTiffImageServer rustServer,
+			Graphics g,
+			Shape clipShapeVisible,
+			int zPosition,
+			int tPosition,
+			double effectiveDownsample,
+			ImageObserver observer,
+			ImageDisplay display,
+			long displayTimestamp) {
+		if (!RustCore.isTiffCompositeTileCachedAvailable()
+				|| clipShapeVisible == null
+				|| !(g instanceof Graphics2D g2d)) {
+			return false;
+		}
+		int level = rustServer.resolveLevelForDownsample(effectiveDownsample);
+		if (level < 0 || level >= rustServer.nResolutions()) {
+			return false;
+		}
+		double lds = rustServer.getDownsampleForResolution(level);
+		var lvlMeta = rustServer.getMetadata().getLevel(level);
+		int lvlW = lvlMeta.getWidth();
+		int lvlH = lvlMeta.getHeight();
+		if (lvlW <= 0 || lvlH <= 0 || lds <= 0.0 || !Double.isFinite(lds)) {
+			return false;
+		}
+
+		Rectangle2D clipRect = clipShapeVisible.getBounds2D();
+		double visMinX = Math.max(0.0, clipRect.getMinX());
+		double visMinY = Math.max(0.0, clipRect.getMinY());
+		double visMaxX = Math.min(rustServer.getWidth(), clipRect.getMaxX());
+		double visMaxY = Math.min(rustServer.getHeight(), clipRect.getMaxY());
+		if (visMaxX <= visMinX || visMaxY <= visMinY) {
+			return true;
+		}
+
+		int lx = Math.max(0, Math.min(lvlW - 1, (int) Math.floor(visMinX / lds)));
+		int ly = Math.max(0, Math.min(lvlH - 1, (int) Math.floor(visMinY / lds)));
+		int lx1 = Math.max(lx + 1, Math.min(lvlW, (int) Math.ceil(visMaxX / lds)));
+		int ly1 = Math.max(ly + 1, Math.min(lvlH, (int) Math.ceil(visMaxY / lds)));
+		int lw = lx1 - lx;
+		int lh = ly1 - ly;
+		if (lw <= 0 || lh <= 0) {
+			return false;
+		}
+
+		int worldX = (int) Math.round(lx * lds);
+		int worldY = (int) Math.round(ly * lds);
+		int worldW = (int) Math.round(lx1 * lds - worldX);
+		int worldH = (int) Math.round(ly1 * lds - worldY);
+		if (worldW <= 0 || worldH <= 0) {
+			return false;
+		}
+
+		AffineTransform tx = g2d.getTransform();
+		double pxPerWorldX = Math.hypot(tx.getScaleX(), tx.getShearY());
+		double pxPerWorldY = Math.hypot(tx.getShearX(), tx.getScaleY());
+		int screenW = (Double.isFinite(pxPerWorldX) && pxPerWorldX > 0.0)
+				? (int) Math.ceil(worldW * pxPerWorldX)
+				: (int) Math.ceil(worldW / Math.max(effectiveDownsample, 1e-6));
+		int screenH = (Double.isFinite(pxPerWorldY) && pxPerWorldY > 0.0)
+				? (int) Math.ceil(worldH * pxPerWorldY)
+				: (int) Math.ceil(worldH / Math.max(effectiveDownsample, 1e-6));
+
+		int dstW = Math.max(1, Math.min(Math.min(lw, MAX_DIRECT_COMPOSITE_DIM), Math.max(1, screenW)));
+		int dstH = Math.max(1, Math.min(Math.min(lh, MAX_DIRECT_COMPOSITE_DIM), Math.max(1, screenH)));
+
+		BufferedImage vpImg = display.tryCompositeRegionDirectCached(
+				rustServer, level, lx, ly, lw, lh, zPosition, tPosition, dstW, dstH, 1.0f, null);
+		if (vpImg == null) {
+			return false;
+		}
+		if (displayTimestamp != display.getLastChangeTimestamp()) {
+			return true;
+		}
+		g2d.drawImage(vpImg, worldX, worldY, worldW, worldH, observer);
+		return true;
+	}
+
+	private boolean paintRegionInternal(ImageServer<BufferedImage> server, Graphics g, Shape clipShapeVisible, int zPosition, int tPosition, double downsampleFactor, BufferedImage imgThumbnail, ImageObserver observer, ImageRenderer imageDisplay, boolean allowNewTileRequests) {
+
+		double effectiveDs = effectivePaintDownsample(server, downsampleFactor);
+
+		// If we're compositing channels, it's worthwhile to cache RGB tiles for so long as the ImageDisplay remains constant
+		boolean useDisplayCache = shouldUseDisplayCache(server);
+		long displayTimestamp = imageDisplay == null ? 0L : imageDisplay.getLastChangeTimestamp();
+
+		// 1-shot non-blocking viewport composite directly from Rust OVERVIEW_RAM / TILE_RAM:
+		// composites only visible screen pixels instead of looping over 30+ tiles on the FX thread.
+		if (server instanceof RustTiffImageServer rustServer
+				&& imageDisplay instanceof ImageDisplay display
+				&& useDisplayCache
+				&& !(server instanceof GeneratingImageServer)) {
+			if (tryPaintViewportDirectCached(rustServer, g, clipShapeVisible, zPosition, tPosition, effectiveDs, observer, display, displayTimestamp)) {
+				return true;
+			}
+		}
 
 		// Check if we have all the regions required for this request
-		List<RegionRequest> requests = ImageRegionStoreHelpers.getTilesToRequest(server, clipShapeVisible, downsampleFactor, zPosition, tPosition, null);
+		List<RegionRequest> requests = ImageRegionStoreHelpers.getTilesToRequest(server, clipShapeVisible, effectiveDs, zPosition, tPosition, null);
 
-		// If we should be painting recursively, ending up with the thumbnail, do so
-		if (imgThumbnail != null) {
+		// If we should be painting recursively, ending up with the thumbnail (or Rust overview RAM), do so
+		boolean allowRecursiveFallback = imgThumbnail != null
+				|| (server instanceof RustTiffImageServer && server.nResolutions() > 1);
+		if (allowRecursiveFallback) {
 			Rectangle missingBounds = null;
 			for (RegionRequest request : requests) {
 				// Load the image
@@ -202,16 +421,16 @@ public class DefaultImageRegionStore extends AbstractImageRegionStore<BufferedIm
 				Arrays.sort(preferredDownsamples);
 				double nextDownsample = -1; // -1 is the flag that indicates that we don't have a lower resolution to go to
 				for (double d : preferredDownsamples) {
-					if (d > Math.max(downsampleFactor, 1)) {
+					if (d > Math.max(effectiveDs, 1)) {
 						nextDownsample = d;
 						break;
 					}
 				}
 				// Get the next downsample level if we can
-				if (nextDownsample > 0)
-//					paintRegion(server, g, clipShapeVisible, zPosition, tPosition, nextDownsample, imgThumbnail, observer, imageDisplay);
-					paintRegionInternal(server, g, missingBounds, zPosition, tPosition, nextDownsample, imgThumbnail, observer, imageDisplay);
-				else if (imgThumbnail != null) {
+				if (nextDownsample > 0) {
+					boolean fallbackAllowNew = imgThumbnail != null && allowNewTileRequests;
+					paintRegionInternal(server, g, missingBounds, zPosition, tPosition, nextDownsample, imgThumbnail, observer, imageDisplay, fallbackAllowNew);
+				} else if (imgThumbnail != null) {
 					// The best we can do is paint the thumbnail
 					if (imageDisplay != null) {
 						BufferedImage imgTemp = imageDisplay.applyTransforms(imgThumbnail, null);
@@ -222,10 +441,6 @@ public class DefaultImageRegionStore extends AbstractImageRegionStore<BufferedIm
 			}
 		}
 
-		// If we're compositing channels, it's worthwhile to cache RGB tiles for so long as the ImageDisplay remains constant
-//		boolean useDisplayCache = imageDisplay != null && !server.isRGB() && server.nChannels() > 1;
-		boolean useDisplayCache = server != null && !server.isRGB() && server.getMetadata().getChannelType() != ChannelType.CLASSIFICATION && (server.nChannels() > 1 || server.getPixelType() != PixelType.UINT8);
-		long displayTimestamp = imageDisplay == null ? 0L : imageDisplay.getLastChangeTimestamp();
 		String displayCachePath = null;
 		if (useDisplayCache) {
 			if (imageDisplay == null)
@@ -237,8 +452,10 @@ public class DefaultImageRegionStore extends AbstractImageRegionStore<BufferedIm
 		// Loop through and draw whatever tiles we've got
 		BufferedImage imgTemp = null;
 		for (RegionRequest request : requests) {
-			// Load the image
-			BufferedImage img = getCachedRegion(server, request);
+			// Load the image (suppress spawning new workers during active interactive zoom window)
+			BufferedImage img = allowNewTileRequests
+					? getCachedRegion(server, request)
+					: getCachedTile(server, request);
 
 			// If there is no image tile, try to get a lower-resolution version to draw -
 			// this can actually paint over previously-available regions, but they will be repainted again when this region's request comes through
@@ -250,7 +467,7 @@ public class DefaultImageRegionStore extends AbstractImageRegionStore<BufferedIm
 			if (imageDisplay != null || useDisplayCache) {
 				// We can abort now - we know the display has changed, additional painting is futile...
 				if (imageDisplay != null && displayTimestamp != imageDisplay.getLastChangeTimestamp())
-					return;
+					return false;
 				if (useDisplayCache) {
 					// Apply transforms, creating & caching new temp images
 					RegionRequest requestCache = RegionRequest.createInstance(displayCachePath, request.getDownsample(), request);
@@ -269,7 +486,7 @@ public class DefaultImageRegionStore extends AbstractImageRegionStore<BufferedIm
 						if (imgTemp != null && (imageDisplay == null || displayTimestamp == imageDisplay.getLastChangeTimestamp()))
 							cache.put(requestCache, imgTemp);
 						else
-							return;
+							return false;
 					}
 				} else {
 					// Apply transforms, trying to reuse temp image
@@ -288,12 +505,26 @@ public class DefaultImageRegionStore extends AbstractImageRegionStore<BufferedIm
 				g.drawRect(request.getX(), request.getY(), request.getWidth(), request.getHeight());				
 			}
 		}
-
+		return false;
 	}
 
+	@Override
+	public synchronized void clearCache(final boolean stopWaiting) {
+		activeDisplaySpecs.clear();
+		super.clearCache(stopWaiting);
+	}
+
+	@Override
+	public synchronized void clearCacheForServer(final ImageServer<BufferedImage> server) {
+		if (server != null && server.getPath() != null) {
+			activeDisplaySpecs.remove(server.getPath());
+		}
+		super.clearCacheForServer(server);
+	}
 
 	@Override
 	public void close() {
+		activeDisplaySpecs.clear();
 		super.close();
 	}
 

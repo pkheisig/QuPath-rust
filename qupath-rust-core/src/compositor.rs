@@ -7,7 +7,8 @@
 //! with a single fused parallel pass over planar FLOAT32 / UINT16 / UINT8 (and I16/I32/U32/F64)
 //! channel banks using:
 //! - Stack-allocated channel parameter tables (`<= 64` channels, zero per-call heap allocations)
-//! - Precomputed `offset = -min * scale` for single-FMA `v.mul_add(scale, offset).clamp(0.0, 1.0)`
+//! - Precomputed `offset = -min * scale` for branchless SIMD normalize + accumulate
+//! - Runtime AVX2+FMA dispatch on `x86_64` (zero scalar `fmaf` libm calls on Windows!)
 //! - 3-bit `(rw != 0, gw != 0, bw != 0)` RGB mask dispatch outside inner pixel loops
 //! - 1,024-pixel L1D-resident sub-tiles (`12 KiB` working set) inside `65,536`-pixel Rayon grains
 
@@ -166,7 +167,7 @@ impl U8ChannelLut {
         let has_g = (p.mask & 2) != 0;
         let has_b = (p.mask & 4) != 0;
         for v in 0..256 {
-            let norm = (v as f32).mul_add(p.scale, p.offset).clamp(0.0, 1.0);
+            let norm = clamp01(fmadd_fast(v as f32, p.scale, p.offset));
             if has_r {
                 lut.r[v] = (norm * p.rw) as u16;
             }
@@ -215,6 +216,222 @@ pub(crate) fn build_gamma_lut(gamma: f32) -> [u8; 256] {
 }
 
 #[inline(always)]
+fn clamp01(v: f32) -> f32 {
+    let a = if v > 0.0 { v } else { 0.0 };
+    if a < 1.0 { a } else { 1.0 }
+}
+
+#[inline(always)]
+fn clamp255(v: f32) -> f32 {
+    let a = if v > 0.0 { v } else { 0.0 };
+    if a < 255.0 { a } else { 255.0 }
+}
+
+/// Fast multiply-add without ever calling libm `fmaf()` on baseline x86_64 SSE2 targets!
+/// On `aarch64`, hardware FMA is baseline; on `x86_64`, AVX2+FMA is dispatched dynamically.
+#[inline(always)]
+fn fmadd_fast(a: f32, b: f32, c: f32) -> f32 {
+    #[cfg(target_arch = "aarch64")]
+    {
+        a.mul_add(b, c)
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        a * b + c
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn has_avx2_fma() -> bool {
+    static DETECTED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    let v = DETECTED.load(std::sync::atomic::Ordering::Relaxed);
+    if v != 0 {
+        return v == 2;
+    }
+    let ok = std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma");
+    DETECTED.store(if ok { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+    ok
+}
+
+macro_rules! fma_mode {
+    (fma, $a:expr, $b:expr, $c:expr) => {
+        ($a).mul_add($b, $c)
+    };
+    (generic, $a:expr, $b:expr, $c:expr) => {
+        fmadd_fast($a, $b, $c)
+    };
+}
+
+macro_rules! accumulate_f32_body {
+    ($mode:ident, $src:expr, $p:expr, $acc_r:expr, $acc_g:expr, $acc_b:expr) => {{
+        let len = $src
+            .len()
+            .min($acc_r.len())
+            .min($acc_g.len())
+            .min($acc_b.len());
+        let src = &$src[..len];
+        let acc_r = &mut $acc_r[..len];
+        let acc_g = &mut $acc_g[..len];
+        let acc_b = &mut $acc_b[..len];
+        let sc = $p.scale;
+        let off = $p.offset;
+        let rw = $p.rw;
+        let gw = $p.gw;
+        let bw = $p.bw;
+        match $p.mask {
+            0 => {}
+            1 => {
+                for i in 0..len {
+                    let norm = clamp01(fma_mode!($mode, src[i], sc, off));
+                    acc_r[i] = fma_mode!($mode, norm, rw, acc_r[i]);
+                }
+            }
+            2 => {
+                for i in 0..len {
+                    let norm = clamp01(fma_mode!($mode, src[i], sc, off));
+                    acc_g[i] = fma_mode!($mode, norm, gw, acc_g[i]);
+                }
+            }
+            3 => {
+                for i in 0..len {
+                    let norm = clamp01(fma_mode!($mode, src[i], sc, off));
+                    acc_r[i] = fma_mode!($mode, norm, rw, acc_r[i]);
+                    acc_g[i] = fma_mode!($mode, norm, gw, acc_g[i]);
+                }
+            }
+            4 => {
+                for i in 0..len {
+                    let norm = clamp01(fma_mode!($mode, src[i], sc, off));
+                    acc_b[i] = fma_mode!($mode, norm, bw, acc_b[i]);
+                }
+            }
+            5 => {
+                for i in 0..len {
+                    let norm = clamp01(fma_mode!($mode, src[i], sc, off));
+                    acc_r[i] = fma_mode!($mode, norm, rw, acc_r[i]);
+                    acc_b[i] = fma_mode!($mode, norm, bw, acc_b[i]);
+                }
+            }
+            6 => {
+                for i in 0..len {
+                    let norm = clamp01(fma_mode!($mode, src[i], sc, off));
+                    acc_g[i] = fma_mode!($mode, norm, gw, acc_g[i]);
+                    acc_b[i] = fma_mode!($mode, norm, bw, acc_b[i]);
+                }
+            }
+            _ => {
+                if rw == gw && gw == bw {
+                    for i in 0..len {
+                        let w = clamp01(fma_mode!($mode, src[i], sc, off)) * rw;
+                        acc_r[i] += w;
+                        acc_g[i] += w;
+                        acc_b[i] += w;
+                    }
+                } else {
+                    for i in 0..len {
+                        let norm = clamp01(fma_mode!($mode, src[i], sc, off));
+                        acc_r[i] = fma_mode!($mode, norm, rw, acc_r[i]);
+                        acc_g[i] = fma_mode!($mode, norm, gw, acc_g[i]);
+                        acc_b[i] = fma_mode!($mode, norm, bw, acc_b[i]);
+                    }
+                }
+            }
+        }
+    }};
+}
+
+macro_rules! accumulate_u16_body {
+    ($mode:ident, $src:expr, $p:expr, $acc_r:expr, $acc_g:expr, $acc_b:expr) => {{
+        let len = $src
+            .len()
+            .min($acc_r.len())
+            .min($acc_g.len())
+            .min($acc_b.len());
+        let src = &$src[..len];
+        let acc_r = &mut $acc_r[..len];
+        let acc_g = &mut $acc_g[..len];
+        let acc_b = &mut $acc_b[..len];
+        let sc = $p.scale;
+        let off = $p.offset;
+        let rw = $p.rw;
+        let gw = $p.gw;
+        let bw = $p.bw;
+        match $p.mask {
+            0 => {}
+            1 => {
+                for i in 0..len {
+                    let norm = clamp01(fma_mode!($mode, src[i] as f32, sc, off));
+                    acc_r[i] = fma_mode!($mode, norm, rw, acc_r[i]);
+                }
+            }
+            2 => {
+                for i in 0..len {
+                    let norm = clamp01(fma_mode!($mode, src[i] as f32, sc, off));
+                    acc_g[i] = fma_mode!($mode, norm, gw, acc_g[i]);
+                }
+            }
+            3 => {
+                for i in 0..len {
+                    let norm = clamp01(fma_mode!($mode, src[i] as f32, sc, off));
+                    acc_r[i] = fma_mode!($mode, norm, rw, acc_r[i]);
+                    acc_g[i] = fma_mode!($mode, norm, gw, acc_g[i]);
+                }
+            }
+            4 => {
+                for i in 0..len {
+                    let norm = clamp01(fma_mode!($mode, src[i] as f32, sc, off));
+                    acc_b[i] = fma_mode!($mode, norm, bw, acc_b[i]);
+                }
+            }
+            5 => {
+                for i in 0..len {
+                    let norm = clamp01(fma_mode!($mode, src[i] as f32, sc, off));
+                    acc_r[i] = fma_mode!($mode, norm, rw, acc_r[i]);
+                    acc_b[i] = fma_mode!($mode, norm, bw, acc_b[i]);
+                }
+            }
+            6 => {
+                for i in 0..len {
+                    let norm = clamp01(fma_mode!($mode, src[i] as f32, sc, off));
+                    acc_g[i] = fma_mode!($mode, norm, gw, acc_g[i]);
+                    acc_b[i] = fma_mode!($mode, norm, bw, acc_b[i]);
+                }
+            }
+            _ => {
+                if rw == gw && gw == bw {
+                    for i in 0..len {
+                        let w = clamp01(fma_mode!($mode, src[i] as f32, sc, off)) * rw;
+                        acc_r[i] += w;
+                        acc_g[i] += w;
+                        acc_b[i] += w;
+                    }
+                } else {
+                    for i in 0..len {
+                        let norm = clamp01(fma_mode!($mode, src[i] as f32, sc, off));
+                        acc_r[i] = fma_mode!($mode, norm, rw, acc_r[i]);
+                        acc_g[i] = fma_mode!($mode, norm, gw, acc_g[i]);
+                        acc_b[i] = fma_mode!($mode, norm, bw, acc_b[i]);
+                    }
+                }
+            }
+        }
+    }};
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn accumulate_f32_masked_avx2(
+    src: &[f32],
+    p: ChannelParam,
+    acc_r: &mut [f32],
+    acc_g: &mut [f32],
+    acc_b: &mut [f32],
+) {
+    accumulate_f32_body!(fma, src, p, acc_r, acc_g, acc_b);
+}
+
+#[inline(always)]
 fn accumulate_f32_masked(
     src: &[f32],
     p: ChannelParam,
@@ -222,71 +439,29 @@ fn accumulate_f32_masked(
     acc_g: &mut [f32],
     acc_b: &mut [f32],
 ) {
-    let len = src.len();
-    let sc = p.scale;
-    let off = p.offset;
-    let rw = p.rw;
-    let gw = p.gw;
-    let bw = p.bw;
-    match p.mask {
-        0 => {}
-        1 => {
-            for i in 0..len {
-                let norm = src[i].mul_add(sc, off).clamp(0.0, 1.0);
-                acc_r[i] = norm.mul_add(rw, acc_r[i]);
-            }
-        }
-        2 => {
-            for i in 0..len {
-                let norm = src[i].mul_add(sc, off).clamp(0.0, 1.0);
-                acc_g[i] = norm.mul_add(gw, acc_g[i]);
-            }
-        }
-        3 => {
-            for i in 0..len {
-                let norm = src[i].mul_add(sc, off).clamp(0.0, 1.0);
-                acc_r[i] = norm.mul_add(rw, acc_r[i]);
-                acc_g[i] = norm.mul_add(gw, acc_g[i]);
-            }
-        }
-        4 => {
-            for i in 0..len {
-                let norm = src[i].mul_add(sc, off).clamp(0.0, 1.0);
-                acc_b[i] = norm.mul_add(bw, acc_b[i]);
-            }
-        }
-        5 => {
-            for i in 0..len {
-                let norm = src[i].mul_add(sc, off).clamp(0.0, 1.0);
-                acc_r[i] = norm.mul_add(rw, acc_r[i]);
-                acc_b[i] = norm.mul_add(bw, acc_b[i]);
-            }
-        }
-        6 => {
-            for i in 0..len {
-                let norm = src[i].mul_add(sc, off).clamp(0.0, 1.0);
-                acc_g[i] = norm.mul_add(gw, acc_g[i]);
-                acc_b[i] = norm.mul_add(bw, acc_b[i]);
-            }
-        }
-        _ => {
-            if rw == gw && gw == bw {
-                for i in 0..len {
-                    let w = src[i].mul_add(sc, off).clamp(0.0, 1.0) * rw;
-                    acc_r[i] += w;
-                    acc_g[i] += w;
-                    acc_b[i] += w;
-                }
-            } else {
-                for i in 0..len {
-                    let norm = src[i].mul_add(sc, off).clamp(0.0, 1.0);
-                    acc_r[i] = norm.mul_add(rw, acc_r[i]);
-                    acc_g[i] = norm.mul_add(gw, acc_g[i]);
-                    acc_b[i] = norm.mul_add(bw, acc_b[i]);
-                }
-            }
-        }
+    if p.mask == 0 || src.is_empty() {
+        return;
     }
+    #[cfg(target_arch = "x86_64")]
+    if has_avx2_fma() {
+        unsafe {
+            accumulate_f32_masked_avx2(src, p, acc_r, acc_g, acc_b);
+        }
+        return;
+    }
+    accumulate_f32_body!(generic, src, p, acc_r, acc_g, acc_b);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn accumulate_u16_masked_avx2(
+    src: &[u16],
+    p: ChannelParam,
+    acc_r: &mut [f32],
+    acc_g: &mut [f32],
+    acc_b: &mut [f32],
+) {
+    accumulate_u16_body!(fma, src, p, acc_r, acc_g, acc_b);
 }
 
 #[inline(always)]
@@ -297,71 +472,17 @@ fn accumulate_u16_masked(
     acc_g: &mut [f32],
     acc_b: &mut [f32],
 ) {
-    let len = src.len();
-    let sc = p.scale;
-    let off = p.offset;
-    let rw = p.rw;
-    let gw = p.gw;
-    let bw = p.bw;
-    match p.mask {
-        0 => {}
-        1 => {
-            for i in 0..len {
-                let norm = (src[i] as f32).mul_add(sc, off).clamp(0.0, 1.0);
-                acc_r[i] = norm.mul_add(rw, acc_r[i]);
-            }
-        }
-        2 => {
-            for i in 0..len {
-                let norm = (src[i] as f32).mul_add(sc, off).clamp(0.0, 1.0);
-                acc_g[i] = norm.mul_add(gw, acc_g[i]);
-            }
-        }
-        3 => {
-            for i in 0..len {
-                let norm = (src[i] as f32).mul_add(sc, off).clamp(0.0, 1.0);
-                acc_r[i] = norm.mul_add(rw, acc_r[i]);
-                acc_g[i] = norm.mul_add(gw, acc_g[i]);
-            }
-        }
-        4 => {
-            for i in 0..len {
-                let norm = (src[i] as f32).mul_add(sc, off).clamp(0.0, 1.0);
-                acc_b[i] = norm.mul_add(bw, acc_b[i]);
-            }
-        }
-        5 => {
-            for i in 0..len {
-                let norm = (src[i] as f32).mul_add(sc, off).clamp(0.0, 1.0);
-                acc_r[i] = norm.mul_add(rw, acc_r[i]);
-                acc_b[i] = norm.mul_add(bw, acc_b[i]);
-            }
-        }
-        6 => {
-            for i in 0..len {
-                let norm = (src[i] as f32).mul_add(sc, off).clamp(0.0, 1.0);
-                acc_g[i] = norm.mul_add(gw, acc_g[i]);
-                acc_b[i] = norm.mul_add(bw, acc_b[i]);
-            }
-        }
-        _ => {
-            if rw == gw && gw == bw {
-                for i in 0..len {
-                    let w = (src[i] as f32).mul_add(sc, off).clamp(0.0, 1.0) * rw;
-                    acc_r[i] += w;
-                    acc_g[i] += w;
-                    acc_b[i] += w;
-                }
-            } else {
-                for i in 0..len {
-                    let norm = (src[i] as f32).mul_add(sc, off).clamp(0.0, 1.0);
-                    acc_r[i] = norm.mul_add(rw, acc_r[i]);
-                    acc_g[i] = norm.mul_add(gw, acc_g[i]);
-                    acc_b[i] = norm.mul_add(bw, acc_b[i]);
-                }
-            }
-        }
+    if p.mask == 0 || src.is_empty() {
+        return;
     }
+    #[cfg(target_arch = "x86_64")]
+    if has_avx2_fma() {
+        unsafe {
+            accumulate_u16_masked_avx2(src, p, acc_r, acc_g, acc_b);
+        }
+        return;
+    }
+    accumulate_u16_body!(generic, src, p, acc_r, acc_g, acc_b);
 }
 
 #[inline(always)]
@@ -464,118 +585,155 @@ fn accumulate_generic_pixel_bytes_masked(
         _ => {}
     }
 
-    let sc = p.scale;
-    let off = p.offset;
-    let rw = p.rw;
-    let gw = p.gw;
-    let bw = p.bw;
-    let mask = p.mask;
-
-    #[inline(always)]
-    fn read_sample(plane: &[u8], pixel_type: u32, idx: usize) -> f32 {
-        match pixel_type {
-            crate::tiff::PIXEL_UINT8 => plane[idx] as f32,
-            crate::tiff::PIXEL_INT8 => (plane[idx] as i8) as f32,
-            crate::tiff::PIXEL_UINT16 => {
-                let o = idx * 2;
-                u16::from_ne_bytes([plane[o], plane[o + 1]]) as f32
+    // Gather into a stack f32 scratch buffer (len <= COMPOSITE_TILE_PIXELS) then delegate to SIMD accumulate_f32_masked!
+    debug_assert!(len <= COMPOSITE_TILE_PIXELS);
+    let mut tmp = [0.0f32; COMPOSITE_TILE_PIXELS];
+    let n = len.min(COMPOSITE_TILE_PIXELS);
+    match pixel_type {
+        crate::tiff::PIXEL_UINT8 => {
+            for i in 0..n {
+                tmp[i] = plane[start_px + i] as f32;
             }
-            crate::tiff::PIXEL_INT16 => {
-                let o = idx * 2;
-                i16::from_ne_bytes([plane[o], plane[o + 1]]) as f32
-            }
-            crate::tiff::PIXEL_UINT32 => {
-                let o = idx * 4;
-                u32::from_ne_bytes([plane[o], plane[o + 1], plane[o + 2], plane[o + 3]]) as f32
-            }
-            crate::tiff::PIXEL_INT32 => {
-                let o = idx * 4;
-                i32::from_ne_bytes([plane[o], plane[o + 1], plane[o + 2], plane[o + 3]]) as f32
-            }
-            crate::tiff::PIXEL_FLOAT32 => {
-                let o = idx * 4;
-                f32::from_ne_bytes([plane[o], plane[o + 1], plane[o + 2], plane[o + 3]])
-            }
-            crate::tiff::PIXEL_FLOAT64 => {
-                let o = idx * 8;
-                f64::from_ne_bytes([
-                    plane[o],
-                    plane[o + 1],
-                    plane[o + 2],
-                    plane[o + 3],
-                    plane[o + 4],
-                    plane[o + 5],
-                    plane[o + 6],
-                    plane[o + 7],
-                ]) as f32
-            }
-            _ => 0.0,
         }
+        crate::tiff::PIXEL_INT8 => {
+            for i in 0..n {
+                tmp[i] = (plane[start_px + i] as i8) as f32;
+            }
+        }
+        crate::tiff::PIXEL_UINT16 => {
+            for i in 0..n {
+                let o = (start_px + i) * 2;
+                tmp[i] = u16::from_ne_bytes([plane[o], plane[o + 1]]) as f32;
+            }
+        }
+        crate::tiff::PIXEL_INT16 => {
+            if let Ok(ip) = bytemuck::try_cast_slice::<u8, i16>(plane) {
+                let s = &ip[start_px..start_px + n];
+                for i in 0..n {
+                    tmp[i] = s[i] as f32;
+                }
+            } else {
+                for i in 0..n {
+                    let o = (start_px + i) * 2;
+                    tmp[i] = i16::from_ne_bytes([plane[o], plane[o + 1]]) as f32;
+                }
+            }
+        }
+        crate::tiff::PIXEL_UINT32 => {
+            if let Ok(up) = bytemuck::try_cast_slice::<u8, u32>(plane) {
+                let s = &up[start_px..start_px + n];
+                for i in 0..n {
+                    tmp[i] = s[i] as f32;
+                }
+            } else {
+                for i in 0..n {
+                    let o = (start_px + i) * 4;
+                    tmp[i] = u32::from_ne_bytes([plane[o], plane[o + 1], plane[o + 2], plane[o + 3]]) as f32;
+                }
+            }
+        }
+        crate::tiff::PIXEL_INT32 => {
+            if let Ok(ip) = bytemuck::try_cast_slice::<u8, i32>(plane) {
+                let s = &ip[start_px..start_px + n];
+                for i in 0..n {
+                    tmp[i] = s[i] as f32;
+                }
+            } else {
+                for i in 0..n {
+                    let o = (start_px + i) * 4;
+                    tmp[i] = i32::from_ne_bytes([plane[o], plane[o + 1], plane[o + 2], plane[o + 3]]) as f32;
+                }
+            }
+        }
+        crate::tiff::PIXEL_FLOAT32 => {
+            for i in 0..n {
+                let o = (start_px + i) * 4;
+                tmp[i] = f32::from_ne_bytes([plane[o], plane[o + 1], plane[o + 2], plane[o + 3]]);
+            }
+        }
+        crate::tiff::PIXEL_FLOAT64 => {
+            if let Ok(dp) = bytemuck::try_cast_slice::<u8, f64>(plane) {
+                let s = &dp[start_px..start_px + n];
+                for i in 0..n {
+                    tmp[i] = s[i] as f32;
+                }
+            } else {
+                for i in 0..n {
+                    let o = (start_px + i) * 8;
+                    tmp[i] = f64::from_ne_bytes([
+                        plane[o],
+                        plane[o + 1],
+                        plane[o + 2],
+                        plane[o + 3],
+                        plane[o + 4],
+                        plane[o + 5],
+                        plane[o + 6],
+                        plane[o + 7],
+                    ]) as f32;
+                }
+            }
+        }
+        _ => return,
     }
+    accumulate_f32_masked(&tmp[..n], p, acc_r, acc_g, acc_b);
+}
 
-    match mask {
-        1 => {
+macro_rules! pack_f32_rgb_body {
+    ($acc_r:expr, $acc_g:expr, $acc_b:expr, $do_invert:expr, $use_gamma:expr, $gamma_lut:expr, $dst:expr) => {{
+        let len = $dst
+            .len()
+            .min($acc_r.len())
+            .min($acc_g.len())
+            .min($acc_b.len());
+        let acc_r = &$acc_r[..len];
+        let acc_g = &$acc_g[..len];
+        let acc_b = &$acc_b[..len];
+        let dst = &mut $dst[..len];
+        if !$do_invert && !$use_gamma {
             for i in 0..len {
-                let norm = read_sample(plane, pixel_type, start_px + i)
-                    .mul_add(sc, off)
-                    .clamp(0.0, 1.0);
-                acc_r[i] = norm.mul_add(rw, acc_r[i]);
+                // Safety: clamp255 guarantees a finite value in [0.0, 255.0] for all f32 inputs including NaN/Inf.
+                let r = unsafe { clamp255(acc_r[i] + 0.5).to_int_unchecked::<i32>() as u32 };
+                let g = unsafe { clamp255(acc_g[i] + 0.5).to_int_unchecked::<i32>() as u32 };
+                let b = unsafe { clamp255(acc_b[i] + 0.5).to_int_unchecked::<i32>() as u32 };
+                dst[i] = 0xFF000000 | (r << 16) | (g << 8) | b;
+            }
+        } else if !$do_invert {
+            for i in 0..len {
+                let r = $gamma_lut[unsafe { clamp255(acc_r[i] + 0.5).to_int_unchecked::<i32>() as usize }] as u32;
+                let g = $gamma_lut[unsafe { clamp255(acc_g[i] + 0.5).to_int_unchecked::<i32>() as usize }] as u32;
+                let b = $gamma_lut[unsafe { clamp255(acc_b[i] + 0.5).to_int_unchecked::<i32>() as usize }] as u32;
+                dst[i] = 0xFF000000 | (r << 16) | (g << 8) | b;
+            }
+        } else if !$use_gamma {
+            for i in 0..len {
+                let r = 255 - unsafe { clamp255(acc_r[i] + 0.5).to_int_unchecked::<i32>() as u32 };
+                let g = 255 - unsafe { clamp255(acc_g[i] + 0.5).to_int_unchecked::<i32>() as u32 };
+                let b = 255 - unsafe { clamp255(acc_b[i] + 0.5).to_int_unchecked::<i32>() as u32 };
+                dst[i] = 0xFF000000 | (r << 16) | (g << 8) | b;
+            }
+        } else {
+            for i in 0..len {
+                let r = $gamma_lut[255 - unsafe { clamp255(acc_r[i] + 0.5).to_int_unchecked::<i32>() as usize }] as u32;
+                let g = $gamma_lut[255 - unsafe { clamp255(acc_g[i] + 0.5).to_int_unchecked::<i32>() as usize }] as u32;
+                let b = $gamma_lut[255 - unsafe { clamp255(acc_b[i] + 0.5).to_int_unchecked::<i32>() as usize }] as u32;
+                dst[i] = 0xFF000000 | (r << 16) | (g << 8) | b;
             }
         }
-        2 => {
-            for i in 0..len {
-                let norm = read_sample(plane, pixel_type, start_px + i)
-                    .mul_add(sc, off)
-                    .clamp(0.0, 1.0);
-                acc_g[i] = norm.mul_add(gw, acc_g[i]);
-            }
-        }
-        3 => {
-            for i in 0..len {
-                let norm = read_sample(plane, pixel_type, start_px + i)
-                    .mul_add(sc, off)
-                    .clamp(0.0, 1.0);
-                acc_r[i] = norm.mul_add(rw, acc_r[i]);
-                acc_g[i] = norm.mul_add(gw, acc_g[i]);
-            }
-        }
-        4 => {
-            for i in 0..len {
-                let norm = read_sample(plane, pixel_type, start_px + i)
-                    .mul_add(sc, off)
-                    .clamp(0.0, 1.0);
-                acc_b[i] = norm.mul_add(bw, acc_b[i]);
-            }
-        }
-        5 => {
-            for i in 0..len {
-                let norm = read_sample(plane, pixel_type, start_px + i)
-                    .mul_add(sc, off)
-                    .clamp(0.0, 1.0);
-                acc_r[i] = norm.mul_add(rw, acc_r[i]);
-                acc_b[i] = norm.mul_add(bw, acc_b[i]);
-            }
-        }
-        6 => {
-            for i in 0..len {
-                let norm = read_sample(plane, pixel_type, start_px + i)
-                    .mul_add(sc, off)
-                    .clamp(0.0, 1.0);
-                acc_g[i] = norm.mul_add(gw, acc_g[i]);
-                acc_b[i] = norm.mul_add(bw, acc_b[i]);
-            }
-        }
-        _ => {
-            for i in 0..len {
-                let norm = read_sample(plane, pixel_type, start_px + i)
-                    .mul_add(sc, off)
-                    .clamp(0.0, 1.0);
-                acc_r[i] = norm.mul_add(rw, acc_r[i]);
-                acc_g[i] = norm.mul_add(gw, acc_g[i]);
-                acc_b[i] = norm.mul_add(bw, acc_b[i]);
-            }
-        }
-    }
+    }};
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn pack_f32_rgb_avx2(
+    acc_r: &[f32],
+    acc_g: &[f32],
+    acc_b: &[f32],
+    do_invert: bool,
+    use_gamma: bool,
+    gamma_lut: &[u8; 256],
+    dst: &mut [u32],
+) {
+    pack_f32_rgb_body!(acc_r, acc_g, acc_b, do_invert, use_gamma, gamma_lut, dst);
 }
 
 #[inline(always)]
@@ -588,36 +746,14 @@ fn pack_f32_rgb(
     gamma_lut: &[u8; 256],
     dst: &mut [u32],
 ) {
-    let len = dst.len();
-    if !do_invert && !use_gamma {
-        for i in 0..len {
-            let r = (acc_r[i] + 0.5).clamp(0.0, 255.0) as u32;
-            let g = (acc_g[i] + 0.5).clamp(0.0, 255.0) as u32;
-            let b = (acc_b[i] + 0.5).clamp(0.0, 255.0) as u32;
-            dst[i] = 0xFF000000 | (r << 16) | (g << 8) | b;
+    #[cfg(target_arch = "x86_64")]
+    if has_avx2_fma() {
+        unsafe {
+            pack_f32_rgb_avx2(acc_r, acc_g, acc_b, do_invert, use_gamma, gamma_lut, dst);
         }
-    } else if !do_invert {
-        for i in 0..len {
-            let r = gamma_lut[((acc_r[i] + 0.5).clamp(0.0, 255.0) as usize).min(255)] as u32;
-            let g = gamma_lut[((acc_g[i] + 0.5).clamp(0.0, 255.0) as usize).min(255)] as u32;
-            let b = gamma_lut[((acc_b[i] + 0.5).clamp(0.0, 255.0) as usize).min(255)] as u32;
-            dst[i] = 0xFF000000 | (r << 16) | (g << 8) | b;
-        }
-    } else if !use_gamma {
-        for i in 0..len {
-            let r = 255 - ((acc_r[i] + 0.5).clamp(0.0, 255.0) as u32);
-            let g = 255 - ((acc_g[i] + 0.5).clamp(0.0, 255.0) as u32);
-            let b = 255 - ((acc_b[i] + 0.5).clamp(0.0, 255.0) as u32);
-            dst[i] = 0xFF000000 | (r << 16) | (g << 8) | b;
-        }
-    } else {
-        for i in 0..len {
-            let r = gamma_lut[255 - ((acc_r[i] + 0.5).clamp(0.0, 255.0) as usize).min(255)] as u32;
-            let g = gamma_lut[255 - ((acc_g[i] + 0.5).clamp(0.0, 255.0) as usize).min(255)] as u32;
-            let b = gamma_lut[255 - ((acc_b[i] + 0.5).clamp(0.0, 255.0) as usize).min(255)] as u32;
-            dst[i] = 0xFF000000 | (r << 16) | (g << 8) | b;
-        }
+        return;
     }
+    pack_f32_rgb_body!(acc_r, acc_g, acc_b, do_invert, use_gamma, gamma_lut, dst);
 }
 
 #[inline(always)]
@@ -1145,154 +1281,200 @@ pub(crate) fn composite_planar_bytes_1to1(
     Ok(())
 }
 
-/// Resampled-row helper: accumulates a single output row `(s_row + x_map[x])` across `dw` pixels
-/// using FMA + 3-bit color mask dispatch.
+/// Pre-cast planar channel slices so alignment checks happen ONCE per composite call (not per row!).
+enum TypedChannelPlanes<'a> {
+    F32(SmallPlanes<'a, f32>),
+    U16(SmallPlanes<'a, u16>),
+    U8(SmallPlanes<'a, u8>),
+    Generic {
+        planes: SmallPlanes<'a, u8>,
+        pixel_type: u32,
+    },
+}
+
+impl<'a> TypedChannelPlanes<'a> {
+    fn from_slices(slices: &[&'a [u8]], pixel_type: u32) -> Self {
+        let nc = slices.len();
+        match pixel_type {
+            crate::tiff::PIXEL_FLOAT32 => {
+                let mut typed = SmallPlanes::<f32>::with_len(nc);
+                let mut ok = true;
+                {
+                    let dst = typed.as_mut_slice();
+                    for c in 0..nc {
+                        if let Ok(s) = bytemuck::try_cast_slice::<u8, f32>(slices[c]) {
+                            dst[c] = s;
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if ok {
+                    return Self::F32(typed);
+                }
+            }
+            crate::tiff::PIXEL_UINT16 => {
+                let mut typed = SmallPlanes::<u16>::with_len(nc);
+                let mut ok = true;
+                {
+                    let dst = typed.as_mut_slice();
+                    for c in 0..nc {
+                        if let Ok(s) = bytemuck::try_cast_slice::<u8, u16>(slices[c]) {
+                            dst[c] = s;
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if ok {
+                    return Self::U16(typed);
+                }
+            }
+            crate::tiff::PIXEL_UINT8 => {
+                let mut typed = SmallPlanes::<u8>::with_len(nc);
+                typed.as_mut_slice().copy_from_slice(slices);
+                return Self::U8(typed);
+            }
+            _ => {}
+        }
+        let mut generic = SmallPlanes::<u8>::with_len(nc);
+        generic.as_mut_slice().copy_from_slice(slices);
+        Self::Generic {
+            planes: generic,
+            pixel_type,
+        }
+    }
+}
+
+struct RowScratch {
+    acc_r: [f32; COMPOSITE_TILE_PIXELS],
+    acc_g: [f32; COMPOSITE_TILE_PIXELS],
+    acc_b: [f32; COMPOSITE_TILE_PIXELS],
+    gather_f32: [f32; COMPOSITE_TILE_PIXELS],
+    u16_r: [u16; COMPOSITE_TILE_PIXELS],
+    u16_g: [u16; COMPOSITE_TILE_PIXELS],
+    u16_b: [u16; COMPOSITE_TILE_PIXELS],
+    gather_u16: [u16; COMPOSITE_TILE_PIXELS],
+    gather_u8: [u8; COMPOSITE_TILE_PIXELS],
+}
+
+impl RowScratch {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            acc_r: [0.0; COMPOSITE_TILE_PIXELS],
+            acc_g: [0.0; COMPOSITE_TILE_PIXELS],
+            acc_b: [0.0; COMPOSITE_TILE_PIXELS],
+            gather_f32: [0.0; COMPOSITE_TILE_PIXELS],
+            u16_r: [0; COMPOSITE_TILE_PIXELS],
+            u16_g: [0; COMPOSITE_TILE_PIXELS],
+            u16_b: [0; COMPOSITE_TILE_PIXELS],
+            gather_u16: [0; COMPOSITE_TILE_PIXELS],
+            gather_u8: [0; COMPOSITE_TILE_PIXELS],
+        }
+    }
+}
+
 #[inline]
-fn accumulate_resampled_row(
+fn build_u8_luts(
+    pixel_type: u32,
+    params: &[ChannelParam],
+) -> Option<SmallList<U8ChannelLut, U8_STACK_CHANNELS>> {
+    if pixel_type != crate::tiff::PIXEL_UINT8 {
+        return None;
+    }
+    let nc = params.len();
+    let mut luts = SmallList::<U8ChannelLut, U8_STACK_CHANNELS>::with_len(nc);
+    let dst = luts.as_mut_slice();
+    for c in 0..nc {
+        dst[c] = U8ChannelLut::from_param(params[c]);
+    }
+    Some(luts)
+}
+
+#[inline]
+fn gather_generic_resampled(
     plane: &[u8],
     pixel_type: u32,
     s_row: usize,
-    x_map: &[usize],
-    p: ChannelParam,
-    acc_r: &mut [f32],
-    acc_g: &mut [f32],
-    acc_b: &mut [f32],
+    seg_x_map: &[u32],
+    gather: &mut [f32],
 ) {
-    if p.mask == 0 {
-        return;
-    }
-    let dw = x_map.len();
-    let sc = p.scale;
-    let off = p.offset;
-    let rw = p.rw;
-    let gw = p.gw;
-    let bw = p.bw;
-
-    macro_rules! resampled_loop {
-        ($get:expr) => {
-            match p.mask {
-                1 => {
-                    for x in 0..dw {
-                        let v: f32 = $get(s_row + x_map[x]);
-                        let norm = v.mul_add(sc, off).clamp(0.0, 1.0);
-                        acc_r[x] = norm.mul_add(rw, acc_r[x]);
-                    }
-                }
-                2 => {
-                    for x in 0..dw {
-                        let v: f32 = $get(s_row + x_map[x]);
-                        let norm = v.mul_add(sc, off).clamp(0.0, 1.0);
-                        acc_g[x] = norm.mul_add(gw, acc_g[x]);
-                    }
-                }
-                3 => {
-                    for x in 0..dw {
-                        let v: f32 = $get(s_row + x_map[x]);
-                        let norm = v.mul_add(sc, off).clamp(0.0, 1.0);
-                        acc_r[x] = norm.mul_add(rw, acc_r[x]);
-                        acc_g[x] = norm.mul_add(gw, acc_g[x]);
-                    }
-                }
-                4 => {
-                    for x in 0..dw {
-                        let v: f32 = $get(s_row + x_map[x]);
-                        let norm = v.mul_add(sc, off).clamp(0.0, 1.0);
-                        acc_b[x] = norm.mul_add(bw, acc_b[x]);
-                    }
-                }
-                5 => {
-                    for x in 0..dw {
-                        let v: f32 = $get(s_row + x_map[x]);
-                        let norm = v.mul_add(sc, off).clamp(0.0, 1.0);
-                        acc_r[x] = norm.mul_add(rw, acc_r[x]);
-                        acc_b[x] = norm.mul_add(bw, acc_b[x]);
-                    }
-                }
-                6 => {
-                    for x in 0..dw {
-                        let v: f32 = $get(s_row + x_map[x]);
-                        let norm = v.mul_add(sc, off).clamp(0.0, 1.0);
-                        acc_g[x] = norm.mul_add(gw, acc_g[x]);
-                        acc_b[x] = norm.mul_add(bw, acc_b[x]);
-                    }
-                }
-                _ => {
-                    for x in 0..dw {
-                        let v: f32 = $get(s_row + x_map[x]);
-                        let norm = v.mul_add(sc, off).clamp(0.0, 1.0);
-                        acc_r[x] = norm.mul_add(rw, acc_r[x]);
-                        acc_g[x] = norm.mul_add(gw, acc_g[x]);
-                        acc_b[x] = norm.mul_add(bw, acc_b[x]);
-                    }
-                }
-            }
-        };
-    }
-
+    let len = seg_x_map.len();
     match pixel_type {
-        crate::tiff::PIXEL_FLOAT32 => {
-            if let Ok(fp) = bytemuck::try_cast_slice::<u8, f32>(plane) {
-                resampled_loop!(|idx: usize| fp[idx]);
-            } else {
-                resampled_loop!(|idx: usize| {
-                    let o = idx * 4;
-                    f32::from_ne_bytes([plane[o], plane[o + 1], plane[o + 2], plane[o + 3]])
-                });
+        crate::tiff::PIXEL_UINT8 => {
+            for i in 0..len {
+                gather[i] = plane[s_row + seg_x_map[i] as usize] as f32;
+            }
+        }
+        crate::tiff::PIXEL_INT8 => {
+            for i in 0..len {
+                gather[i] = (plane[s_row + seg_x_map[i] as usize] as i8) as f32;
             }
         }
         crate::tiff::PIXEL_UINT16 => {
-            if let Ok(up) = bytemuck::try_cast_slice::<u8, u16>(plane) {
-                resampled_loop!(|idx: usize| up[idx] as f32);
-            } else {
-                resampled_loop!(|idx: usize| {
-                    let o = idx * 2;
-                    u16::from_ne_bytes([plane[o], plane[o + 1]]) as f32
-                });
+            for i in 0..len {
+                let o = (s_row + seg_x_map[i] as usize) * 2;
+                gather[i] = u16::from_ne_bytes([plane[o], plane[o + 1]]) as f32;
             }
-        }
-        crate::tiff::PIXEL_UINT8 => {
-            resampled_loop!(|idx: usize| plane[idx] as f32);
-        }
-        crate::tiff::PIXEL_INT8 => {
-            resampled_loop!(|idx: usize| (plane[idx] as i8) as f32);
         }
         crate::tiff::PIXEL_INT16 => {
             if let Ok(ip) = bytemuck::try_cast_slice::<u8, i16>(plane) {
-                resampled_loop!(|idx: usize| ip[idx] as f32);
+                let row = &ip[s_row..];
+                for i in 0..len {
+                    gather[i] = row[seg_x_map[i] as usize] as f32;
+                }
             } else {
-                resampled_loop!(|idx: usize| {
-                    let o = idx * 2;
-                    i16::from_ne_bytes([plane[o], plane[o + 1]]) as f32
-                });
+                for i in 0..len {
+                    let o = (s_row + seg_x_map[i] as usize) * 2;
+                    gather[i] = i16::from_ne_bytes([plane[o], plane[o + 1]]) as f32;
+                }
             }
         }
         crate::tiff::PIXEL_INT32 => {
             if let Ok(ip) = bytemuck::try_cast_slice::<u8, i32>(plane) {
-                resampled_loop!(|idx: usize| ip[idx] as f32);
+                let row = &ip[s_row..];
+                for i in 0..len {
+                    gather[i] = row[seg_x_map[i] as usize] as f32;
+                }
             } else {
-                resampled_loop!(|idx: usize| {
-                    let o = idx * 4;
-                    i32::from_ne_bytes([plane[o], plane[o + 1], plane[o + 2], plane[o + 3]]) as f32
-                });
+                for i in 0..len {
+                    let o = (s_row + seg_x_map[i] as usize) * 4;
+                    gather[i] = i32::from_ne_bytes([plane[o], plane[o + 1], plane[o + 2], plane[o + 3]]) as f32;
+                }
             }
         }
         crate::tiff::PIXEL_UINT32 => {
             if let Ok(up) = bytemuck::try_cast_slice::<u8, u32>(plane) {
-                resampled_loop!(|idx: usize| up[idx] as f32);
+                let row = &up[s_row..];
+                for i in 0..len {
+                    gather[i] = row[seg_x_map[i] as usize] as f32;
+                }
             } else {
-                resampled_loop!(|idx: usize| {
-                    let o = idx * 4;
-                    u32::from_ne_bytes([plane[o], plane[o + 1], plane[o + 2], plane[o + 3]]) as f32
-                });
+                for i in 0..len {
+                    let o = (s_row + seg_x_map[i] as usize) * 4;
+                    gather[i] = u32::from_ne_bytes([plane[o], plane[o + 1], plane[o + 2], plane[o + 3]]) as f32;
+                }
+            }
+        }
+        crate::tiff::PIXEL_FLOAT32 => {
+            for i in 0..len {
+                let o = (s_row + seg_x_map[i] as usize) * 4;
+                gather[i] = f32::from_ne_bytes([plane[o], plane[o + 1], plane[o + 2], plane[o + 3]]);
             }
         }
         crate::tiff::PIXEL_FLOAT64 => {
             if let Ok(dp) = bytemuck::try_cast_slice::<u8, f64>(plane) {
-                resampled_loop!(|idx: usize| dp[idx] as f32);
+                let row = &dp[s_row..];
+                for i in 0..len {
+                    gather[i] = row[seg_x_map[i] as usize] as f32;
+                }
             } else {
-                resampled_loop!(|idx: usize| {
-                    let o = idx * 8;
-                    f64::from_ne_bytes([
+                for i in 0..len {
+                    let o = (s_row + seg_x_map[i] as usize) * 8;
+                    gather[i] = f64::from_ne_bytes([
                         plane[o],
                         plane[o + 1],
                         plane[o + 2],
@@ -1301,19 +1483,313 @@ fn accumulate_resampled_row(
                         plane[o + 5],
                         plane[o + 6],
                         plane[o + 7],
-                    ]) as f32
-                });
+                    ]) as f32;
+                }
             }
         }
-        _ => {}
+        _ => gather[..len].fill(0.0),
     }
 }
 
-/// Zero-copy compositor operating directly on Rust off-heap resident `OverviewData` planes,
-/// with optional fused nearest-neighbor resampling to `(dst_w, dst_h)`.
-/// Eliminates the 100+ MB Java -> native plane copy on every slide switch and channel toggle!
-pub fn composite_overview_planes(
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn composite_segment_1to1(
+    typed: &TypedChannelPlanes<'_>,
+    s_start: usize,
+    params: &[ChannelParam],
+    u8_luts: Option<&[U8ChannelLut]>,
+    invert: bool,
+    use_gamma: bool,
+    gamma_lut: &[u8; 256],
+    scratch: &mut RowScratch,
+    dst: &mut [u32],
+) {
+    let len = dst.len();
+    debug_assert!(len <= COMPOSITE_TILE_PIXELS);
+    let nc = params.len();
+    match typed {
+        TypedChannelPlanes::F32(planes) => {
+            let p_slices = planes.as_slice();
+            scratch.acc_r[..len].fill(0.0);
+            scratch.acc_g[..len].fill(0.0);
+            scratch.acc_b[..len].fill(0.0);
+            for c in 0..nc {
+                accumulate_f32_masked(
+                    &p_slices[c][s_start..s_start + len],
+                    params[c],
+                    &mut scratch.acc_r[..len],
+                    &mut scratch.acc_g[..len],
+                    &mut scratch.acc_b[..len],
+                );
+            }
+            pack_f32_rgb(
+                &scratch.acc_r[..len],
+                &scratch.acc_g[..len],
+                &scratch.acc_b[..len],
+                invert,
+                use_gamma,
+                gamma_lut,
+                dst,
+            );
+        }
+        TypedChannelPlanes::U16(planes) => {
+            let p_slices = planes.as_slice();
+            scratch.acc_r[..len].fill(0.0);
+            scratch.acc_g[..len].fill(0.0);
+            scratch.acc_b[..len].fill(0.0);
+            for c in 0..nc {
+                accumulate_u16_masked(
+                    &p_slices[c][s_start..s_start + len],
+                    params[c],
+                    &mut scratch.acc_r[..len],
+                    &mut scratch.acc_g[..len],
+                    &mut scratch.acc_b[..len],
+                );
+            }
+            pack_f32_rgb(
+                &scratch.acc_r[..len],
+                &scratch.acc_g[..len],
+                &scratch.acc_b[..len],
+                invert,
+                use_gamma,
+                gamma_lut,
+                dst,
+            );
+        }
+        TypedChannelPlanes::U8(planes) => {
+            if let Some(luts) = u8_luts {
+                let p_slices = planes.as_slice();
+                scratch.u16_r[..len].fill(0);
+                scratch.u16_g[..len].fill(0);
+                scratch.u16_b[..len].fill(0);
+                for c in 0..nc {
+                    accumulate_u8_lut_masked(
+                        &p_slices[c][s_start..s_start + len],
+                        &luts[c],
+                        &mut scratch.u16_r[..len],
+                        &mut scratch.u16_g[..len],
+                        &mut scratch.u16_b[..len],
+                    );
+                }
+                pack_u16_rgb(
+                    &scratch.u16_r[..len],
+                    &scratch.u16_g[..len],
+                    &scratch.u16_b[..len],
+                    invert,
+                    use_gamma,
+                    gamma_lut,
+                    dst,
+                );
+            }
+        }
+        TypedChannelPlanes::Generic { planes, pixel_type } => {
+            let p_slices = planes.as_slice();
+            scratch.acc_r[..len].fill(0.0);
+            scratch.acc_g[..len].fill(0.0);
+            scratch.acc_b[..len].fill(0.0);
+            for c in 0..nc {
+                accumulate_generic_pixel_bytes_masked(
+                    p_slices[c],
+                    *pixel_type,
+                    s_start,
+                    len,
+                    params[c],
+                    &mut scratch.acc_r[..len],
+                    &mut scratch.acc_g[..len],
+                    &mut scratch.acc_b[..len],
+                );
+            }
+            pack_f32_rgb(
+                &scratch.acc_r[..len],
+                &scratch.acc_g[..len],
+                &scratch.acc_b[..len],
+                invert,
+                use_gamma,
+                gamma_lut,
+                dst,
+            );
+        }
+    }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn composite_segment_resampled(
+    typed: &TypedChannelPlanes<'_>,
+    s_row: usize,
+    seg_x_map: &[u32],
+    is_contiguous: bool,
+    params: &[ChannelParam],
+    u8_luts: Option<&[U8ChannelLut]>,
+    invert: bool,
+    use_gamma: bool,
+    gamma_lut: &[u8; 256],
+    scratch: &mut RowScratch,
+    dst: &mut [u32],
+) {
+    let len = seg_x_map.len();
+    if len == 0 {
+        return;
+    }
+    if is_contiguous {
+        composite_segment_1to1(
+            typed,
+            s_row + seg_x_map[0] as usize,
+            params,
+            u8_luts,
+            invert,
+            use_gamma,
+            gamma_lut,
+            scratch,
+            &mut dst[..len],
+        );
+        return;
+    }
+    debug_assert!(len <= COMPOSITE_TILE_PIXELS);
+    let nc = params.len();
+    match typed {
+        TypedChannelPlanes::F32(planes) => {
+            let p_slices = planes.as_slice();
+            scratch.acc_r[..len].fill(0.0);
+            scratch.acc_g[..len].fill(0.0);
+            scratch.acc_b[..len].fill(0.0);
+            for c in 0..nc {
+                if params[c].mask == 0 {
+                    continue;
+                }
+                let row = &p_slices[c][s_row..];
+                for i in 0..len {
+                    scratch.gather_f32[i] = row[seg_x_map[i] as usize];
+                }
+                accumulate_f32_masked(
+                    &scratch.gather_f32[..len],
+                    params[c],
+                    &mut scratch.acc_r[..len],
+                    &mut scratch.acc_g[..len],
+                    &mut scratch.acc_b[..len],
+                );
+            }
+            pack_f32_rgb(
+                &scratch.acc_r[..len],
+                &scratch.acc_g[..len],
+                &scratch.acc_b[..len],
+                invert,
+                use_gamma,
+                gamma_lut,
+                &mut dst[..len],
+            );
+        }
+        TypedChannelPlanes::U16(planes) => {
+            let p_slices = planes.as_slice();
+            scratch.acc_r[..len].fill(0.0);
+            scratch.acc_g[..len].fill(0.0);
+            scratch.acc_b[..len].fill(0.0);
+            for c in 0..nc {
+                if params[c].mask == 0 {
+                    continue;
+                }
+                let row = &p_slices[c][s_row..];
+                for i in 0..len {
+                    scratch.gather_u16[i] = row[seg_x_map[i] as usize];
+                }
+                accumulate_u16_masked(
+                    &scratch.gather_u16[..len],
+                    params[c],
+                    &mut scratch.acc_r[..len],
+                    &mut scratch.acc_g[..len],
+                    &mut scratch.acc_b[..len],
+                );
+            }
+            pack_f32_rgb(
+                &scratch.acc_r[..len],
+                &scratch.acc_g[..len],
+                &scratch.acc_b[..len],
+                invert,
+                use_gamma,
+                gamma_lut,
+                &mut dst[..len],
+            );
+        }
+        TypedChannelPlanes::U8(planes) => {
+            if let Some(luts) = u8_luts {
+                let p_slices = planes.as_slice();
+                scratch.u16_r[..len].fill(0);
+                scratch.u16_g[..len].fill(0);
+                scratch.u16_b[..len].fill(0);
+                for c in 0..nc {
+                    if luts[c].mask == 0 {
+                        continue;
+                    }
+                    let row = &p_slices[c][s_row..];
+                    for i in 0..len {
+                        scratch.gather_u8[i] = row[seg_x_map[i] as usize];
+                    }
+                    accumulate_u8_lut_masked(
+                        &scratch.gather_u8[..len],
+                        &luts[c],
+                        &mut scratch.u16_r[..len],
+                        &mut scratch.u16_g[..len],
+                        &mut scratch.u16_b[..len],
+                    );
+                }
+                pack_u16_rgb(
+                    &scratch.u16_r[..len],
+                    &scratch.u16_g[..len],
+                    &scratch.u16_b[..len],
+                    invert,
+                    use_gamma,
+                    gamma_lut,
+                    &mut dst[..len],
+                );
+            }
+        }
+        TypedChannelPlanes::Generic { planes, pixel_type } => {
+            let p_slices = planes.as_slice();
+            scratch.acc_r[..len].fill(0.0);
+            scratch.acc_g[..len].fill(0.0);
+            scratch.acc_b[..len].fill(0.0);
+            for c in 0..nc {
+                if params[c].mask == 0 {
+                    continue;
+                }
+                gather_generic_resampled(
+                    p_slices[c],
+                    *pixel_type,
+                    s_row,
+                    seg_x_map,
+                    &mut scratch.gather_f32[..len],
+                );
+                accumulate_f32_masked(
+                    &scratch.gather_f32[..len],
+                    params[c],
+                    &mut scratch.acc_r[..len],
+                    &mut scratch.acc_g[..len],
+                    &mut scratch.acc_b[..len],
+                );
+            }
+            pack_f32_rgb(
+                &scratch.acc_r[..len],
+                &scratch.acc_g[..len],
+                &scratch.acc_b[..len],
+                invert,
+                use_gamma,
+                gamma_lut,
+                &mut dst[..len],
+            );
+        }
+    }
+}
+
+/// Zero-copy compositor operating directly on a sub-rectangle `(x, y, w, h)` of Rust off-heap
+/// resident `OverviewData` planes, with optional fused nearest-neighbor resampling to `(dst_w, dst_h)`.
+/// Out-of-bounds pixels (beyond `ov.width / ov.height`) are cleanly filled with `bg`.
+#[allow(clippy::too_many_arguments)]
+pub fn composite_overview_subregion(
     ov: &crate::cache::OverviewData,
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
     ch_indices: &[u32],
     mins: &[f32],
     maxs: &[f32],
@@ -1334,18 +1810,15 @@ pub fn composite_overview_planes(
         return Err("output buffer too small".into());
     }
     let out = &mut out[..n_out];
+    let bg = if invert { 0xFFFFFFFF } else { 0xFF000000 };
     let nc = ch_indices.len();
-    if nc == 0 {
-        out.fill(if invert { 0xFFFFFFFF } else { 0xFF000000 });
+    if nc == 0 || w == 0 || h == 0 || ov.width == 0 || ov.height == 0 || x >= ov.width || y >= ov.height {
+        out.fill(bg);
         return Ok(());
     }
 
     let sw = ov.width as usize;
     let sh = ov.height as usize;
-    if sw == 0 || sh == 0 {
-        out.fill(if invert { 0xFFFFFFFF } else { 0xFF000000 });
-        return Ok(());
-    }
     let src_pix = sw * sh;
     let bps = ov.bytes_per_sample as usize;
     let plane_bytes = src_pix * bps;
@@ -1356,17 +1829,18 @@ pub fn composite_overview_planes(
         }
     }
 
-    // Fast 1:1 path (no resize): delegate straight to our L1-tiled FMA/zero-weight-skip loops!
-    if dw == sw && dh == sh {
-        let mut planes = SmallPlanes::<u8>::with_len(nc);
-        {
-            let p_slice = planes.as_mut_slice();
-            for (i, &c) in ch_indices.iter().enumerate() {
-                p_slice[i] = &ov.planes[(c as usize) * plane_bytes..(c as usize + 1) * plane_bytes];
-            }
+    let mut raw_planes = SmallPlanes::<u8>::with_len(nc);
+    {
+        let p_slice = raw_planes.as_mut_slice();
+        for (i, &c) in ch_indices.iter().enumerate() {
+            p_slice[i] = &ov.planes[(c as usize) * plane_bytes..(c as usize + 1) * plane_bytes];
         }
+    }
+
+    // Fast path 1: Exact full-overview 1:1 -> zero row-striding overhead!
+    if x == 0 && y == 0 && w == ov.width && h == ov.height && dst_w == ov.width && dst_h == ov.height {
         return composite_planar_bytes_1to1(
-            planes.as_slice(),
+            raw_planes.as_slice(),
             ov.pixel_type_code,
             n_out,
             mins,
@@ -1378,73 +1852,182 @@ pub fn composite_overview_planes(
         );
     }
 
+    let params = build_channel_params(mins, maxs, colors);
+    let p_slice = params.as_slice();
+    let u8_luts_store = build_u8_luts(ov.pixel_type_code, p_slice);
+    let u8_luts = u8_luts_store.as_ref().map(|l| l.as_slice());
     let use_gamma = should_apply_gamma(gamma);
     let gamma_lut = if use_gamma {
         build_gamma_lut(gamma)
     } else {
         [0u8; 256]
     };
-    let params = build_channel_params(mins, maxs, colors);
-    let p_slice = params.as_slice();
+    let typed = TypedChannelPlanes::from_slices(raw_planes.as_slice(), ov.pixel_type_code);
 
-    // General fused resample + composite path (parallelized over output row bands)
-    let sx = sw as f64 / dw as f64;
-    let sy = sh as f64 / dh as f64;
-    let x_map: Vec<usize> = (0..dw)
-        .map(|x| ((x as f64 * sx) as usize).min(sw - 1))
-        .collect();
+    // Fast path 2: 1:1 sub-rectangle (zero gather, direct contiguous SIMD per row!)
+    if dst_w == w && dst_h == h {
+        let copy_w = (ov.width - x).min(w) as usize;
+        let copy_h = (ov.height - y).min(h) as usize;
+        let sx0 = x as usize;
+        let sy0 = y as usize;
+        let rows_per_band = (PARALLEL_GRAIN_PIXELS / dw.max(1)).clamp(8, 64);
+        let band_pixels = dw * rows_per_band;
+
+        let process_band = |band_idx: usize, band_out: &mut [u32]| {
+            let y0 = band_idx * rows_per_band;
+            let mut scratch = RowScratch::new();
+            for (dy, dst_row) in band_out.chunks_exact_mut(dw).enumerate() {
+                let ry = y0 + dy;
+                if ry >= copy_h {
+                    dst_row.fill(bg);
+                    continue;
+                }
+                let s_row_base = (sy0 + ry) * sw + sx0;
+                let mut x_off = 0usize;
+                while x_off < copy_w {
+                    let len = (copy_w - x_off).min(COMPOSITE_TILE_PIXELS);
+                    composite_segment_1to1(
+                        &typed,
+                        s_row_base + x_off,
+                        p_slice,
+                        u8_luts,
+                        invert,
+                        use_gamma,
+                        &gamma_lut,
+                        &mut scratch,
+                        &mut dst_row[x_off..x_off + len],
+                    );
+                    x_off += len;
+                }
+                if copy_w < dw {
+                    dst_row[copy_w..dw].fill(bg);
+                }
+            }
+        };
+
+        if n_out >= PARALLEL_GRAIN_PIXELS {
+            out.par_chunks_mut(band_pixels)
+                .enumerate()
+                .for_each(|(idx, band)| process_band(idx, band));
+        } else {
+            for (idx, band) in out.chunks_mut(band_pixels).enumerate() {
+                process_band(idx, band);
+            }
+        }
+        return Ok(());
+    }
+
+    // Fast path 3: Fused resampled sub-rectangle with L1D stack gather + SIMD + row deduplication
+    let sx_step = w as f64 / dw as f64;
+    let sy_step = h as f64 / dh as f64;
+    let mut x_map: Vec<u32> = Vec::with_capacity(dw);
+    for dx in 0..dw {
+        let sx = (x as usize) + ((dx as f64 * sx_step) as usize).min(w as usize - 1);
+        if sx >= sw {
+            break;
+        }
+        x_map.push(sx as u32);
+    }
+    let valid_dw = x_map.len();
+    let x_is_contiguous = valid_dw > 0 && x_map.windows(2).all(|pair| pair[1] == pair[0] + 1);
+
     let y_row: Vec<usize> = (0..dh)
-        .map(|y| ((y as f64 * sy) as usize).min(sh - 1) * sw)
+        .map(|dy| {
+            let sy = (y as usize) + ((dy as f64 * sy_step) as usize).min(h as usize - 1);
+            if sy >= sh { usize::MAX } else { sy * sw }
+        })
         .collect();
 
-    let ptype = ov.pixel_type_code;
-    let raw = &ov.planes;
-    let rows_per_band = 16usize;
+    let rows_per_band = (32768 / dw.max(1)).clamp(8, 32);
     let band_pixels = dw * rows_per_band;
 
-    let process_band = |acc_r: &mut [f32],
-                        acc_g: &mut [f32],
-                        acc_b: &mut [f32],
-                        band_idx: usize,
-                        band_out: &mut [u32]| {
+    let process_band = |band_idx: usize, band_out: &mut [u32]| {
         let y0 = band_idx * rows_per_band;
-        for (dy, dst_row) in band_out.chunks_exact_mut(dw).enumerate() {
-            let y = y0 + dy;
-            let s_row = y_row[y];
-            acc_r.fill(0.0);
-            acc_g.fill(0.0);
-            acc_b.fill(0.0);
+        let n_band_rows = band_out.len() / dw;
+        let mut scratch = RowScratch::new();
+        let mut prev_s_row: Option<usize> = None;
 
-            for i in 0..nc {
-                let c = ch_indices[i] as usize;
-                let plane = &raw[c * plane_bytes..(c + 1) * plane_bytes];
-                accumulate_resampled_row(plane, ptype, s_row, &x_map, p_slice[i], acc_r, acc_g, acc_b);
+        for dy in 0..n_band_rows {
+            let s_row = y_row[y0 + dy];
+            if dy > 0 && prev_s_row == Some(s_row) {
+                let (prev_part, cur_part) = band_out.split_at_mut(dy * dw);
+                cur_part[..dw].copy_from_slice(&prev_part[(dy - 1) * dw..dy * dw]);
+                continue;
             }
-
-            pack_f32_rgb(acc_r, acc_g, acc_b, invert, use_gamma, &gamma_lut, dst_row);
+            prev_s_row = Some(s_row);
+            let dst_row = &mut band_out[dy * dw..(dy + 1) * dw];
+            if s_row == usize::MAX || valid_dw == 0 {
+                dst_row.fill(bg);
+                continue;
+            }
+            let mut x_off = 0usize;
+            while x_off < valid_dw {
+                let len = (valid_dw - x_off).min(COMPOSITE_TILE_PIXELS);
+                composite_segment_resampled(
+                    &typed,
+                    s_row,
+                    &x_map[x_off..x_off + len],
+                    x_is_contiguous,
+                    p_slice,
+                    u8_luts,
+                    invert,
+                    use_gamma,
+                    &gamma_lut,
+                    &mut scratch,
+                    &mut dst_row[x_off..x_off + len],
+                );
+                x_off += len;
+            }
+            if valid_dw < dw {
+                dst_row[valid_dw..dw].fill(bg);
+            }
         }
     };
 
     if n_out >= PARALLEL_GRAIN_PIXELS {
         out.par_chunks_mut(band_pixels)
             .enumerate()
-            .map_init(
-                || (vec![0.0f32; dw], vec![0.0f32; dw], vec![0.0f32; dw]),
-                |(acc_r, acc_g, acc_b), (band_idx, band_out)| {
-                    process_band(acc_r, acc_g, acc_b, band_idx, band_out);
-                },
-            )
-            .for_each(|()| {});
+            .for_each(|(idx, band)| process_band(idx, band));
     } else {
-        let mut acc_r = vec![0.0f32; dw];
-        let mut acc_g = vec![0.0f32; dw];
-        let mut acc_b = vec![0.0f32; dw];
-        for (band_idx, band_out) in out.chunks_mut(band_pixels).enumerate() {
-            process_band(&mut acc_r, &mut acc_g, &mut acc_b, band_idx, band_out);
+        for (idx, band) in out.chunks_mut(band_pixels).enumerate() {
+            process_band(idx, band);
         }
     }
 
     Ok(())
+}
+
+/// Zero-copy compositor operating directly on Rust off-heap resident `OverviewData` planes,
+/// with optional fused nearest-neighbor resampling to `(dst_w, dst_h)`.
+/// Eliminates the 100+ MB Java -> native plane copy on every slide switch and channel toggle!
+pub fn composite_overview_planes(
+    ov: &crate::cache::OverviewData,
+    ch_indices: &[u32],
+    mins: &[f32],
+    maxs: &[f32],
+    colors: &[u32],
+    invert: bool,
+    gamma: f32,
+    dst_w: u32,
+    dst_h: u32,
+    out: &mut [u32],
+) -> Result<(), String> {
+    composite_overview_subregion(
+        ov,
+        0,
+        0,
+        ov.width,
+        ov.height,
+        ch_indices,
+        mins,
+        maxs,
+        colors,
+        invert,
+        gamma,
+        dst_w,
+        dst_h,
+        out,
+    )
 }
 
 /// Borrowed view of one cached tile in a tile grid for zero-copy compositing in `qupath_tiff_composite_tile`.
@@ -1507,15 +2090,10 @@ fn composite_single_tile_subrect(
     sync_out: SyncMutU32,
 ) {
     let tile_w = entry.tile_w as usize;
-    let nc = params.len();
+    let typed = TypedChannelPlanes::from_slices(&entry.channel_planes, pixel_type);
+    let mut scratch = RowScratch::new();
 
-    let process_row = |ry: usize,
-                       acc_r: &mut [f32; COMPOSITE_TILE_PIXELS],
-                       acc_g: &mut [f32; COMPOSITE_TILE_PIXELS],
-                       acc_b: &mut [f32; COMPOSITE_TILE_PIXELS],
-                       u16_r: &mut [u16; COMPOSITE_TILE_PIXELS],
-                       u16_g: &mut [u16; COMPOSITE_TILE_PIXELS],
-                       u16_b: &mut [u16; COMPOSITE_TILE_PIXELS]| {
+    for ry in 0..copy_h {
         let s_row_base = (src_y0 + ry) * tile_w + src_x0;
         let d_row_base = (dst_y0 + ry) * dst_stride + dst_x0;
         // Safety: caller guarantees distinct (tx, ty) tiles cover strictly disjoint rectangles in `sync_out`,
@@ -1525,70 +2103,19 @@ fn composite_single_tile_subrect(
         let mut x_off = 0usize;
         while x_off < copy_w {
             let len = (copy_w - x_off).min(COMPOSITE_TILE_PIXELS);
-            let dst_seg = &mut dst_row[x_off..x_off + len];
-            if let Some(luts) = u8_luts {
-                u16_r[..len].fill(0);
-                u16_g[..len].fill(0);
-                u16_b[..len].fill(0);
-                for c in 0..nc {
-                    let s0 = s_row_base + x_off;
-                    accumulate_u8_lut_masked(
-                        &entry.channel_planes[c][s0..s0 + len],
-                        &luts[c],
-                        &mut u16_r[..len],
-                        &mut u16_g[..len],
-                        &mut u16_b[..len],
-                    );
-                }
-                pack_u16_rgb(
-                    &u16_r[..len],
-                    &u16_g[..len],
-                    &u16_b[..len],
-                    invert,
-                    use_gamma,
-                    gamma_lut,
-                    dst_seg,
-                );
-            } else {
-                acc_r[..len].fill(0.0);
-                acc_g[..len].fill(0.0);
-                acc_b[..len].fill(0.0);
-                for c in 0..nc {
-                    accumulate_generic_pixel_bytes_masked(
-                        entry.channel_planes[c],
-                        pixel_type,
-                        s_row_base + x_off,
-                        len,
-                        params[c],
-                        &mut acc_r[..len],
-                        &mut acc_g[..len],
-                        &mut acc_b[..len],
-                    );
-                }
-                pack_f32_rgb(
-                    &acc_r[..len],
-                    &acc_g[..len],
-                    &acc_b[..len],
-                    invert,
-                    use_gamma,
-                    gamma_lut,
-                    dst_seg,
-                );
-            }
+            composite_segment_1to1(
+                &typed,
+                s_row_base + x_off,
+                params,
+                u8_luts,
+                invert,
+                use_gamma,
+                gamma_lut,
+                &mut scratch,
+                &mut dst_row[x_off..x_off + len],
+            );
             x_off += len;
         }
-    };
-
-    let mut acc_r = [0.0f32; COMPOSITE_TILE_PIXELS];
-    let mut acc_g = [0.0f32; COMPOSITE_TILE_PIXELS];
-    let mut acc_b = [0.0f32; COMPOSITE_TILE_PIXELS];
-    let mut u16_r = [0u16; COMPOSITE_TILE_PIXELS];
-    let mut u16_g = [0u16; COMPOSITE_TILE_PIXELS];
-    let mut u16_b = [0u16; COMPOSITE_TILE_PIXELS];
-    for ry in 0..copy_h {
-        process_row(
-            ry, &mut acc_r, &mut acc_g, &mut acc_b, &mut u16_r, &mut u16_g, &mut u16_b,
-        );
     }
 }
 
@@ -1650,16 +2177,7 @@ pub(crate) fn composite_tile_grid_1to1(
 
     let params = build_channel_params(mins, maxs, colors);
     let p_slice = params.as_slice();
-    let u8_luts_store = if pixel_type == crate::tiff::PIXEL_UINT8 {
-        let mut l = SmallList::<U8ChannelLut, U8_STACK_CHANNELS>::with_len(nc);
-        let s = l.as_mut_slice();
-        for c in 0..nc {
-            s[c] = U8ChannelLut::from_param(p_slice[c]);
-        }
-        Some(l)
-    } else {
-        None
-    };
+    let u8_luts_store = build_u8_luts(pixel_type, p_slice);
     let u8_luts = u8_luts_store.as_ref().map(|l| l.as_slice());
     let use_gamma = should_apply_gamma(gamma);
     let gamma_lut = if use_gamma {
@@ -1788,6 +2306,8 @@ pub(crate) fn composite_tile_grid_resampled(
 
     let params = build_channel_params(mins, maxs, colors);
     let p_slice = params.as_slice();
+    let u8_luts_store = build_u8_luts(pixel_type, p_slice);
+    let u8_luts = u8_luts_store.as_ref().map(|l| l.as_slice());
     let use_gamma = should_apply_gamma(gamma);
     let gamma_lut = if use_gamma {
         build_gamma_lut(gamma)
@@ -1795,11 +2315,17 @@ pub(crate) fn composite_tile_grid_resampled(
         [0u8; 256]
     };
 
+    // Pre-cast all tile channel planes ONCE outside the row loop!
+    let typed_tiles: Vec<(usize, TypedChannelPlanes<'_>)> = tiles
+        .iter()
+        .map(|t| (t.tile_w as usize, TypedChannelPlanes::from_slices(&t.channel_planes, pixel_type)))
+        .collect();
+
     let sx_step = req_w as f64 / dw as f64;
     let sy_step = req_h as f64 / dh as f64;
 
-    // Precompute (grid_col, local_x) per output column; u32::MAX means out of image bounds
-    let x_lookup: Vec<(usize, usize)> = (0..dw)
+    // Precompute (grid_col, local_x) per output column; usize::MAX means out of image bounds
+    let x_lookup: Vec<(usize, u32)> = (0..dw)
         .map(|dx| {
             let sx = req_x + ((dx as f64 * sx_step) as u32).min(req_w - 1);
             if sx >= lvl_w {
@@ -1807,7 +2333,7 @@ pub(crate) fn composite_tile_grid_resampled(
             } else {
                 let tx = sx / tw;
                 let gx = (tx - tx0) as usize;
-                let lx = (sx - tx * tw) as usize;
+                let lx = sx - tx * tw;
                 if gx < grid_w { (gx, lx) } else { (usize::MAX, 0) }
             }
         })
@@ -1827,8 +2353,17 @@ pub(crate) fn composite_tile_grid_resampled(
         })
         .collect();
 
-    // Group contiguous runs of output columns sharing the same tile column `gx`
-    let mut x_runs: Vec<(usize, usize, usize)> = Vec::with_capacity(grid_w + 2);
+    let local_x_map: Vec<u32> = x_lookup.iter().map(|&(_, lx)| lx).collect();
+
+    // Group contiguous runs of output columns sharing the same tile column `gx`,
+    // tracking whether `local_x_map` is strictly contiguous 1:1 for zero-gather SIMD!
+    struct XRun {
+        gx: usize,
+        x_start: usize,
+        x_end: usize,
+        is_contiguous: bool,
+    }
+    let mut x_runs: Vec<XRun> = Vec::with_capacity(grid_w + 2);
     {
         let mut i = 0;
         while i < dw {
@@ -1837,59 +2372,66 @@ pub(crate) fn composite_tile_grid_resampled(
             while i < dw && x_lookup[i].0 == gx {
                 i += 1;
             }
-            x_runs.push((gx, start, i));
+            let is_contiguous = gx != usize::MAX
+                && i > start
+                && local_x_map[start..i].windows(2).all(|pair| pair[1] == pair[0] + 1);
+            x_runs.push(XRun {
+                gx,
+                x_start: start,
+                x_end: i,
+                is_contiguous,
+            });
         }
     }
-    let local_x_map: Vec<usize> = x_lookup.iter().map(|&(_, lx)| lx).collect();
 
-    let rows_per_band = 16usize;
+    let rows_per_band = (32768 / dw.max(1)).clamp(8, 32);
     let band_pixels = dw * rows_per_band;
 
-    let process_band = |acc_r: &mut [f32],
-                        acc_g: &mut [f32],
-                        acc_b: &mut [f32],
-                        band_idx: usize,
-                        band_out: &mut [u32]| {
+    let process_band = |band_idx: usize, band_out: &mut [u32]| {
         let y0 = band_idx * rows_per_band;
-        for (dy, dst_row) in band_out.chunks_exact_mut(dw).enumerate() {
-            let (gy, ly) = y_lookup[y0 + dy];
+        let n_band_rows = band_out.len() / dw;
+        let mut scratch = RowScratch::new();
+        let mut prev_y_key: Option<(usize, usize)> = None;
+
+        for dy in 0..n_band_rows {
+            let y_key = y_lookup[y0 + dy];
+            if dy > 0 && prev_y_key == Some(y_key) {
+                let (prev_part, cur_part) = band_out.split_at_mut(dy * dw);
+                cur_part[..dw].copy_from_slice(&prev_part[(dy - 1) * dw..dy * dw]);
+                continue;
+            }
+            prev_y_key = Some(y_key);
+            let dst_row = &mut band_out[dy * dw..(dy + 1) * dw];
+            let (gy, ly) = y_key;
             if gy == usize::MAX {
                 dst_row.fill(bg);
                 continue;
             }
-            for &(gx, x_start, x_end) in &x_runs {
-                if gx == usize::MAX {
-                    dst_row[x_start..x_end].fill(bg);
+            for run in &x_runs {
+                if run.gx == usize::MAX {
+                    dst_row[run.x_start..run.x_end].fill(bg);
                     continue;
                 }
-                let run_len = x_end - x_start;
-                let tile = &tiles[gy * grid_w + gx];
-                let s_row = ly * (tile.tile_w as usize);
-                acc_r[..run_len].fill(0.0);
-                acc_g[..run_len].fill(0.0);
-                acc_b[..run_len].fill(0.0);
-                let run_x_map = &local_x_map[x_start..x_end];
-                for c in 0..nc {
-                    accumulate_resampled_row(
-                        tile.channel_planes[c],
-                        pixel_type,
+                let (tile_w, ref typed) = typed_tiles[gy * grid_w + run.gx];
+                let s_row = ly * tile_w;
+                let mut pos = run.x_start;
+                while pos < run.x_end {
+                    let len = (run.x_end - pos).min(COMPOSITE_TILE_PIXELS);
+                    composite_segment_resampled(
+                        typed,
                         s_row,
-                        run_x_map,
-                        p_slice[c],
-                        &mut acc_r[..run_len],
-                        &mut acc_g[..run_len],
-                        &mut acc_b[..run_len],
+                        &local_x_map[pos..pos + len],
+                        run.is_contiguous,
+                        p_slice,
+                        u8_luts,
+                        invert,
+                        use_gamma,
+                        &gamma_lut,
+                        &mut scratch,
+                        &mut dst_row[pos..pos + len],
                     );
+                    pos += len;
                 }
-                pack_f32_rgb(
-                    &acc_r[..run_len],
-                    &acc_g[..run_len],
-                    &acc_b[..run_len],
-                    invert,
-                    use_gamma,
-                    &gamma_lut,
-                    &mut dst_row[x_start..x_end],
-                );
             }
         }
     };
@@ -1897,19 +2439,10 @@ pub(crate) fn composite_tile_grid_resampled(
     if n_out >= PARALLEL_GRAIN_PIXELS {
         out.par_chunks_mut(band_pixels)
             .enumerate()
-            .map_init(
-                || (vec![0.0f32; dw], vec![0.0f32; dw], vec![0.0f32; dw]),
-                |(acc_r, acc_g, acc_b), (band_idx, band_out)| {
-                    process_band(acc_r, acc_g, acc_b, band_idx, band_out);
-                },
-            )
-            .for_each(|()| {});
+            .for_each(|(idx, band)| process_band(idx, band));
     } else {
-        let mut acc_r = vec![0.0f32; dw];
-        let mut acc_g = vec![0.0f32; dw];
-        let mut acc_b = vec![0.0f32; dw];
-        for (band_idx, band_out) in out.chunks_mut(band_pixels).enumerate() {
-            process_band(&mut acc_r, &mut acc_g, &mut acc_b, band_idx, band_out);
+        for (idx, band) in out.chunks_mut(band_pixels).enumerate() {
+            process_band(idx, band);
         }
     }
 
@@ -2314,5 +2847,236 @@ mod tests {
         )
         .unwrap();
         assert_eq!(grid_res, ov_res);
+    }
+
+    #[test]
+    fn bench_compositor_10ch_f32_512_and_1600x900() {
+        use std::time::Instant;
+
+        let nc = 10usize;
+        let mins = [5.0f32; 10];
+        let maxs = [250.0f32; 10];
+        let colors: [u32; 10] = [
+            0x000000FF, 0x0000FF00, 0x00FF0000, 0x00FFFF00, 0x00FF00FF,
+            0x0000FFFF, 0x00FFFFFF, 0x00FF8000, 0x0080FF00, 0x008000FF,
+        ];
+        let ch_indices: [u32; 10] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
+
+        // 1. 512x512 10-ch F32 composite_planar_bytes_1to1
+        let tile_n = 512usize * 512usize;
+        let tile_planes_owned: Vec<Vec<u8>> = (0..nc)
+            .map(|c| {
+                let mut v = vec![0u8; tile_n * 4];
+                let fp: &mut [f32] = bytemuck::cast_slice_mut(&mut v);
+                for (i, dst) in fp.iter_mut().enumerate() {
+                    *dst = ((i.wrapping_mul(17) + c * 29) & 0xFF) as f32;
+                }
+                v
+            })
+            .collect();
+        let tile_slices: Vec<&[u8]> = tile_planes_owned.iter().map(|v| v.as_slice()).collect();
+        let mut out_512 = vec![0u32; tile_n];
+
+        // Warmup
+        for _ in 0..5 {
+            composite_planar_bytes_1to1(
+                &tile_slices,
+                crate::tiff::PIXEL_FLOAT32,
+                tile_n,
+                &mins,
+                &maxs,
+                &colors,
+                false,
+                1.0,
+                &mut out_512,
+            )
+            .unwrap();
+        }
+        let iters_512 = 40;
+        let t0 = Instant::now();
+        for _ in 0..iters_512 {
+            composite_planar_bytes_1to1(
+                &tile_slices,
+                crate::tiff::PIXEL_FLOAT32,
+                tile_n,
+                &mins,
+                &maxs,
+                &colors,
+                false,
+                1.0,
+                &mut out_512,
+            )
+            .unwrap();
+        }
+        let ms_512 = t0.elapsed().as_secs_f64() * 1000.0 / (iters_512 as f64);
+
+        // 2. 1600x900 10-ch F32 composite_tile_grid_resampled (4x3 grid of 512x512 tiles, 2000x1125 -> 1600x900)
+        let grid_w = 4usize;
+        let grid_h = 3usize;
+        let mut grid = Vec::with_capacity(grid_w * grid_h);
+        for ty in 0..grid_h as u32 {
+            for tx in 0..grid_w as u32 {
+                grid.push(TileGridEntry {
+                    tile_x0: tx * 512,
+                    tile_y0: ty * 512,
+                    tile_w: 512,
+                    tile_h: 512,
+                    valid_w: 512,
+                    valid_h: 512,
+                    channel_planes: tile_slices.clone(),
+                });
+            }
+        }
+        let mut out_1600 = vec![0u32; 1600 * 900];
+        for _ in 0..3 {
+            composite_tile_grid_resampled(
+                &grid,
+                0,
+                0,
+                grid_w,
+                grid_h,
+                512,
+                512,
+                2048,
+                1536,
+                0,
+                0,
+                2000,
+                1125,
+                crate::tiff::PIXEL_FLOAT32,
+                &mins,
+                &maxs,
+                &colors,
+                false,
+                1.0,
+                1600,
+                900,
+                &mut out_1600,
+            )
+            .unwrap();
+        }
+        let iters_1600 = 20;
+        let t1 = Instant::now();
+        for _ in 0..iters_1600 {
+            composite_tile_grid_resampled(
+                &grid,
+                0,
+                0,
+                grid_w,
+                grid_h,
+                512,
+                512,
+                2048,
+                1536,
+                0,
+                0,
+                2000,
+                1125,
+                crate::tiff::PIXEL_FLOAT32,
+                &mins,
+                &maxs,
+                &colors,
+                false,
+                1.0,
+                1600,
+                900,
+                &mut out_1600,
+            )
+            .unwrap();
+        }
+        let ms_grid_1600 = t1.elapsed().as_secs_f64() * 1000.0 / (iters_1600 as f64);
+
+        // 3. 1600x900 10-ch F32 composite_overview_subregion (1800x1200 overview, sub-rect 1700x960 -> 1600x900)
+        let (ov_w, ov_h) = (1800u32, 1200u32);
+        let ov_plane_bytes = (ov_w * ov_h) as usize * 4;
+        let mut ov_planes = vec![0u8; ov_plane_bytes * nc];
+        for c in 0..nc {
+            let dst: &mut [f32] =
+                bytemuck::cast_slice_mut(&mut ov_planes[c * ov_plane_bytes..(c + 1) * ov_plane_bytes]);
+            for (i, v) in dst.iter_mut().enumerate() {
+                *v = ((i.wrapping_mul(13) + c * 31) & 0xFF) as f32;
+            }
+        }
+        let ov = OverviewData {
+            level: 2,
+            width: ov_w,
+            height: ov_h,
+            size_c: nc as u32,
+            pixel_type_code: crate::tiff::PIXEL_FLOAT32,
+            bytes_per_sample: 4,
+            is_rgb: false,
+            planes: ov_planes,
+            stats: Vec::new(),
+            stats_json: "[]".into(),
+        };
+        for _ in 0..3 {
+            composite_overview_subregion(
+                &ov,
+                50,
+                100,
+                1700,
+                960,
+                &ch_indices,
+                &mins,
+                &maxs,
+                &colors,
+                false,
+                1.0,
+                1600,
+                900,
+                &mut out_1600,
+            )
+            .unwrap();
+        }
+        let t2 = Instant::now();
+        for _ in 0..iters_1600 {
+            composite_overview_subregion(
+                &ov,
+                50,
+                100,
+                1700,
+                960,
+                &ch_indices,
+                &mins,
+                &maxs,
+                &colors,
+                false,
+                1.0,
+                1600,
+                900,
+                &mut out_1600,
+            )
+            .unwrap();
+        }
+        let ms_ov_res_1600 = t2.elapsed().as_secs_f64() * 1000.0 / (iters_1600 as f64);
+
+        // 4. 1600x900 10-ch F32 composite_overview_subregion (1:1 sub-rect)
+        let t3 = Instant::now();
+        for _ in 0..iters_1600 {
+            composite_overview_subregion(
+                &ov,
+                50,
+                100,
+                1600,
+                900,
+                &ch_indices,
+                &mins,
+                &maxs,
+                &colors,
+                false,
+                1.0,
+                1600,
+                900,
+                &mut out_1600,
+            )
+            .unwrap();
+        }
+        let ms_ov_1to1_1600 = t3.elapsed().as_secs_f64() * 1000.0 / (iters_1600 as f64);
+
+        eprintln!(
+            "[BENCH 10-ch F32] 512x512 1:1 = {ms_512:.3} ms | 1600x900 tile_grid_resampled = {ms_grid_1600:.3} ms | 1600x900 overview_subregion_resampled = {ms_ov_res_1600:.3} ms | 1600x900 overview_subregion_1to1 = {ms_ov_1to1_1600:.3} ms"
+        );
+        assert_ne!(out_512[0], 0);
+        assert_ne!(out_1600[0], 0);
     }
 }

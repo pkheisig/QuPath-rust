@@ -267,6 +267,12 @@ public class QuPathViewer implements TileListener<BufferedImage>, PathObjectHier
 	// Flag to indicate that repainting should occur faster if possible (less detail required)
 	// This can be useful when rapidly changing view, for example
 	private boolean doFasterRepaint = false;
+
+	// Coalesced 120 ms zoom-settle debounce so rapid scroll-wheel ticks render at 60 FPS from cached
+	// tiles / Rust OVERVIEW_RAM without flooding SMB with obsolete intermediate-level tile requests
+	private static final long ZOOM_SETTLE_NANOS = 120_000_000L;
+	private long lastZoomChangeNanos = 0L;
+	private javafx.animation.PauseTransition zoomSettleTransition = null;
 	
 	private Color background = ColorToolsAwt.getCachedColor(PathPrefs.viewerBackgroundColorProperty().get());
 
@@ -1621,7 +1627,7 @@ public class QuPathViewer implements TileListener<BufferedImage>, PathObjectHier
 	public void zoomToFit() {
 		if (getServer() == null)
 			return;
-		setDownsampleFactorImpl(getZoomToFitDownsampleFactor(), -1, -1);
+		setDownsampleFactorImpl(getZoomToFitDownsampleFactor(), -1, -1, false);
 		centerImage();
 	}
 
@@ -1801,8 +1807,10 @@ public class QuPathViewer implements TileListener<BufferedImage>, PathObjectHier
 		initializeForServer(server);
 		
 		if (!sameServer) {
-			setDownsampleFactorImpl(getZoomToFitDownsampleFactor(), -1, -1);
+			setDownsampleFactorImpl(getZoomToFitDownsampleFactor(), -1, -1, false);
 			centerImage();
+		} else {
+			cancelZoomSettleDebounce();
 		}
 
 		fireImageDataChanged(imageDataOld, imageDataNew);
@@ -2163,7 +2171,7 @@ public class QuPathViewer implements TileListener<BufferedImage>, PathObjectHier
 		// Apply required transform to the graphics object (rotation, scaling, shifting...)
 		g2d.transform(transform);
 		Composite previousComposite = g2d.getComposite();
-		boolean paintCompletely = thumbnailIsFullImage || !doFasterRepaint;
+		boolean paintCompletely = thumbnailIsFullImage || !(doFasterRepaint || isActivelyZooming());
 //		var regionBounds = AwtTools.getImageRegion(clip, getZPosition(), getTPosition());
 		if (opacity > 0 || PathPrefs.alwaysPaintSelectedObjectsProperty().get()) {
 			if (opacity < 1) {
@@ -2354,7 +2362,9 @@ public class QuPathViewer implements TileListener<BufferedImage>, PathObjectHier
 		boolean overBoundary = shapeBounds.x < 0 || shapeBounds.y < 0 || shapeBounds.x + shapeBounds.width >= serverWidth || shapeBounds.y + shapeBounds.height >= serverHeight;
 
 		// Reset interpolation - this roughly halves repaint times
-		if (!doFasterRepaint && PathPrefs.viewerInterpolateBilinearProperty().get())
+		boolean activeZoom = isActivelyZooming();
+		boolean fastRepaint = doFasterRepaint || activeZoom;
+		if (!fastRepaint && PathPrefs.viewerInterpolateBilinearProperty().get())
 			gBuffered.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BILINEAR);
 		else
 			gBuffered.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_NEAREST_NEIGHBOR);
@@ -2363,6 +2373,7 @@ public class QuPathViewer implements TileListener<BufferedImage>, PathObjectHier
 
 			// TODO: Consider removing faster repaint?
 			double downsample = getDownsampleFactor();
+			boolean allowNewTileRequests = !activeZoom;
 //			if (doFasterRepaint)
 //				downsample = downsampleFactor * 1.5;
 
@@ -2373,7 +2384,7 @@ public class QuPathViewer implements TileListener<BufferedImage>, PathObjectHier
 			// *However* this shouldn't be applied if the region we are viewing extends beyond the image boundary, as it means we would be color-transforming the background color.
 			// For a non-RGB image, or if the viewed region is over the image boundary, the transform should be applied in advance to the thumbnail, and then tile-by-tile during painting.
 			if (server.isRGB() && !overBoundary && (imgThumbnail != null || imgThumbnailRGB == null)) {
-				regionStore.paintRegion(server, gBuffered, shapeToUpdate, getZPosition(), getTPosition(), downsample, imgThumbnail, null, null);
+				regionStore.paintRegion(server, gBuffered, shapeToUpdate, getZPosition(), getTPosition(), downsample, imgThumbnail, null, null, allowNewTileRequests);
 				gBuffered.dispose();
 				if (imageDisplay != null)
 //					imgBuffer = imageDisplay.applyTransforms(imgBuffer, imgBuffer);
@@ -2383,7 +2394,7 @@ public class QuPathViewer implements TileListener<BufferedImage>, PathObjectHier
 				if (imgThumbnail == null && imgThumbnailRGB != null) {
 					paintThumbnail(gBuffered, imgThumbnailRGB, serverWidth, serverHeight, this);
 				}
-				regionStore.paintRegion(server, gBuffered, shapeToUpdate, getZPosition(), getTPosition(), downsample, imgThumbnail, null, getRenderer());
+				regionStore.paintRegion(server, gBuffered, shapeToUpdate, getZPosition(), getTPosition(), downsample, imgThumbnail, null, getRenderer(), allowNewTileRequests);
 			}
 		} else {
 			// Just paint the 'thumbnail' version, which has already (potentially) been color-transformed
@@ -2696,7 +2707,36 @@ public class QuPathViewer implements TileListener<BufferedImage>, PathObjectHier
 			downsampleFactor = getMinDownsample();
 		}
 		
-		setDownsampleFactorImpl(downsampleFactor, cx, cy);
+		setDownsampleFactorImpl(downsampleFactor, cx, cy, true);
+	}
+
+	private boolean isActivelyZooming() {
+		return lastZoomChangeNanos != 0L && (System.nanoTime() - lastZoomChangeNanos) < ZOOM_SETTLE_NANOS;
+	}
+
+	private void cancelZoomSettleDebounce() {
+		lastZoomChangeNanos = 0L;
+		if (zoomSettleTransition != null) {
+			zoomSettleTransition.stop();
+		}
+	}
+
+	private void noteInteractiveZoomChange() {
+		if (!Platform.isFxApplicationThread()) {
+			return;
+		}
+		lastZoomChangeNanos = System.nanoTime();
+		if (zoomSettleTransition == null) {
+			zoomSettleTransition = new javafx.animation.PauseTransition(javafx.util.Duration.millis(120));
+			zoomSettleTransition.setOnFinished(e -> {
+				lastZoomChangeNanos = 0L;
+				if (hasServer()) {
+					imageUpdated = true;
+					repaint();
+				}
+			});
+		}
+		zoomSettleTransition.playFromStart();
 	}
 
 	/**
@@ -2707,14 +2747,20 @@ public class QuPathViewer implements TileListener<BufferedImage>, PathObjectHier
 	 * @param downsampleFactor
 	 * @param cx
 	 * @param cy
+	 * @param interactive true when triggered by interactive zoom (arms 120 ms zoom-settle debounce)
 	 */
-	private void setDownsampleFactorImpl(double downsampleFactor, double cx, double cy) {
+	private void setDownsampleFactorImpl(double downsampleFactor, double cx, double cy, boolean interactive) {
 		
 		double currentDownsample = getDownsampleFactor();
 		if (currentDownsample == downsampleFactor)
 			return;
 
 		qupath.lib.rust.RustSlideCache.noteUserInteraction();
+		if (interactive) {
+			noteInteractiveZoomChange();
+		} else {
+			cancelZoomSettleDebounce();
+		}
 		
 		// Take care of centering according to the specified coordinates
 		if (cx < 0)
@@ -3200,7 +3246,8 @@ public class QuPathViewer implements TileListener<BufferedImage>, PathObjectHier
 		double minReqDs = ds;
 		try {
 			if (server.nResolutions() > 0) {
-				int lvl = ServerTools.getPreferredResolutionLevel(server, ds);
+				double effDs = DefaultImageRegionStore.effectivePaintDownsample(server, ds);
+				int lvl = ServerTools.getPreferredResolutionLevel(server, effDs);
 				minReqDs = server.getDownsampleForResolution(lvl);
 			}
 		} catch (Exception ignored) {

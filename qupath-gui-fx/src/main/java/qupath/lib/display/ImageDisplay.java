@@ -233,24 +233,27 @@ public class ImageDisplay extends AbstractImageRenderer {
 
 			updateChannelOptions(true);
 			ImageServer<BufferedImage> nextServer = imageData == null ? null : imageData.getServer();
-			boolean deferOversizedHistogramOnFx = nextServer != null
+			boolean deferHistogramOnFx = nextServer != null
 					&& cachedHistograms.get(nextServer.getPath()) == null
 					&& javafx.application.Platform.isFxApplicationThread()
-					&& isLowestLevelOversized(nextServer);
+					&& (isLowestLevelOversized(nextServer)
+						|| (nextServer instanceof qupath.lib.rust.RustTiffImageServer rs
+							&& !rs.hasCachedOverview(nextServer.nZSlices() / 2, nextServer.nTimepoints() / 2)));
 			if (nextServer == null) {
 				this.imagesForHistograms = Collections.emptyMap();
 			} else if (cachedHistograms.get(nextServer.getPath()) != null) {
 				// Histograms are already cached for this server: skip getImagesForHistogram(...) completely
 				// on warm slide switches to avoid synchronous SMB/pixel reads on the FX thread.
 				this.imagesForHistograms = buildCachedRegionPlaceholderMap(cachedHistogramRegions.get(nextServer.getPath()));
-			} else if (deferOversizedHistogramOnFx) {
-				// Shallow pyramid (>16M px at lowest level): never call readRealImagesForHistogram() synchronously on FX!
+			} else if (deferHistogramOnFx) {
+				// Cold RustTiffImageServer overview or shallow pyramid (>16M px at lowest level):
+				// never stall the FX thread loading .qpov / computing histograms synchronously!
 				this.imagesForHistograms = Collections.emptyMap();
 				this.histogramManager = new HistogramManager();
 			} else {
 				this.imagesForHistograms = getImagesForHistogram(nextServer);
 			}
-			if (!deferOversizedHistogramOnFx) {
+			if (!deferHistogramOnFx) {
 				updateHistogramMap();
 			}
 			boolean hadSavedOrRetainedDisplay = false;
@@ -264,8 +267,8 @@ public class ImageDisplay extends AbstractImageRenderer {
 					}
 				}
 			}
-			if (deferOversizedHistogramOnFx) {
-				scheduleAsyncOversizedHistogram(imageData, nextServer, !hadSavedOrRetainedDisplay);
+			if (deferHistogramOnFx) {
+				scheduleAsyncHistogram(imageData, nextServer, !hadSavedOrRetainedDisplay);
 			}
 		} finally {
 			settingImageData = false;
@@ -1077,10 +1080,197 @@ public class ImageDisplay extends AbstractImageRenderer {
 		}
 	}
 
+	/**
+	 * Thread-safe static transform of an image tile to {@link BufferedImage#TYPE_INT_RGB} using an
+	 * immutable {@link DisplaySnapshot}. Safe to run on background {@code region-store-*} worker threads
+	 * without touching FX properties or {@link ImageDisplay} instance state.
+	 *
+	 * @param imgInput input tile image
+	 * @param snapshot immutable direct-channel display snapshot
+	 * @param imgOutput optional reusable RGB output image
+	 * @return composited RGB image, or {@code null} if {@code imgInput} or {@code snapshot} is null or incompatible
+	 */
+	public static BufferedImage applyTransformsFromSnapshot(
+			BufferedImage imgInput, DisplaySnapshot snapshot, BufferedImage imgOutput) {
+		if (imgInput == null || snapshot == null)
+			return null;
+		int width = imgInput.getWidth();
+		int height = imgInput.getHeight();
+		if (width <= 0 || height <= 0)
+			return null;
+
+		// Non-blocking off-heap Rust TILE_RAM fast path if tile carries a RustTiffImageServer TileTag
+		if (qupath.lib.rust.RustCore.isTiffCompositeTileCachedAvailable()
+				&& imgInput.getRaster().getParent() == null) {
+			Object tagObj = imgInput.getProperty(qupath.lib.rust.RustTiffImageServer.TILE_TAG_PROPERTY);
+			if (tagObj instanceof qupath.lib.rust.RustTiffImageServer.TileTag tag
+					&& tag.server() != null
+					&& tag.width() == width
+					&& tag.height() == height) {
+				BufferedImage direct = compositeRegionFromSnapshotCached(
+						tag.server(),
+						tag.level(), tag.x(), tag.y(), tag.width(), tag.height(),
+						tag.z(), tag.t(),
+						width, height,
+						1.0f,
+						imgOutput,
+						snapshot);
+				if (direct != null) {
+					return direct;
+				}
+			}
+		}
+
+		if (imgOutput == null || imgOutput.getType() != BufferedImage.TYPE_INT_RGB
+				|| imgOutput.getWidth() != width || imgOutput.getHeight() != height) {
+			imgOutput = new BufferedImage(width, height, BufferedImage.TYPE_INT_RGB);
+		}
+
+		int[] chIdx = snapshot.chIdx();
+		if (chIdx.length == 0) {
+			int fill = snapshot.invert() ? 0xFFFFFFFF : 0xFF000000;
+			java.util.Arrays.fill(((java.awt.image.DataBufferInt) imgOutput.getRaster().getDataBuffer()).getData(), fill);
+			return imgOutput;
+		}
+
+		// Fast Rust SIMD/Rayon path directly from planar Java banks
+		if (qupath.lib.rust.RustCore.isAvailable()
+				&& tryRustCompositeArrays(imgInput, imgOutput,
+						chIdx, snapshot.mins(), snapshot.maxs(), snapshot.colors(), snapshot.invert())) {
+			return imgOutput;
+		}
+
+		// Thread-safe pure-Java fallback matching DirectServerChannelInfo LUT + additive math
+		return compositeJavaFromSnapshot(imgInput, imgOutput, snapshot);
+	}
+
+	private static BufferedImage compositeJavaFromSnapshot(
+			BufferedImage imgInput, BufferedImage imgOutput, DisplaySnapshot snapshot) {
+		var raster = imgInput.getRaster();
+		int width = imgInput.getWidth();
+		int height = imgInput.getHeight();
+		int nPixels = width * height;
+		int numBands = raster.getNumBands();
+		int[] chIdx = snapshot.chIdx();
+		float[] mins = snapshot.mins();
+		float[] maxs = snapshot.maxs();
+		int[] colors = snapshot.colors();
+
+		for (int c : chIdx) {
+			if (c < 0 || c >= numBands)
+				return null;
+		}
+
+		int[] outPixels = ((java.awt.image.DataBufferInt) imgOutput.getRaster().getDataBuffer()).getData();
+		java.util.Arrays.fill(outPixels, 0);
+		float[] samples = new float[nPixels];
+		int[] rLut = new int[256];
+		int[] gLut = new int[256];
+		int[] bLut = new int[256];
+
+		boolean firstChannel = true;
+		for (int i = 0; i < chIdx.length; i++) {
+			float min = mins[i];
+			float max = maxs[i];
+			if (!firstChannel && max == min)
+				continue;
+			int col = colors[i];
+			int cr = ColorTools.red(col);
+			int cg = ColorTools.green(col);
+			int cb = ColorTools.blue(col);
+			for (int k = 0; k < 256; k++) {
+				rLut[k] = ColorTools.do8BitRangeCheck(cr / 255.0 * k);
+				gLut[k] = ColorTools.do8BitRangeCheck(cg / 255.0 * k);
+				bLut[k] = ColorTools.do8BitRangeCheck(cb / 255.0 * k);
+			}
+			raster.getSamples(0, 0, width, height, chIdx[i], samples);
+			float scale = 255.0f / (max - min);
+			if (firstChannel) {
+				for (int p = 0; p < nPixels; p++) {
+					int idx = ColorTools.do8BitRangeCheck((samples[p] - min) * scale);
+					outPixels[p] = (rLut[idx] << 16) | (gLut[idx] << 8) | bLut[idx];
+				}
+				firstChannel = false;
+			} else {
+				for (int p = 0; p < nPixels; p++) {
+					int idx = ColorTools.do8BitRangeCheck((samples[p] - min) * scale);
+					int rAdd = rLut[idx];
+					int gAdd = gLut[idx];
+					int bAdd = bLut[idx];
+					if (rAdd == 0 && gAdd == 0 && bAdd == 0)
+						continue;
+					int prev = outPixels[p];
+					int r = Math.min(255, ((prev >> 16) & 0xFF) + rAdd);
+					int g = Math.min(255, ((prev >> 8) & 0xFF) + gAdd);
+					int b = Math.min(255, (prev & 0xFF) + bAdd);
+					outPixels[p] = (r << 16) | (g << 8) | b;
+				}
+			}
+		}
+
+		if (snapshot.invert()) {
+			for (int p = 0; p < nPixels; p++) {
+				int val = outPixels[p];
+				int r = 255 - ((val >> 16) & 0xFF);
+				int g = 255 - ((val >> 8) & 0xFF);
+				int b = 255 - (val & 0xFF);
+				outPixels[p] = 0xFF000000 | (r << 16) | (g << 8) | b;
+			}
+		} else {
+			for (int p = 0; p < nPixels; p++) {
+				outPixels[p] |= 0xFF000000;
+			}
+		}
+		return imgOutput;
+	}
+
 	private static boolean tryRustComposite(
 			BufferedImage imgInput, BufferedImage imgOutput,
 			List<? extends ChannelDisplayInfo> selectedChannels,
 			ChannelDisplayMode mode) {
+		ChannelDisplayInfo[] selChannels = selectedChannels.toArray(ChannelDisplayInfo[]::new);
+		int nc = selChannels.length;
+		if (nc == 0)
+			return false;
+
+		int[] chIdx = new int[nc];
+		float[] mins = new float[nc];
+		float[] maxs = new float[nc];
+		int[] colors = new int[nc];
+		boolean isGray = mode == ChannelDisplayMode.GRAYSCALE || mode == ChannelDisplayMode.INVERTED_GRAYSCALE;
+		boolean isInv = mode.invertColors();
+
+		for (int i = 0; i < nc; i++) {
+			ChannelDisplayInfo info = selChannels[i];
+			if (!(info instanceof DirectServerChannelInfo direct))
+				return false;
+			int c = direct.getChannel();
+			if (c < 0)
+				return false;
+			chIdx[i] = c;
+			mins[i] = direct.getMinDisplay();
+			maxs[i] = direct.getMaxDisplay();
+			if (isGray) {
+				colors[i] = 0x00FFFFFF;
+			} else {
+				Integer col = direct.getColor();
+				int rgb = col == null ? 0x00FFFFFF : col;
+				if (isInv) {
+					int r = 255 - ColorTools.red(rgb);
+					int g = 255 - ColorTools.green(rgb);
+					int b = 255 - ColorTools.blue(rgb);
+					colors[i] = (r << 16) | (g << 8) | b;
+				} else {
+					colors[i] = rgb & 0x00FFFFFF;
+				}
+			}
+		}
+		return tryRustCompositeArrays(imgInput, imgOutput, chIdx, mins, maxs, colors, isInv);
+	}
+
+	private static boolean tryRustCompositeArrays(
+			BufferedImage imgInput, BufferedImage imgOutput,
+			int[] chIdx, float[] mins, float[] maxs, int[] colors, boolean isInv) {
 		var raster = imgInput.getRaster();
 		var outRaster = imgOutput.getRaster();
 		if (raster.getParent() != null || outRaster.getParent() != null)
@@ -1113,45 +1303,15 @@ public class ImageDisplay extends AbstractImageRenderer {
 				return false;
 		}
 
-		ChannelDisplayInfo[] selChannels = selectedChannels.toArray(ChannelDisplayInfo[]::new);
-		int nc = selChannels.length;
+		int nc = chIdx.length;
 		if (nc == 0)
 			return false;
-
-		int nPixels = width * height;
-		int[] chIdx = new int[nc];
-		float[] mins = new float[nc];
-		float[] maxs = new float[nc];
-		int[] colors = new int[nc];
-		boolean isGray = mode == ChannelDisplayMode.GRAYSCALE || mode == ChannelDisplayMode.INVERTED_GRAYSCALE;
-		boolean isInv = mode.invertColors();
-
-		for (int i = 0; i < nc; i++) {
-			ChannelDisplayInfo info = selChannels[i];
-			if (!(info instanceof DirectServerChannelInfo direct))
-				return false;
-			int c = direct.getChannel();
+		for (int c : chIdx) {
 			if (c < 0 || c >= db.getNumBanks() || c >= bankIndices.length)
 				return false;
-			chIdx[i] = c;
-			mins[i] = direct.getMinDisplay();
-			maxs[i] = direct.getMaxDisplay();
-			if (isGray) {
-				colors[i] = 0x00FFFFFF;
-			} else {
-				Integer col = direct.getColor();
-				int rgb = col == null ? 0x00FFFFFF : col;
-				if (isInv) {
-					int r = 255 - ColorTools.red(rgb);
-					int g = 255 - ColorTools.green(rgb);
-					int b = 255 - ColorTools.blue(rgb);
-					colors[i] = (r << 16) | (g << 8) | b;
-				} else {
-					colors[i] = rgb & 0x00FFFFFF;
-				}
-			}
 		}
 
+		int nPixels = width * height;
 		int[] outPixels = outIntDb.getData();
 		if (outPixels.length < nPixels)
 			return false;
@@ -1216,7 +1376,7 @@ public class ImageDisplay extends AbstractImageRenderer {
 		return (long) lowest.getWidth() * (long) lowest.getHeight() > 16_000_000L;
 	}
 
-	private void scheduleAsyncOversizedHistogram(
+	private void scheduleAsyncHistogram(
 			final ImageData<BufferedImage> targetData,
 			final ImageServer<BufferedImage> targetServer,
 			final boolean applyAutoRanges) {
@@ -1234,13 +1394,31 @@ public class ImageDisplay extends AbstractImageRenderer {
 				int level = getPreferredHistogramPyramidLevel(targetServer);
 				var levelInfo = targetServer.getMetadata().getLevel(level);
 				long levelPixels = (long) levelInfo.getWidth() * levelInfo.getHeight();
-				Map<RegionRequest, BufferedImage> realImages =
-						readRealImagesForHistogram(targetServer, z, t, level, levelPixels);
-				if (realImages == null || realImages.isEmpty())
+				boolean allDirectChannels = !channelsSnapshot.isEmpty()
+						&& channelsSnapshot.stream().allMatch(c -> c instanceof DirectServerChannelInfo);
+				Map<RegionRequest, BufferedImage> histImages = null;
+				if (targetServer instanceof qupath.lib.rust.RustTiffImageServer rustServer
+						&& levelPixels <= 16_000_000L
+						&& !targetServer.isRGB()
+						&& allDirectChannels) {
+					double downsample = targetServer.getDownsampleForResolution(level);
+					var request = RegionRequest.createInstance(serverPath, downsample, 0, 0, targetServer.getWidth(), targetServer.getHeight(), z, t);
+					var stats = rustServer.getOrComputeChannelStats(z, t, 0.01);
+					if (stats != null && stats.size() == targetServer.nChannels()) {
+						Map<RegionRequest, BufferedImage> map = new TreeMap<>(regionComparator);
+						map.put(request, new BufferedImage(1, 1, BufferedImage.TYPE_INT_RGB));
+						histImages = map;
+					}
+				}
+				if (histImages == null) {
+					histImages = readRealImagesForHistogram(targetServer, z, t, level, levelPixels);
+				}
+				if (histImages == null || histImages.isEmpty())
 					return;
+				final Map<RegionRequest, BufferedImage> resolvedImages = histImages;
 				HistogramManager computed = new HistogramManager();
-				computed.updateChannels(targetServer, channelsSnapshot, realImages);
-				cachedHistogramRegions.put(serverPath, Set.copyOf(realImages.keySet()));
+				computed.updateChannels(targetServer, channelsSnapshot, resolvedImages);
+				cachedHistogramRegions.put(serverPath, Set.copyOf(resolvedImages.keySet()));
 				for (ChannelDisplayInfo ch : channelsSnapshot) {
 					recordCachedHistogramChannel(serverPath, ch);
 				}
@@ -1248,7 +1426,7 @@ public class ImageDisplay extends AbstractImageRenderer {
 				javafx.application.Platform.runLater(() -> {
 					if (this.imageData != targetData)
 						return;
-					this.imagesForHistograms = realImages;
+					this.imagesForHistograms = resolvedImages;
 					this.histogramManager = computed;
 					if (applyAutoRanges) {
 						if (targetServer.getPixelType() == PixelType.UINT8) {
@@ -1258,7 +1436,7 @@ public class ImageDisplay extends AbstractImageRenderer {
 							if (!targetServer.isRGB()) {
 								availableChannels.stream()
 										.filter(c -> c instanceof DirectServerChannelInfo)
-										.forEach(c -> autoSetDisplayRange(c, computed.getHistogram(targetServer, c, realImages), 0, false));
+										.forEach(c -> autoSetDisplayRange(c, computed.getHistogram(targetServer, c, resolvedImages), 0, false));
 							}
 						} else {
 							availableChannels.stream()
