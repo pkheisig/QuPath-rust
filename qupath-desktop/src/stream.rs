@@ -836,7 +836,7 @@ fn cells_vector_bin(
     let mut buf: Vec<u8> = Vec::new();
     let push = |b: &mut Vec<u8>, v: u32| b.extend_from_slice(&v.to_le_bytes());
 
-    slide.ensure_store_loaded();
+    let _pin = slide.pin_store();
     let store_opt = slide.store.read().clone();
     let Some(store) = store_opt else {
         for v in [0u32, 0, 0] {

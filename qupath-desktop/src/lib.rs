@@ -2005,6 +2005,44 @@ mod tests {
             "POST /api/update/apply must refuse with 409 while any slide has unsaved edits"
         );
 
+        // 5. Save the annotation to data.qpdata, then verify store pinning blocks unload during
+        //    an active edit and that unloading before an edit reloads pre-existing annotations!
+        let r_save = http_call(port, "POST", "/api/slide/0/save", &auth_hdr, b"{}");
+        assert_eq!(r_save.status, 200);
+        let slide0 = state.slides.get_or_open_slide(0).unwrap();
+        {
+            let _pin = slide0.pin_store();
+            assert!(
+                !slide0.unload_store_if_clean(),
+                "pinned slide must not unload while an edit/classify/save holds StorePinGuard"
+            );
+            assert_eq!(slide0.live.read().annotations.len(), 1);
+        }
+        // Now unpinned and clean -> unload succeeds, and a subsequent edit reloads the saved annotation!
+        assert!(slide0.unload_store_if_clean());
+        assert!(!slide0.is_store_loaded());
+        let add_ann2 = json!({
+            "action": "add",
+            "roi_type": "rectangle",
+            "rings": [[[2.0, 2.0], [8.0, 2.0], [8.0, 8.0], [2.0, 8.0]]],
+            "class_name": "Stroma",
+            "z": 0,
+            "t": 0
+        })
+        .to_string();
+        let r_add2 = http_call(port, "POST", "/api/slide/0/annotations", &auth_hdr, add_ann2.as_bytes());
+        assert_eq!(r_add2.status, 200);
+        assert_eq!(
+            slide0.live.read().annotations.len(),
+            2,
+            "pre-existing saved annotation must be reloaded and preserved alongside the new edit"
+        );
+        let r_save2 = http_call(port, "POST", "/api/slide/0/save", &auth_hdr, b"{}");
+        assert_eq!(r_save2.status, 200);
+        let r_info_after = http_call(port, "GET", "/api/slide/0/info", &auth_hdr, &[]);
+        let info_after: Value = serde_json::from_slice(&r_info_after.body).unwrap();
+        assert_eq!(info_after["object_counts"]["annotations"].as_u64().unwrap(), 2);
+
         request_shutdown(&state);
         let _ = server_thread.join();
         let _ = fs::remove_dir_all(&base);

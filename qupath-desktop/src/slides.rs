@@ -252,9 +252,20 @@ pub struct OpenedSlide {
     pub qprust_path: RwLock<Option<PathBuf>>,
     store_loaded: AtomicBool,
     store_load_lock: Mutex<()>,
+    store_pins: AtomicU64,
     pub live: RwLock<LiveSlideState>,
     pub stats_applied: AtomicBool,
     last_used: AtomicU64,
+}
+
+/// RAII guard preventing `unload_store_if_clean` from unloading an active slide's object store
+/// and annotations during an in-flight edit, classification, tissue detection, or save.
+pub struct StorePinGuard<'a>(&'a OpenedSlide);
+
+impl Drop for StorePinGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store_pins.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl OpenedSlide {
@@ -273,6 +284,22 @@ impl OpenedSlide {
         self.store_loaded.load(Ordering::Acquire)
     }
 
+    #[inline]
+    pub fn is_store_pinned(&self) -> bool {
+        self.store_pins.load(Ordering::Acquire) > 0
+    }
+
+    /// Pin this slide's object store against LRU unloading and ensure `.qpdata`/`.qprust` +
+    /// annotations are loaded before returning. Incrementing `store_pins` BEFORE calling
+    /// `ensure_store_loaded()` guarantees `unload_store_if_clean` (which re-checks `store_pins`
+    /// under `store_load_lock`) can never wipe live state during an in-flight edit/classify/save.
+    pub fn pin_store(&self) -> StorePinGuard<'_> {
+        self.store_pins.fetch_add(1, Ordering::SeqCst);
+        let guard = StorePinGuard(self);
+        self.ensure_store_loaded();
+        guard
+    }
+
     /// Lazily open and cache the underlying `TiffHandle` (only needed for full-res tile reads or
     /// when a slide has no cached compact preview yet).
     pub fn tiff(&self) -> Result<Arc<TiffHandle>, String> {
@@ -289,13 +316,14 @@ impl OpenedSlide {
     }
 
     /// Ensure `.qpdata` / `.qprust` object store, classes, and annotations are loaded once.
-    /// Kept off the critical path of `/info?fast=1` and `/viewport-rgba` so slide stepping stays < 25 ms.
-    pub fn ensure_store_loaded(&self) {
-        if self.store_loaded.load(Ordering::Acquire) {
+    /// Private so every caller must go through `pin_store()`, preventing concurrent LRU unloading
+    /// while a handler reads or mutates `store`/`live`.
+    fn ensure_store_loaded(&self) {
+        if self.store_loaded.load(Ordering::SeqCst) {
             return;
         }
         let _guard = self.store_load_lock.lock();
-        if self.store_loaded.load(Ordering::Acquire) {
+        if self.store_loaded.load(Ordering::SeqCst) {
             return;
         }
         let (store_opt, qprust_path_opt) = load_or_transcode_store(&self.entry);
@@ -327,7 +355,7 @@ impl OpenedSlide {
                 live.annotations = annotations;
             }
         }
-        self.store_loaded.store(true, Ordering::Release);
+        self.store_loaded.store(true, Ordering::SeqCst);
         if let Some(store_arc) = bg_rtree {
             let idx = self.index;
             std::thread::Builder::new()
@@ -340,18 +368,30 @@ impl OpenedSlide {
     }
 
     /// Drop heavy object-store state (`.qprust` Arc, R*-tree, parsed annotations) for an inactive
-    /// non-dirty slide while keeping its lightweight `SlideFastMeta` and `PREVIEW_RAM` hot.
+    /// non-dirty, unpinned slide while keeping its lightweight `SlideFastMeta` and `PREVIEW_RAM` hot.
+    ///
+    /// Uses a SeqCst Dekker handshake with `pin_store()` (`store_loaded = false` BEFORE checking
+    /// `store_pins`, paired with `store_pins += 1` BEFORE reading `store_loaded`) under
+    /// `store_load_lock`, so no concurrent pinned edit/classify/save can ever race with an unload.
     pub fn unload_store_if_clean(&self) -> bool {
-        if !self.store_loaded.load(Ordering::Acquire) {
+        if !self.store_loaded.load(Ordering::SeqCst) || self.store_pins.load(Ordering::SeqCst) > 0 {
             return false;
         }
         let _guard = self.store_load_lock.lock();
-        if !self.store_loaded.load(Ordering::Acquire) {
+        if !self.store_loaded.load(Ordering::SeqCst) {
+            return false;
+        }
+        // Step 1 (Dekker): advertise unloaded BEFORE checking pins/dirty.
+        self.store_loaded.store(false, Ordering::SeqCst);
+        // Step 2: check pins and dirty; abort and restore `store_loaded = true` if busy or dirty.
+        if self.store_pins.load(Ordering::SeqCst) > 0 {
+            self.store_loaded.store(true, Ordering::SeqCst);
             return false;
         }
         {
             let mut live = self.live.write();
-            if live.dirty {
+            if live.dirty || self.store_pins.load(Ordering::SeqCst) > 0 {
+                self.store_loaded.store(true, Ordering::SeqCst);
                 return false;
             }
             live.annotations.clear();
@@ -364,7 +404,6 @@ impl OpenedSlide {
         let old_store = self.store.write().take();
         *self.store_meta.write() = StoreMetaParsed::default();
         *self.qprust_path.write() = None;
-        self.store_loaded.store(false, Ordering::Release);
         drop(old_store);
         true
     }
@@ -499,7 +538,7 @@ impl SlideManager {
                 if excess == 0 {
                     break;
                 }
-                if k == keep_idx || s.live.read().dirty {
+                if k == keep_idx || s.is_store_pinned() || s.live.read().dirty {
                     continue;
                 }
                 out.push(s);
@@ -842,6 +881,7 @@ impl SlideManager {
                 qprust_path: RwLock::new(None),
                 store_loaded: AtomicBool::new(false),
                 store_load_lock: Mutex::new(()),
+                store_pins: AtomicU64::new(0),
                 live: RwLock::new(LiveSlideState {
                     classes: Vec::new(),
                     object_class_overrides: Vec::new(),
@@ -889,6 +929,7 @@ impl SlideManager {
             qprust_path: RwLock::new(None),
             store_loaded: AtomicBool::new(false),
             store_load_lock: Mutex::new(()),
+            store_pins: AtomicU64::new(0),
             live: RwLock::new(LiveSlideState {
                 classes: Vec::new(),
                 object_class_overrides: Vec::new(),
@@ -1382,7 +1423,7 @@ impl SlideManager {
         classifier: &ParsedClassifier,
     ) -> Result<(usize, u64, Vec<Value>, Vec<String>), String> {
         let started = Instant::now();
-        slide.ensure_store_loaded();
+        let _pin = slide.pin_store();
         let store_arc = slide
             .store
             .read()
@@ -1429,7 +1470,7 @@ impl SlideManager {
         min_area_px: f64,
         class_name: Option<String>,
     ) -> Result<(LiveAnnotation, usize, f64), String> {
-        slide.ensure_store_loaded();
+        let _pin = slide.pin_store();
         let ov = self.load_overview(slide, 0, 0)?;
         let downsample = slide
             .fast_meta
@@ -1480,7 +1521,7 @@ impl SlideManager {
     /// Save live annotations & cell classifications losslessly back to `data/<id>/data.qpdata`
     /// via `qpdata_write.rs` and refresh the `.qprust` cache + mmap handle.
     pub fn save_slide(&self, slide: &OpenedSlide) -> Result<(String, String, usize), String> {
-        slide.ensure_store_loaded();
+        let _pin = slide.pin_store();
         let qpdata_path = slide
             .entry
             .qpdata_path

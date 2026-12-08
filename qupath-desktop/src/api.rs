@@ -464,9 +464,11 @@ fn slide_info_json(slide: &OpenedSlide) -> Value {
 
 fn handle_slide_info(slide: &OpenedSlide, query: &str) -> ApiResponse {
     let fast = query_u32(query, "fast", 0) != 0;
-    if !fast {
-        slide.ensure_store_loaded();
-    }
+    let _pin = if !fast {
+        Some(slide.pin_store())
+    } else {
+        None
+    };
     ApiResponse::ok_json(&slide_info_json(slide))
 }
 
@@ -1148,7 +1150,7 @@ fn handle_slide_overlay_tile(slide: &OpenedSlide, query: &str) -> ApiResponse {
     let fill_alpha = query_u32(query, "fill_alpha", 96).min(255) as u8;
     let hidden_raw = query_param(query, "hidden_classes").unwrap_or_default();
 
-    slide.ensure_store_loaded();
+    let _pin = slide.pin_store();
     let n_pix = (w as usize) * (h as usize);
     let store_opt = slide.store.read().clone();
     let Some(store) = store_opt else {
@@ -1228,7 +1230,7 @@ fn kind_to_str(kind: u8) -> &'static str {
 }
 
 fn handle_slide_cells_vector(slide: &OpenedSlide, query: &str) -> ApiResponse {
-    slide.ensure_store_loaded();
+    let _pin = slide.pin_store();
     let min_x = query_f32(query, "min_x", 0.0);
     let min_y = query_f32(query, "min_y", 0.0);
     let max_x = query_f32(query, "max_x", slide.meta().width as f32);
@@ -1320,7 +1322,7 @@ fn annotation_to_json(ann: &LiveAnnotation, ds: f32) -> Value {
 }
 
 fn handle_slide_annotations_get(slide: &OpenedSlide, query: &str) -> ApiResponse {
-    slide.ensure_store_loaded();
+    let _pin = slide.pin_store();
     let z = query_i32(query, "z", 0);
     let t = query_i32(query, "t", 0);
     let ds = query_f32(query, "ds", 1.0).max(1.0);
@@ -1388,7 +1390,7 @@ fn parse_rings_from_json(val: &Value) -> Vec<Ring> {
 }
 
 fn handle_slide_annotations_post(slide: &OpenedSlide, body: &[u8]) -> ApiResponse {
-    slide.ensure_store_loaded();
+    let _pin = slide.pin_store();
     let Ok(val) = serde_json::from_slice::<Value>(body) else {
         return ApiResponse::err_json("400 Bad Request", "Invalid JSON body");
     };
@@ -1549,7 +1551,7 @@ fn handle_slide_annotations_post(slide: &OpenedSlide, body: &[u8]) -> ApiRespons
 }
 
 fn handle_slide_hit_test(slide: &OpenedSlide, query: &str) -> ApiResponse {
-    slide.ensure_store_loaded();
+    let _pin = slide.pin_store();
     let x = query_f32(query, "x", f32::NAN);
     let y = query_f32(query, "y", f32::NAN);
     if !x.is_finite() || !y.is_finite() {
@@ -1676,7 +1678,7 @@ fn handle_slide_hit_test(slide: &OpenedSlide, query: &str) -> ApiResponse {
 }
 
 fn handle_slide_measurements(slide: &OpenedSlide, query: &str) -> ApiResponse {
-    slide.ensure_store_loaded();
+    let _pin = slide.pin_store();
     let kind = query_param(query, "kind").unwrap_or_else(|| "cells".to_string());
     let offset = query_usize(query, "offset", 0);
     let limit = query_usize(query, "limit", 100).clamp(1, 10_000);
@@ -1852,7 +1854,7 @@ fn csv_escape(s: &str) -> String {
 }
 
 fn handle_slide_export_csv(slide: &OpenedSlide, query: &str) -> ApiResponse {
-    slide.ensure_store_loaded();
+    let _pin = slide.pin_store();
     let kind = query_param(query, "kind").unwrap_or_else(|| "cells".to_string());
     let store_opt = slide.store.read().clone();
     let meta = slide.store_meta.read().clone();
