@@ -556,6 +556,10 @@ export function MeasurementsWindow({ kind }: { kind: 'cells' | 'annotations' }) 
 
 // ------------------------------------------------------------------ tissue
 
+function formatDefaultThreshold(mean: number): string {
+  return Math.abs(mean) >= 10 ? String(Math.round(mean)) : Number(mean.toPrecision(4)).toString();
+}
+
 export function TissueWindow() {
   const info = useStore((s) => s.info);
   const channels = useStore((s) => s.channels);
@@ -567,8 +571,7 @@ export function TissueWindow() {
   const [channel, setChannel] = useState(channels[0]?.index ?? 0);
   const [threshold, setThreshold] = useState(() => {
     const h = histograms?.channels.find((c) => c.index === (channels[0]?.index ?? 0));
-    if (!h) return '0';
-    return Math.abs(h.mean) >= 10 ? String(Math.round(h.mean)) : Number(h.mean.toPrecision(4)).toString();
+    return h ? formatDefaultThreshold(h.mean) : '0';
   });
   const [minArea, setMinArea] = useState(um ? '50000' : '10000');
   const [cls, setCls] = useState(classes.find((c) => /tissue/i.test(c.name))?.name ?? 'Tissue');
@@ -605,7 +608,7 @@ export function TissueWindow() {
               const c = Number(e.target.value);
               setChannel(c);
               const h = histograms?.channels.find((x) => x.index === c);
-              if (h) setThreshold(String(Math.round(h.mean)));
+              if (h) setThreshold(formatDefaultThreshold(h.mean));
             }}
           >
             {channels.map((c) => (
