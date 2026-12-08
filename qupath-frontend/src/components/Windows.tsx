@@ -567,7 +567,8 @@ export function TissueWindow() {
   const [channel, setChannel] = useState(channels[0]?.index ?? 0);
   const [threshold, setThreshold] = useState(() => {
     const h = histograms?.channels.find((c) => c.index === (channels[0]?.index ?? 0));
-    return h ? String(Math.round(h.mean)) : '0';
+    if (!h) return '0';
+    return Math.abs(h.mean) >= 10 ? String(Math.round(h.mean)) : Number(h.mean.toPrecision(4)).toString();
   });
   const [minArea, setMinArea] = useState(um ? '50000' : '10000');
   const [cls, setCls] = useState(classes.find((c) => /tissue/i.test(c.name))?.name ?? 'Tissue');
