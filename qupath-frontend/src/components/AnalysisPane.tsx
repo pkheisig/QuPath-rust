@@ -3,7 +3,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../api/client';
 import type { Annotation, Measurement, ProjectEntry } from '../api/types';
 import { mutateAnnotations, pickProject, selectSlide, toggleHiddenClass, viewerCmd } from '../state/actions';
-import { EMPTY, type LeftTab, annKey, setState, useStore } from '../state/store';
+import { EMPTY, type LeftTab, annKey, getState, setState, useStore } from '../state/store';
 import { Check } from './FxWindow';
 import { areaUm2, formatInt, formatNumber } from './ui';
 
@@ -98,19 +98,115 @@ function SplitDivider() {
 
 const ROW_H = 44;
 const OVERSCAN = 6;
+const MAX_THUMB_CONCURRENCY = 2;
 
-function Thumb({ entry }: { entry: ProjectEntry }) {
-  const [failed, setFailed] = useState(false);
-  return (
-    <span className="fx-thumb">
-      {!failed && <img src={api.thumbnailUrl(entry.index)} alt="" loading="lazy" decoding="async" onError={() => setFailed(true)} />}
-    </span>
-  );
+interface ThumbJob {
+  key: string;
+  url: string;
+  resolve: (src: string | null) => void;
+  cancelled: boolean;
+}
+
+let thumbProjectKey = '';
+const thumbCache = new Map<string, string | null>();
+const thumbQueue: ThumbJob[] = [];
+const thumbActiveCtrls = new Set<AbortController>();
+let thumbInflight = 0;
+let thumbWaitTimer = 0;
+
+function resetThumbCacheForProject(projectKey: string): void {
+  if (thumbProjectKey === projectKey) return;
+  thumbProjectKey = projectKey;
+  window.clearTimeout(thumbWaitTimer);
+  for (const c of thumbActiveCtrls) c.abort();
+  thumbActiveCtrls.clear();
+  for (const job of thumbQueue.splice(0)) {
+    job.cancelled = true;
+    job.resolve(null);
+  }
+  for (const url of thumbCache.values()) {
+    if (url) URL.revokeObjectURL(url);
+  }
+  thumbCache.clear();
+}
+
+function pumpThumbs(): void {
+  window.clearTimeout(thumbWaitTimer);
+  // Yield while the active slide is loading its info/initial viewport so foreground file
+  // stepping never competes with sidebar thumbnails for the 6-socket HTTP/1.1 pool.
+  if (getState().infoLoading) {
+    if (thumbQueue.length > 0) {
+      thumbWaitTimer = window.setTimeout(pumpThumbs, 80);
+    }
+    return;
+  }
+  while (thumbInflight < MAX_THUMB_CONCURRENCY && thumbQueue.length > 0) {
+    const job = thumbQueue.shift()!;
+    if (job.cancelled) continue;
+    if (thumbCache.has(job.key)) {
+      job.resolve(thumbCache.get(job.key) ?? null);
+      continue;
+    }
+    const projAtStart = thumbProjectKey;
+    const ctrl = new AbortController();
+    thumbActiveCtrls.add(ctrl);
+    thumbInflight++;
+    fetch(job.url, { signal: ctrl.signal })
+      .then((res) => (res.ok ? res.blob() : null))
+      .then((blob) => {
+        if (projAtStart !== thumbProjectKey || ctrl.signal.aborted) return;
+        const objUrl = blob && blob.size > 0 ? URL.createObjectURL(blob) : null;
+        if (objUrl) {
+          thumbCache.set(job.key, objUrl);
+        }
+        if (!job.cancelled) job.resolve(objUrl);
+      })
+      .catch(() => {
+        if (projAtStart === thumbProjectKey && !ctrl.signal.aborted && !job.cancelled) {
+          job.resolve(null);
+        }
+      })
+      .finally(() => {
+        thumbActiveCtrls.delete(ctrl);
+        thumbInflight--;
+        pumpThumbs();
+      });
+  }
+}
+
+function Thumb({ entry, projectKey }: { entry: ProjectEntry; projectKey: string }) {
+  const cacheKey = `${projectKey}:${entry.id}:${entry.image_path}`;
+  const [src, setSrc] = useState<string | null>(() => thumbCache.get(cacheKey) ?? null);
+
+  useEffect(() => {
+    resetThumbCacheForProject(projectKey);
+    if (thumbCache.has(cacheKey)) {
+      setSrc(thumbCache.get(cacheKey) ?? null);
+      return;
+    }
+    setSrc(null);
+    const job: ThumbJob = {
+      key: cacheKey,
+      url: api.thumbnailUrl(entry.index),
+      resolve: (next) => setSrc(next),
+      cancelled: false,
+    };
+    thumbQueue.push(job);
+    pumpThumbs();
+    return () => {
+      job.cancelled = true;
+      const idx = thumbQueue.indexOf(job);
+      if (idx >= 0) thumbQueue.splice(idx, 1);
+    };
+  }, [cacheKey, entry.index, projectKey]);
+
+  return <span className="fx-thumb">{src && <img src={src} alt="" decoding="async" />}</span>;
 }
 
 
 function ProjectTab() {
   const project = useStore((s) => s.project);
+  const projectRev = useStore((s) => s.projectRev);
   const slideIndex = useStore((s) => s.slideIndex);
   const loading = useStore((s) => s.projectLoading);
   const [query, setQuery] = useState('');
@@ -188,7 +284,7 @@ function ProjectTab() {
                     onClick={() => void selectSlide(e.index)}
                     title={e.image_path}
                   >
-                    <Thumb entry={e} />
+                    <Thumb entry={e} projectKey={`${projectRev}:${project.path}`} />
                     <span className="qp-tree-text">{e.name}</span>
                   </button>
                 );

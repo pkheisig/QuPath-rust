@@ -377,11 +377,83 @@ fn default_qupath_classes() -> Vec<ProjectClass> {
     ]
 }
 
-/// Open either a QuPath `.qpproj` project file (or folder containing `project.qpproj`)
+/// Locate a `.qpproj` file inside a project directory (preferring `project.qpproj`, otherwise
+/// choosing the most recently modified `*.qpproj` file, tie-breaking lexicographically).
+pub fn find_qpproj_in_dir(dir: &Path) -> Option<PathBuf> {
+    if !dir.is_dir() {
+        return None;
+    }
+    let default_proj = dir.join("project.qpproj");
+    if default_proj.is_file() {
+        return Some(default_proj);
+    }
+    let rd = fs::read_dir(dir).ok()?;
+    let mut candidates: Vec<(std::time::SystemTime, String, PathBuf)> = Vec::new();
+    for ent in rd.flatten() {
+        let p = ent.path();
+        if !p.is_file() {
+            continue;
+        }
+        let is_qpproj = p
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("qpproj"));
+        if !is_qpproj {
+            continue;
+        }
+        let mtime = ent
+            .metadata()
+            .and_then(|m| m.modified())
+            .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+        let name = p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        candidates.push((mtime, name, p));
+    }
+    candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    candidates.into_iter().next().map(|(_, _, p)| p)
+}
+
+/// Choose the most appropriate project or slide path from a list of OS-dropped file paths.
+pub fn select_dropped_path(paths: &[PathBuf]) -> Option<PathBuf> {
+    let is_ext = |p: &Path, exts: &[&str]| -> bool {
+        p.extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| exts.iter().any(|want| e.eq_ignore_ascii_case(want)))
+    };
+    // 1. Direct .qpproj file
+    if let Some(p) = paths.iter().find(|p| p.is_file() && is_ext(p, &["qpproj"])) {
+        return Some(p.clone());
+    }
+    // 2. Folder containing any .qpproj file
+    for p in paths {
+        if let Some(proj) = find_qpproj_in_dir(p) {
+            return Some(proj);
+        }
+    }
+    // 3. Standalone TIFF / OME-TIFF slide
+    if let Some(p) = paths
+        .iter()
+        .find(|p| p.is_file() && is_ext(p, &["tif", "tiff", "svs", "ndpi", "qptiff"]))
+    {
+        return Some(p.clone());
+    }
+    // 4. First existing path
+    paths.iter().find(|p| p.exists()).cloned()
+}
+
+/// Open either a QuPath `.qpproj` project file (or folder containing any `*.qpproj`)
 /// OR a standalone `.ome.tif` / `.tif` / `.tiff` slide image directly.
 pub fn open_project_or_slide(input_path: &Path) -> Result<LoadedProject, String> {
-    let resolved_input = if input_path.is_dir() && input_path.join("project.qpproj").is_file() {
-        input_path.join("project.qpproj")
+    let resolved_input = if input_path.is_dir() {
+        find_qpproj_in_dir(input_path).ok_or_else(|| {
+            format!(
+                "No .qpproj file found in folder: {}",
+                input_path.display()
+            )
+        })?
     } else {
         input_path.to_path_buf()
     };

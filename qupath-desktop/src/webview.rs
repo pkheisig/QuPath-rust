@@ -17,12 +17,13 @@ mod imp {
     use tao::event::{Event, WindowEvent};
     use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
     use tao::window::WindowBuilder;
-    use wry::{NewWindowResponse, WebContext, WebViewBuilder};
+    use wry::{DragDropEvent, NewWindowResponse, WebContext, WebViewBuilder};
 
-    #[derive(Debug, Clone, Copy)]
+    #[derive(Debug, Clone)]
     pub enum WindowEventCmd {
         Focus,
         Shutdown,
+        OpenDroppedPaths(Vec<PathBuf>),
     }
 
     #[derive(Clone, Default)]
@@ -269,6 +270,7 @@ mod imp {
         on_exit: Box<dyn FnOnce() + Send>,
     ) -> Result<(), String> {
         let event_loop = EventLoopBuilder::<WindowEventCmd>::with_user_event().build();
+        let drop_proxy = event_loop.create_proxy();
         handle.attach(event_loop.create_proxy());
 
         let window = WindowBuilder::new()
@@ -296,6 +298,18 @@ mod imp {
             .with_url(url)
             .with_back_forward_navigation_gestures(false)
             .with_accept_first_mouse(true)
+            .with_drag_drop_handler(move |event| match event {
+                DragDropEvent::Drop { paths, .. } => {
+                    if !paths.is_empty() {
+                        let _ = drop_proxy.send_event(WindowEventCmd::OpenDroppedPaths(paths));
+                    }
+                    true
+                }
+                DragDropEvent::Enter { .. }
+                | DragDropEvent::Over { .. }
+                | DragDropEvent::Leave => true,
+                _ => false,
+            })
             .with_navigation_handler(|nav_url| is_local_url(&nav_url))
             .with_new_window_req_handler(|req_url, _features| {
                 if is_local_url(&req_url) {
@@ -334,6 +348,22 @@ mod imp {
                         window.set_minimized(false);
                         window.set_focus();
                     }
+                    Event::UserEvent(WindowEventCmd::OpenDroppedPaths(paths)) => {
+                        if let Some(chosen) = crate::project::select_dropped_path(&paths) {
+                            window.set_minimized(false);
+                            window.set_focus();
+                            if let Some(ref wv) = webview_holder {
+                                if let Ok(json_path) =
+                                    serde_json::to_string(&chosen.to_string_lossy())
+                                {
+                                    let js = format!(
+                                        "window.__qupathPendingPath={json_path};if(typeof window.__qupathOpenPath==='function')window.__qupathOpenPath({json_path});"
+                                    );
+                                    let _ = wv.evaluate_script(&js);
+                                }
+                            }
+                        }
+                    }
                     Event::UserEvent(WindowEventCmd::Shutdown)
                     | Event::WindowEvent {
                         event: WindowEvent::CloseRequested,
@@ -368,6 +398,22 @@ mod imp {
                     Event::UserEvent(WindowEventCmd::Focus) => {
                         window.set_minimized(false);
                         window.set_focus();
+                    }
+                    Event::UserEvent(WindowEventCmd::OpenDroppedPaths(paths)) => {
+                        if let Some(chosen) = crate::project::select_dropped_path(&paths) {
+                            window.set_minimized(false);
+                            window.set_focus();
+                            if let Some(ref wv) = webview_holder {
+                                if let Ok(json_path) =
+                                    serde_json::to_string(&chosen.to_string_lossy())
+                                {
+                                    let js = format!(
+                                        "window.__qupathPendingPath={json_path};if(typeof window.__qupathOpenPath==='function')window.__qupathOpenPath({json_path});"
+                                    );
+                                    let _ = wv.evaluate_script(&js);
+                                }
+                            }
+                        }
                     }
                     Event::UserEvent(WindowEventCmd::Shutdown)
                     | Event::WindowEvent {

@@ -3,13 +3,12 @@
 
 //! Complete REST + Binary HTTP API handlers for `qupath-desktop`.
 
-use qupath_rust_core::compositor::composite_overview_subregion;
 use qupath_rust_core::qpdata::{
     KIND_ANNOTATION, KIND_CELL, KIND_DETECTION, KIND_TILE,
 };
 use qupath_rust_core::tiff::{
-    f16_bits_to_f32, PIXEL_FLOAT16, PIXEL_FLOAT32, PIXEL_FLOAT64, PIXEL_INT16, PIXEL_INT32,
-    PIXEL_INT8, PIXEL_UINT16, PIXEL_UINT32, PIXEL_UINT8,
+    f16_bits_to_f32, f32_to_f16_bits, pack_f32_to_f16_slice, PIXEL_FLOAT16, PIXEL_FLOAT32,
+    PIXEL_FLOAT64, PIXEL_INT16, PIXEL_INT32, PIXEL_INT8, PIXEL_UINT16, PIXEL_UINT32, PIXEL_UINT8,
 };
 use rayon::prelude::*;
 use serde_json::{json, Value};
@@ -18,7 +17,6 @@ use std::path::{Path, PathBuf};
 
 use crate::classifier::{deterministic_class_color, load_classifier_file};
 use crate::geometry::{point_in_rings, simplify_ring_rdp, Ring};
-use crate::png_enc::encode_argb_to_png_rgb8;
 use crate::project::{
     find_classic_qupath, launch_classic_qupath, load_recent_projects, open_project_or_slide,
     percent_decode, record_recent_project,
@@ -152,7 +150,7 @@ pub fn handle_api(
     let rest = path.strip_prefix("/api/").unwrap_or("");
     match (method, rest) {
         ("GET", "status") => handle_status(state),
-        ("POST", "project/pick") => handle_project_pick(state),
+        ("POST", "project/pick") => handle_project_pick(state, body),
         ("POST", "project/open") => handle_project_open(state, body),
         ("POST", "project/open-classic") => handle_project_open_classic(state, body),
         _ => {
@@ -188,7 +186,17 @@ fn handle_status(state: &AppState) -> ApiResponse {
     }))
 }
 
-fn handle_project_pick(state: &AppState) -> ApiResponse {
+fn handle_project_pick(state: &AppState, body: &[u8]) -> ApiResponse {
+    let parsed = serde_json::from_slice::<Value>(body).ok();
+    let client_id = parsed
+        .as_ref()
+        .and_then(|v| v.get("client_id").and_then(|s| s.as_str()));
+    let client_seq = parsed
+        .as_ref()
+        .and_then(|v| v.get("seq").and_then(|s| s.as_u64()));
+    let Some(open_gen) = state.slides.begin_project_open(client_id, client_seq) else {
+        return ApiResponse::err_json("409 Conflict", "Project open request superseded");
+    };
     let start_dir = state
         .slides
         .current_project()
@@ -199,9 +207,12 @@ fn handle_project_pick(state: &AppState) -> ApiResponse {
     };
     match open_project_or_slide(&chosen_path) {
         Ok(proj) => {
-            let _ = record_recent_project(&state.data_dir, &proj.path);
+            let path_for_recent = proj.path.clone();
             let payload = project_to_json(&proj, Some(false));
-            state.slides.set_project(proj);
+            if !state.slides.commit_project_if_latest(open_gen, proj) {
+                return ApiResponse::err_json("409 Conflict", "Project open request superseded");
+            }
+            let _ = record_recent_project(&state.data_dir, &path_for_recent);
             ApiResponse::ok_json(&payload)
         }
         Err(e) => ApiResponse::err_json("400 Bad Request", e),
@@ -218,11 +229,19 @@ fn handle_project_open(state: &AppState, body: &[u8]) -> ApiResponse {
     if path_str.is_empty() {
         return ApiResponse::err_json("400 Bad Request", "Empty `path` field");
     }
+    let client_id = val.get("client_id").and_then(|s| s.as_str());
+    let client_seq = val.get("seq").and_then(|s| s.as_u64());
+    let Some(open_gen) = state.slides.begin_project_open(client_id, client_seq) else {
+        return ApiResponse::err_json("409 Conflict", "Project open request superseded");
+    };
     match open_project_or_slide(Path::new(path_str)) {
         Ok(proj) => {
-            let _ = record_recent_project(&state.data_dir, &proj.path);
+            let path_for_recent = proj.path.clone();
             let payload = project_to_json(&proj, None);
-            state.slides.set_project(proj);
+            if !state.slides.commit_project_if_latest(open_gen, proj) {
+                return ApiResponse::err_json("409 Conflict", "Project open request superseded");
+            }
+            let _ = record_recent_project(&state.data_dir, &path_for_recent);
             ApiResponse::ok_json(&payload)
         }
         Err(e) => ApiResponse::err_json("400 Bad Request", e),
@@ -273,6 +292,23 @@ fn handle_slide_route(
     query: &str,
     body: &[u8],
 ) -> ApiResponse {
+    // Thumbnails are served on a lightweight path that NEVER opens `.qpdata`, evicts LRU slides,
+    // or spawns neighbor preloads (preventing sidebar thumbnail loads from starving file stepping).
+    if method == "GET" && endpoint == "thumbnail.png" {
+        let z = query_u32(query, "z", 0);
+        let t = query_u32(query, "t", 0);
+        let live = query_u32(query, "live", 0) != 0;
+        return match state.slides.get_slide_thumbnail(idx, z, t, live) {
+            Ok((content_type, body)) => ApiResponse {
+                status: "200 OK",
+                content_type,
+                headers: Vec::new(),
+                body,
+            },
+            Err(e) => ApiResponse::err_json("404 Not Found", e),
+        };
+    }
+
     let slide = match state.slides.get_or_open_slide(idx) {
         Ok(s) => s,
         Err(e) => return ApiResponse::err_json("404 Not Found", e),
@@ -283,7 +319,6 @@ fn handle_slide_route(
         ("GET", "histograms") => handle_slide_histograms(state, &slide, query),
         ("GET", "overview-raw") => handle_slide_overview_raw(state, &slide, query),
         ("GET", "tile-raw") => handle_slide_tile_raw(state, &slide, query),
-        ("GET", "thumbnail.png") => handle_slide_thumbnail(state, &slide, query),
         ("GET", "overlay-tile") => handle_slide_overlay_tile(&slide, query),
         ("GET", "cells-vector") => handle_slide_cells_vector(&slide, query),
         ("GET", "annotations") => handle_slide_annotations_get(&slide, query),
@@ -683,9 +718,176 @@ pub(crate) fn pack_raw_planes_wire(
     }
 }
 
+/// Area-averaging (box filter) downsampler for overview planes so small bright biological
+/// features (nuclei, puncta) never drop out or alias when resizing large overviews.
+fn downsample_plane_box(
+    src: &[u8],
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+    pixel_type_code: u32,
+    bps: usize,
+) -> Vec<u8> {
+    let sw = src_w as usize;
+    let sh = src_h as usize;
+    let dw = dst_w as usize;
+    let dh = dst_h as usize;
+    let mut out = vec![0u8; dw * dh * bps];
+    let x_spans: Vec<(usize, usize)> = (0..dw)
+        .map(|dx| {
+            let x0 = (dx * sw) / dw;
+            let x1 = (((dx + 1) * sw) / dw).max(x0 + 1).min(sw);
+            (x0, x1)
+        })
+        .collect();
+
+    match pixel_type_code {
+        PIXEL_FLOAT32 => {
+            for dy in 0..dh {
+                let y0 = (dy * sh) / dh;
+                let y1 = (((dy + 1) * sh) / dh).max(y0 + 1).min(sh);
+                let dst_row = &mut out[dy * dw * 4..(dy + 1) * dw * 4];
+                for (dx, &(x0, x1)) in x_spans.iter().enumerate() {
+                    let mut sum = 0.0f64;
+                    let mut cnt = 0u32;
+                    for sy in y0..y1 {
+                        let row_off = sy * sw * 4;
+                        for sx in x0..x1 {
+                            let o = row_off + sx * 4;
+                            let v = f32::from_ne_bytes([src[o], src[o + 1], src[o + 2], src[o + 3]]);
+                            if v.is_finite() {
+                                sum += v as f64;
+                                cnt += 1;
+                            }
+                        }
+                    }
+                    let avg = if cnt > 0 { (sum / cnt as f64) as f32 } else { 0.0 };
+                    dst_row[dx * 4..dx * 4 + 4].copy_from_slice(&avg.to_ne_bytes());
+                }
+            }
+        }
+        PIXEL_FLOAT16 => {
+            for dy in 0..dh {
+                let y0 = (dy * sh) / dh;
+                let y1 = (((dy + 1) * sh) / dh).max(y0 + 1).min(sh);
+                let dst_row = &mut out[dy * dw * 2..(dy + 1) * dw * 2];
+                for (dx, &(x0, x1)) in x_spans.iter().enumerate() {
+                    let mut sum = 0.0f64;
+                    let mut cnt = 0u32;
+                    for sy in y0..y1 {
+                        let row_off = sy * sw * 2;
+                        for sx in x0..x1 {
+                            let o = row_off + sx * 2;
+                            let v = f16_bits_to_f32(u16::from_ne_bytes([src[o], src[o + 1]]));
+                            if v.is_finite() {
+                                sum += v as f64;
+                                cnt += 1;
+                            }
+                        }
+                    }
+                    let avg = if cnt > 0 { (sum / cnt as f64) as f32 } else { 0.0 };
+                    dst_row[dx * 2..dx * 2 + 2].copy_from_slice(&f32_to_f16_bits(avg).to_ne_bytes());
+                }
+            }
+        }
+        PIXEL_UINT16 => {
+            for dy in 0..dh {
+                let y0 = (dy * sh) / dh;
+                let y1 = (((dy + 1) * sh) / dh).max(y0 + 1).min(sh);
+                let dst_row = &mut out[dy * dw * 2..(dy + 1) * dw * 2];
+                for (dx, &(x0, x1)) in x_spans.iter().enumerate() {
+                    let mut sum = 0u64;
+                    let mut cnt = 0u64;
+                    for sy in y0..y1 {
+                        let row_off = sy * sw * 2;
+                        for sx in x0..x1 {
+                            let o = row_off + sx * 2;
+                            sum += u16::from_ne_bytes([src[o], src[o + 1]]) as u64;
+                            cnt += 1;
+                        }
+                    }
+                    let avg = ((sum + cnt / 2) / cnt.max(1)).min(u16::MAX as u64) as u16;
+                    dst_row[dx * 2..dx * 2 + 2].copy_from_slice(&avg.to_ne_bytes());
+                }
+            }
+        }
+        PIXEL_UINT8 => {
+            for dy in 0..dh {
+                let y0 = (dy * sh) / dh;
+                let y1 = (((dy + 1) * sh) / dh).max(y0 + 1).min(sh);
+                let dst_row = &mut out[dy * dw..(dy + 1) * dw];
+                for (dx, &(x0, x1)) in x_spans.iter().enumerate() {
+                    let mut sum = 0u32;
+                    let mut cnt = 0u32;
+                    for sy in y0..y1 {
+                        let row_off = sy * sw;
+                        for sx in x0..x1 {
+                            sum += src[row_off + sx] as u32;
+                            cnt += 1;
+                        }
+                    }
+                    dst_row[dx] = ((sum + cnt / 2) / cnt.max(1)).min(255) as u8;
+                }
+            }
+        }
+        _ => {
+            for dy in 0..dh {
+                let sy = (((dy as f64 + 0.5) * (sh as f64) / (dh as f64)) as usize)
+                    .min(sh.saturating_sub(1));
+                let src_row = &src[sy * sw * bps..(sy + 1) * sw * bps];
+                let dst_row = &mut out[dy * dw * bps..(dy + 1) * dw * bps];
+                for (dx, &(x0, x1)) in x_spans.iter().enumerate() {
+                    let sx = ((x0 + x1) / 2).min(sw.saturating_sub(1));
+                    let s = sx * bps;
+                    let d = dx * bps;
+                    dst_row[d..d + bps].copy_from_slice(&src_row[s..s + bps]);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn pack_f32_planes_to_f16_wire(width: u32, height: u32, planes: &[&[u8]]) -> Vec<u8> {
+    let n_pix = (width as usize) * (height as usize);
+    let n_ch = planes.len() as u32;
+    let plane_bytes_f16 = n_pix * 2;
+    let mut out = vec![0u8; 16 + plane_bytes_f16 * planes.len()];
+    out[0..4].copy_from_slice(&width.to_le_bytes());
+    out[4..8].copy_from_slice(&height.to_le_bytes());
+    out[8..12].copy_from_slice(&n_ch.to_le_bytes());
+    out[12..16].copy_from_slice(&WIRE_FLOAT16.to_le_bytes());
+    let body = &mut out[16..];
+    body.par_chunks_exact_mut(plane_bytes_f16)
+        .zip(planes.par_iter())
+        .for_each(|(dst_plane, &src_plane)| {
+            #[cfg(target_endian = "little")]
+            {
+                if let (Ok(src_f32), Ok(dst_u16)) = (
+                    bytemuck::try_cast_slice::<u8, f32>(&src_plane[..n_pix * 4]),
+                    bytemuck::try_cast_slice_mut::<u8, u16>(dst_plane),
+                ) {
+                    pack_f32_to_f16_slice(src_f32, dst_u16);
+                    return;
+                }
+            }
+            for (dst_chunk, src_chunk) in dst_plane
+                .chunks_exact_mut(2)
+                .zip(src_plane[..n_pix * 4].chunks_exact(4))
+            {
+                let v = f32::from_ne_bytes([src_chunk[0], src_chunk[1], src_chunk[2], src_chunk[3]]);
+                dst_chunk.copy_from_slice(&f32_to_f16_bits(v).to_le_bytes());
+            }
+        });
+    out
+}
+
 fn handle_slide_overview_raw(state: &AppState, slide: &OpenedSlide, query: &str) -> ApiResponse {
     let z = query_u32(query, "z", 0);
     let t = query_u32(query, "t", 0);
+    let max_dim = query_u32(query, "max_dim", 0);
+    let want_f16 = query_u32(query, "f16", 0) != 0;
     let channels = match parse_channels_param(query, slide.tiff.meta().size_c) {
         Ok(c) => c,
         Err(e) => return ApiResponse::err_json("400 Bad Request", e),
@@ -694,19 +896,69 @@ fn handle_slide_overview_raw(state: &AppState, slide: &OpenedSlide, query: &str)
         Ok(o) => o,
         Err(e) => return ApiResponse::err_json("500 Internal Server Error", e),
     };
-    let plane_bytes = (ov.width as usize) * (ov.height as usize) * (ov.bytes_per_sample as usize);
-    let plane_slices: Vec<&[u8]> = channels
+    let bps = ov.bytes_per_sample as usize;
+    let plane_bytes = (ov.width as usize) * (ov.height as usize) * bps;
+    let raw_slices: Vec<&[u8]> = channels
         .iter()
         .map(|&c| &ov.planes[(c as usize) * plane_bytes..(c as usize + 1) * plane_bytes])
         .collect();
-    let payload = pack_raw_planes_wire(
-        ov.width,
-        ov.height,
-        ov.pixel_type_code,
-        ov.is_rgb,
-        &channels,
-        &plane_slices,
-    );
+
+    let need_resize = max_dim > 0 && (ov.width > max_dim || ov.height > max_dim);
+    let (out_w, out_h, resized_planes): (u32, u32, Vec<Vec<u8>>) = if need_resize {
+        let (dw, dh) = if ov.width >= ov.height {
+            let w = max_dim.max(1);
+            let h = ((ov.height as f64) * (w as f64) / (ov.width.max(1) as f64))
+                .round()
+                .max(1.0) as u32;
+            (w, h)
+        } else {
+            let h = max_dim.max(1);
+            let w = ((ov.width as f64) * (h as f64) / (ov.height.max(1) as f64))
+                .round()
+                .max(1.0) as u32;
+            (w, h)
+        };
+        let planes = raw_slices
+            .par_iter()
+            .map(|&p| downsample_plane_box(p, ov.width, ov.height, dw, dh, ov.pixel_type_code, bps))
+            .collect();
+        (dw, dh, planes)
+    } else {
+        (ov.width, ov.height, Vec::new())
+    };
+
+    let plane_slices: Vec<&[u8]> = if need_resize {
+        resized_planes.iter().map(|v| v.as_slice()).collect()
+    } else {
+        raw_slices
+    };
+
+    // Match qupath-rust-core's F16 range guard: stay in full F32 if values exceed 60_000 or
+    // fall into F16's subnormal precision region (0 < max_abs < 2e-4).
+    let can_pack_f16 = want_f16
+        && ov.pixel_type_code == PIXEL_FLOAT32
+        && channels.iter().all(|&c| {
+            ov.stats.get(c as usize).is_some_and(|st| {
+                let max_abs = st.min.abs().max(st.max.abs());
+                st.min.is_finite()
+                    && st.max.is_finite()
+                    && max_abs <= 60_000.0
+                    && (max_abs == 0.0 || max_abs >= 2e-4)
+            })
+        });
+
+    let payload = if can_pack_f16 {
+        pack_f32_planes_to_f16_wire(out_w, out_h, &plane_slices)
+    } else {
+        pack_raw_planes_wire(
+            out_w,
+            out_h,
+            ov.pixel_type_code,
+            ov.is_rgb,
+            &channels,
+            &plane_slices,
+        )
+    };
     ApiResponse::binary(payload)
 }
 
@@ -739,79 +991,6 @@ fn handle_slide_tile_raw(state: &AppState, slide: &OpenedSlide, query: &str) -> 
         &plane_slices,
     );
     ApiResponse::binary(payload).with_header("X-Tile-Cache", tile.cache_source.as_header_str())
-}
-
-fn handle_slide_thumbnail(state: &AppState, slide: &OpenedSlide, query: &str) -> ApiResponse {
-    let z = query_u32(query, "z", 0);
-    let t = query_u32(query, "t", 0);
-    let ov = match state.slides.load_overview(slide, z, t) {
-        Ok(o) => o,
-        Err(e) => return ApiResponse::err_json("500 Internal Server Error", e),
-    };
-
-    let max_dim = 256u32;
-    let (dst_w, dst_h) = if ov.width >= ov.height {
-        let w = ov.width.min(max_dim).max(1);
-        let h = ((ov.height as f64) * (w as f64) / (ov.width.max(1) as f64))
-            .round()
-            .max(1.0) as u32;
-        (w, h)
-    } else {
-        let h = ov.height.min(max_dim).max(1);
-        let w = ((ov.width as f64) * (h as f64) / (ov.height.max(1) as f64))
-            .round()
-            .max(1.0) as u32;
-        (w, h)
-    };
-
-    let live_channels = slide.live.read().channels.clone();
-    let mut ch_indices = Vec::new();
-    let mut mins = Vec::new();
-    let mut maxs = Vec::new();
-    let mut colors = Vec::new();
-    for ch in &live_channels {
-        if ch.visible && (ch.index as u32) < ov.size_c {
-            ch_indices.push(ch.index as u32);
-            mins.push(ch.min as f32);
-            maxs.push(ch.max as f32);
-            colors.push(ch.color as u32);
-        }
-    }
-    if ch_indices.is_empty() && !live_channels.is_empty() {
-        let c0 = &live_channels[0];
-        ch_indices.push(0);
-        mins.push(c0.min as f32);
-        maxs.push(c0.max as f32);
-        colors.push(c0.color as u32);
-    }
-
-    let mut argb = vec![0xFF00_0000u32; (dst_w as usize) * (dst_h as usize)];
-    if let Err(e) = composite_overview_subregion(
-        &ov,
-        0,
-        0,
-        ov.width,
-        ov.height,
-        &ch_indices,
-        &mins,
-        &maxs,
-        &colors,
-        false,
-        1.0,
-        dst_w,
-        dst_h,
-        &mut argb,
-    ) {
-        return ApiResponse::err_json("500 Internal Server Error", e);
-    }
-
-    let png_bytes = encode_argb_to_png_rgb8(dst_w, dst_h, &argb);
-    ApiResponse {
-        status: "200 OK",
-        content_type: "image/png",
-        headers: Vec::new(),
-        body: png_bytes,
-    }
 }
 
 fn handle_slide_overlay_tile(slide: &OpenedSlide, query: &str) -> ApiResponse {

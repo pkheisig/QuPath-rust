@@ -29,7 +29,7 @@ export function Minimap({ slideIndex, z, t, imageWidth, imageHeight, camera, vie
   const by = Math.max(0, v.minY * scale);
   const bw = Math.min(w, v.maxX * scale) - bx;
   const bh = Math.min(h, v.maxY * scale) - by;
-  const src = api.thumbnailUrl(slideIndex, z, t);
+  const src = api.thumbnailUrl(slideIndex, z, t, true);
 
   const centerFrom = (e: React.PointerEvent<HTMLDivElement>) => {
     const r = ref.current!.getBoundingClientRect();

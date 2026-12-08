@@ -67,8 +67,19 @@ pub const PIXEL_FLOAT64: u32 = 7;
 /// to cut `FLOAT32` tile memory and memory bandwidth by 2.0× with zero visual loss.
 pub const PIXEL_FLOAT16: u32 = 9;
 
+/// Compute the canonical file identity hash from path, byte length, mtime, and series without
+/// requiring an opened `TiffHandle`.
+pub fn file_identity_hash_for(path: &str, file_len: u64, mtime_nanos: u128, series: usize) -> String {
+    crate::cache::hash128_hex(&[
+        path.as_bytes(),
+        &file_len.to_le_bytes(),
+        &mtime_nanos.to_le_bytes(),
+        &(series as u64).to_le_bytes(),
+    ])
+}
+
 #[inline(always)]
-pub(crate) fn f32_to_f16_bits(v: f32) -> u16 {
+pub fn f32_to_f16_bits(v: f32) -> u16 {
     let bits = v.to_bits();
     let sign = ((bits >> 16) & 0x8000) as u16;
     let exp = ((bits >> 23) & 0xFF) as i32;
@@ -235,7 +246,7 @@ unsafe fn unpack_f16_to_f32_neon(src: &[u16], dst: &mut [f32]) {
     }
 }
 
-pub(crate) fn pack_f32_to_f16_slice(src: &[f32], dst: &mut [u16]) {
+pub fn pack_f32_to_f16_slice(src: &[f32], dst: &mut [u16]) {
     #[cfg(target_arch = "x86_64")]
     if has_avx2_f16c() {
         unsafe { pack_f32_to_f16_avx2_f16c(src, dst) };
@@ -3757,7 +3768,7 @@ impl TiffHandle {
         z: u32,
         t: u32,
     ) -> Result<Arc<crate::cache::OverviewData>, String> {
-        self.get_or_load_overview_inner(handle_id, z, t, false)
+        self.get_or_load_overview_inner(handle_id, z, t, false, true)
     }
 
     /// Background variant of `get_or_load_overview` that routes SMB reads through the dedicated
@@ -3768,7 +3779,19 @@ impl TiffHandle {
         z: u32,
         t: u32,
     ) -> Result<Arc<crate::cache::OverviewData>, String> {
-        self.get_or_load_overview_inner(handle_id, z, t, true)
+        self.get_or_load_overview_inner(handle_id, z, t, true, true)
+    }
+
+    /// Background overview loader that never inserts into `OVERVIEW_RAM` (so thumbnail generation
+    /// for closed slides can never evict the active slide's overview from memory). Uses a fresh
+    /// handle ID so concurrent uncached loads for different files never contend on one single-flight lock.
+    pub fn load_overview_uncached_bg(
+        &self,
+        z: u32,
+        t: u32,
+    ) -> Result<Arc<crate::cache::OverviewData>, String> {
+        let temp_id = next_tiff_handle_id();
+        self.get_or_load_overview_inner(temp_id, z, t, true, false)
     }
 
     fn get_or_load_overview_inner(
@@ -3777,6 +3800,7 @@ impl TiffHandle {
         z: u32,
         t: u32,
         background: bool,
+        cache_in_ram: bool,
     ) -> Result<Arc<crate::cache::OverviewData>, String> {
         let level = self.preferred_overview_level();
         let lvl = &self.levels[level];
@@ -3790,8 +3814,10 @@ impl TiffHandle {
             return Err("lowest level too large for overview cache".into());
         }
 
-        if let Some(hit) = crate::cache::get_overview_ram(handle_id, z, t) {
-            return Ok(hit);
+        if cache_in_ram {
+            if let Some(hit) = crate::cache::get_overview_ram(handle_id, z, t) {
+                return Ok(hit);
+            }
         }
 
         // Single-flight deduplication per (handle_id, z, t)
@@ -3821,8 +3847,10 @@ impl TiffHandle {
         };
 
         // Re-check RAM cache after acquiring single-flight lock (another thread may have populated it!)
-        if let Some(hit) = crate::cache::get_overview_ram(handle_id, z, t) {
-            return Ok(hit);
+        if cache_in_ram {
+            if let Some(hit) = crate::cache::get_overview_ram(handle_id, z, t) {
+                return Ok(hit);
+            }
         }
 
         let disk_path = crate::cache::overview_cache_path(
@@ -3836,7 +3864,9 @@ impl TiffHandle {
         if let Some(ref dp) = disk_path {
             if let Some(loaded) = crate::cache::load_overview_disk(dp) {
                 let arc = Arc::new(loaded);
-                crate::cache::put_overview_ram(handle_id, z, t, Arc::clone(&arc));
+                if cache_in_ram {
+                    crate::cache::put_overview_ram(handle_id, z, t, Arc::clone(&arc));
+                }
                 return Ok(arc);
             }
         }
@@ -3911,7 +3941,9 @@ impl TiffHandle {
             stats,
             stats_json,
         });
-        crate::cache::put_overview_ram(handle_id, z, t, Arc::clone(&arc));
+        if cache_in_ram {
+            crate::cache::put_overview_ram(handle_id, z, t, Arc::clone(&arc));
+        }
         if let Some(dp) = disk_path {
             crate::cache::save_overview_disk_async(dp, Arc::clone(&arc));
         }
@@ -3978,12 +4010,7 @@ impl TiffHandle {
 
     /// 128-bit identity hash of `(path, file_len, mtime_nanos, series)` for local NVMe caches.
     pub fn file_identity_hash(&self) -> String {
-        crate::cache::hash128_hex(&[
-            self.path.as_bytes(),
-            &self.file_len.to_le_bytes(),
-            &self.mtime_nanos.to_le_bytes(),
-            &(self.series as u64).to_le_bytes(),
-        ])
+        file_identity_hash_for(&self.path, self.file_len, self.mtime_nanos, self.series)
     }
 
     #[inline]

@@ -12,6 +12,7 @@ export type Draft =
   | { kind: 'points'; points: Point[] };
 
 export interface OverlayOptions {
+  projectKey?: string;
   slideIndex: number;
   imageWidth: number;
   imageHeight: number;
@@ -46,7 +47,7 @@ interface RasterTile {
 
 const RASTER_SPAN = 512;
 const RASTER_CACHE = 48;
-const RASTER_INFLIGHT = 4;
+const RASTER_INFLIGHT = 2;
 // QuPath defaults: objects red, selection yellow, no halo.
 const SELECT = '#ffff00';
 const HALO = 'rgba(0, 0, 0, 0)';
@@ -100,6 +101,7 @@ export class OverlayLayer {
 
   setOptions(opts: OverlayOptions): void {
     const sig = [
+      opts.projectKey ?? '',
       opts.slideIndex,
       opts.z,
       opts.t,
@@ -107,13 +109,21 @@ export class OverlayLayer {
       opts.fillAlpha,
       [...opts.hiddenClasses].sort().join('|'),
     ].join(':');
-    const slideChanged = !this.opts || this.opts.slideIndex !== opts.slideIndex || this.opts.z !== opts.z || this.opts.t !== opts.t;
+    const slideChanged =
+      !this.opts ||
+      (this.opts.projectKey ?? '') !== (opts.projectKey ?? '') ||
+      this.opts.slideIndex !== opts.slideIndex ||
+      this.opts.z !== opts.z ||
+      this.opts.t !== opts.t;
     this.opts = opts;
     if (sig !== this.signature) {
       this.signature = sig;
       this.clearRasters();
     }
     if (slideChanged) {
+      window.clearTimeout(this.vectorTimer);
+      this.vectorCtrl?.abort();
+      this.vectorCtrl = null;
       this.vector = null;
       this.vectorRect = null;
       this.vectorSig = '';
@@ -121,6 +131,25 @@ export class OverlayLayer {
       this.draft = null;
     }
     this.schedule(true);
+  }
+
+  /** Clear all overlay state and cancel in-flight overlay requests (e.g. while switching slides/projects). */
+  clear(): void {
+    window.clearTimeout(this.vectorTimer);
+    this.vectorCtrl?.abort();
+    this.vectorCtrl = null;
+    this.clearRasters();
+    this.opts = null;
+    this.signature = '';
+    this.annotations = [];
+    this.selectedAnnotation = null;
+    this.hoverAnnotation = null;
+    this.vector = null;
+    this.vectorRect = null;
+    this.vectorSig = '';
+    this.hit = null;
+    this.draft = null;
+    this.schedule(false);
   }
 
   /** Invalidate cached cell rasters/vectors (e.g. after classification). */

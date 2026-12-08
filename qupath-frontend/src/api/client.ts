@@ -119,8 +119,16 @@ export function applyAnnotationChange(list: Annotation[], r: AnnotationChange): 
 export const api = {
   status: () => getJson<Status>('/api/status'),
 
-  pickProject: () => postJson<Project | { cancelled: true }>('/api/project/pick').then(normProject),
-  openProject: (path: string) => postJson<Project>('/api/project/open', { path }).then(normProject),
+  pickProject: (clientId?: string, seq?: number) =>
+    postJson<Project | { cancelled: true }>(
+      '/api/project/pick',
+      clientId !== undefined && seq !== undefined ? { client_id: clientId, seq } : {},
+    ).then(normProject),
+  openProject: (path: string, clientId?: string, seq?: number) =>
+    postJson<Project>(
+      '/api/project/open',
+      clientId !== undefined && seq !== undefined ? { path, client_id: clientId, seq } : { path },
+    ).then(normProject),
   openClassic: (path?: string) => postJson<{ ok: boolean }>('/api/project/open-classic', path ? { path } : {}),
 
   info: (idx: number, signal?: AbortSignal) =>
@@ -132,8 +140,14 @@ export const api = {
   histograms: (idx: number, z: number, t: number, signal?: AbortSignal) =>
     getJson<Histograms>(`${slide(idx)}/histograms?${qs({ z, t })}`, signal),
 
-  overviewUrl: (idx: number, z: number, t: number, channels: number[]) =>
-    `${slide(idx)}/overview-raw?${qs({ z, t, channels: channels.join(',') })}`,
+  overviewUrl: (idx: number, z: number, t: number, channels: number[], opts?: { maxDim?: number; f16?: boolean }) =>
+    `${slide(idx)}/overview-raw?${qs({
+      z,
+      t,
+      channels: channels.join(','),
+      max_dim: opts?.maxDim,
+      f16: opts?.f16 ? 1 : undefined,
+    })}`,
   tileUrl: (idx: number, level: number, tx: number, ty: number, z: number, t: number, channels: number[]) =>
     `${slide(idx)}/tile-raw?${qs({ level, tx, ty, z, t, channels: channels.join(',') })}`,
   /** Many tiles over one streamed response, in the given (priority) order. */
@@ -186,7 +200,8 @@ export const api = {
       disp: parts.length > 0 ? parts.join(',') : 'none',
     })}`;
   },
-  thumbnailUrl: (idx: number, z = 0, t = 0) => `${slide(idx)}/thumbnail.png?${qs({ z, t })}`,
+  thumbnailUrl: (idx: number, z = 0, t = 0, live = false) =>
+    `${slide(idx)}/thumbnail.png?${qs({ z, t, live: live ? 1 : undefined })}`,
   overlayTileUrl: (
     idx: number,
     p: { x: number; y: number; w: number; h: number; ds: number; z: number; t: number; flags: number; fillAlpha: number; hidden: string[] },

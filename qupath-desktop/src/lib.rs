@@ -1494,4 +1494,372 @@ mod tests {
         assert_eq!(merged_count, 10);
         let _ = fs::remove_file(&tmp);
     }
+
+    #[test]
+    fn dropped_folder_and_custom_qpproj_selection() {
+        let base = std::env::temp_dir().join(format!("qupath_drop_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let custom_dir = base.join("custom_proj");
+        let default_dir = base.join("default_proj");
+        fs::create_dir_all(&custom_dir).unwrap();
+        fs::create_dir_all(&default_dir).unwrap();
+
+        let custom_qpproj = custom_dir.join("Project with artefact removal_second.qpproj");
+        fs::write(&custom_qpproj, br#"{"version":"0.7.0","images":[]}"#).unwrap();
+
+        let def_qpproj = default_dir.join("project.qpproj");
+        let alt_qpproj = default_dir.join("other.qpproj");
+        fs::write(&alt_qpproj, br#"{"version":"0.7.0","images":[]}"#).unwrap();
+        fs::write(&def_qpproj, br#"{"version":"0.7.0","images":[]}"#).unwrap();
+
+        let slide_file = base.join("sample.ome.tif");
+        fs::write(&slide_file, b"fake").unwrap();
+
+        // Dropping a folder with a custom-named .qpproj resolves to that .qpproj
+        assert_eq!(project::find_qpproj_in_dir(&custom_dir), Some(custom_qpproj.clone()));
+        assert_eq!(project::select_dropped_path(&[custom_dir.clone()]), Some(custom_qpproj.clone()));
+        let loaded = project::open_project_or_slide(&custom_dir).unwrap();
+        assert_eq!(PathBuf::from(&loaded.path), custom_qpproj);
+
+        // project.qpproj takes precedence over other .qpproj files in the same folder
+        assert_eq!(project::find_qpproj_in_dir(&default_dir), Some(def_qpproj.clone()));
+
+        // Direct .qpproj takes precedence over a slide file when multiple items are dropped
+        assert_eq!(
+            project::select_dropped_path(&[slide_file.clone(), custom_qpproj.clone()]),
+            Some(custom_qpproj.clone())
+        );
+        // Standalone slide selected when only slide dropped
+        assert_eq!(project::select_dropped_path(&[slide_file.clone()]), Some(slide_file));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn thumbnail_fast_path_and_f16_resized_overview() {
+        let base = std::env::temp_dir().join(format!("qupath_step_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let proj_dir = base.join("proj");
+        let data_dir = base.join("appdata");
+        fs::create_dir_all(proj_dir.join("data/1")).unwrap();
+        fs::create_dir_all(&data_dir).unwrap();
+
+        let tiff_path = proj_dir.join("slide.ome.tif");
+        write_synthetic_10ch_f32_bigtiff(&tiff_path);
+
+        // Place a QuPath-style pre-rendered thumbnail.jpg in data/1/
+        let fake_jpg = b"\xff\xd8\xff\xe0FAKE_JPEG_THUMBNAIL\xff\xd9";
+        fs::write(proj_dir.join("data/1/thumbnail.jpg"), fake_jpg).unwrap();
+
+        let qpproj = json!({
+            "version": "0.7.0",
+            "images": [{
+                "entryID": 1,
+                "imageName": "slide.ome.tif",
+                "serverBuilder": {
+                    "builderType": "uri",
+                    "uri": "slide.ome.tif"
+                }
+            }]
+        });
+        let qpproj_path = proj_dir.join("CustomName.qpproj");
+        fs::write(&qpproj_path, serde_json::to_vec_pretty(&qpproj).unwrap()).unwrap();
+
+        let (port, state, server_thread) =
+            start_headless_server(0, data_dir.clone(), None, Some(&proj_dir)).unwrap();
+        let origin = format!("http://127.0.0.1:{port}");
+        let auth_hdr = [
+            ("Origin", origin.as_str()),
+            ("Sec-Fetch-Site", "same-origin"),
+            ("X-QuPath-Token", state.token.as_str()),
+        ];
+
+        // 1. Thumbnail endpoint serves data/1/thumbnail.jpg directly without opening the slide
+        let r_thumb = http_call(port, "GET", "/api/slide/0/thumbnail.png", &auth_hdr, &[]);
+        assert_eq!(r_thumb.status, 200);
+        assert_eq!(r_thumb.body, fake_jpg);
+
+        // 1b. Live thumbnail (`live=1`, used by minimap) skips thumbnail.jpg and renders a PNG
+        let r_live_thumb = http_call(port, "GET", "/api/slide/0/thumbnail.png?live=1", &auth_hdr, &[]);
+        assert_eq!(r_live_thumb.status, 200);
+        assert!(r_live_thumb.body.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+        // 2. Resized + F16 overview-raw returns WIRE_FLOAT16 (4) with capped max_dim and valid decoded pixels
+        let r_ov = http_call(
+            port,
+            "GET",
+            "/api/slide/0/overview-raw?z=0&t=0&channels=0,1,2,3&max_dim=64&f16=1",
+            &auth_hdr,
+            &[],
+        );
+        assert_eq!(r_ov.status, 200);
+        assert!(r_ov.body.len() >= 16);
+        let w = u32::from_le_bytes(r_ov.body[0..4].try_into().unwrap());
+        let h = u32::from_le_bytes(r_ov.body[4..8].try_into().unwrap());
+        let nc = u32::from_le_bytes(r_ov.body[8..12].try_into().unwrap());
+        let ptype = u32::from_le_bytes(r_ov.body[12..16].try_into().unwrap());
+        assert_eq!(w.max(h), 64);
+        assert_eq!(nc, 4);
+        assert_eq!(ptype, api::WIRE_FLOAT16);
+        assert_eq!(r_ov.body.len(), 16 + (w as usize) * (h as usize) * 4 * 2);
+
+        // Verify F16 pixels decode cleanly to finite non-zero values matching synthetic data (> 1.0)
+        let mut max_decoded = 0.0f32;
+        for chunk in r_ov.body[16..].chunks_exact(2) {
+            let v = qupath_rust_core::tiff::f16_bits_to_f32(u16::from_le_bytes([chunk[0], chunk[1]]));
+            assert!(v.is_finite(), "decoded F16 value must be finite");
+            if v > max_decoded {
+                max_decoded = v;
+            }
+        }
+        assert!(max_decoded > 1.0, "expected non-trivial synthetic pixel signal, got {max_decoded}");
+
+        request_shutdown(&state);
+        let _ = server_thread.join();
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn background_preloaded_slide_gets_auto_ranged_display_stats() {
+        let base = std::env::temp_dir().join(format!("qupath_preload_stats_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let proj_dir = base.join("proj");
+        let data_dir = base.join("appdata");
+        fs::create_dir_all(&proj_dir).unwrap();
+        fs::create_dir_all(&data_dir).unwrap();
+
+        let tiff0 = proj_dir.join("slide0.ome.tif");
+        let tiff1 = proj_dir.join("slide1.ome.tif");
+        let tiff2 = proj_dir.join("slide2.ome.tif");
+        write_synthetic_10ch_f32_bigtiff(&tiff0);
+        write_synthetic_10ch_f32_bigtiff(&tiff1);
+        write_synthetic_10ch_f32_bigtiff(&tiff2);
+
+        let qpproj = json!({
+            "version": "0.7.0",
+            "images": [
+                {
+                    "entryID": 1,
+                    "imageName": "slide0.ome.tif",
+                    "serverBuilder": { "builderType": "uri", "uri": "slide0.ome.tif" }
+                },
+                {
+                    "entryID": 2,
+                    "imageName": "slide1.ome.tif",
+                    "serverBuilder": { "builderType": "uri", "uri": "slide1.ome.tif" }
+                },
+                {
+                    "entryID": 3,
+                    "imageName": "slide2.ome.tif",
+                    "serverBuilder": { "builderType": "uri", "uri": "slide2.ome.tif" }
+                }
+            ]
+        });
+        fs::write(proj_dir.join("project.qpproj"), serde_json::to_vec_pretty(&qpproj).unwrap()).unwrap();
+
+        let (port, state, server_thread) =
+            start_headless_server(0, data_dir.clone(), None, Some(&proj_dir)).unwrap();
+        let origin = format!("http://127.0.0.1:{port}");
+        let auth_hdr = [
+            ("Origin", origin.as_str()),
+            ("Sec-Fetch-Site", "same-origin"),
+            ("X-QuPath-Token", state.token.as_str()),
+        ];
+
+        // Open Slide 0 (which triggers background neighbor preload of Slide 1 after 500ms)
+        let r_info0 = http_call(port, "GET", "/api/slide/0/info", &auth_hdr, &[]);
+        assert_eq!(r_info0.status, 200);
+        // Second call on Slide 0 (cache hit!) must never deadlock `self.slides`
+        let r_ov0 = http_call(port, "GET", "/api/slide/0/overview-raw?z=0&t=0&channels=0&f16=1", &auth_hdr, &[]);
+        assert_eq!(r_ov0.status, 200);
+        // Wait for background neighbor preload to populate Slide 1
+        std::thread::sleep(std::time::Duration::from_millis(800));
+
+        // Fetch Slide 1 info (preloaded cache hit -> triggers preload of Slide 2!) and verify no deadlock + auto-ranged stats
+        let r_info1 = http_call(port, "GET", "/api/slide/1/info", &auth_hdr, &[]);
+        assert_eq!(r_info1.status, 200);
+        let r_ov1 = http_call(port, "GET", "/api/slide/1/overview-raw?z=0&t=0&channels=0&f16=1", &auth_hdr, &[]);
+        assert_eq!(r_ov1.status, 200);
+        let info1: Value = serde_json::from_slice(&r_info1.body).unwrap();
+        let ch0 = &info1["channels"][0];
+        let max0 = ch0["max"].as_f64().unwrap();
+        assert!(
+            max0 > 5.0,
+            "preloaded Slide 1 ch0 max should reflect overview stats (> 5.0), got {max0}"
+        );
+
+        // Step to Slide 2 as well
+        let r_info2 = http_call(port, "GET", "/api/slide/2/info", &auth_hdr, &[]);
+        assert_eq!(r_info2.status, 200);
+
+        request_shutdown(&state);
+        let _ = server_thread.join();
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn thumbnail_disk_cache_invalidates_after_display_change() {
+        let base = std::env::temp_dir().join(format!("qupath_thumb_disp_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let proj_dir = base.join("proj");
+        let data_dir = base.join("appdata");
+        fs::create_dir_all(&proj_dir).unwrap();
+        fs::create_dir_all(&data_dir).unwrap();
+
+        let tiff_path = proj_dir.join("slide.ome.tif");
+        write_synthetic_10ch_f32_bigtiff(&tiff_path);
+
+        let qpproj = json!({
+            "version": "0.7.0",
+            "images": [{
+                "entryID": 1,
+                "imageName": "slide.ome.tif",
+                "serverBuilder": { "builderType": "uri", "uri": "slide.ome.tif" }
+            }]
+        });
+        let qpproj_path = proj_dir.join("project.qpproj");
+        fs::write(&qpproj_path, serde_json::to_vec_pretty(&qpproj).unwrap()).unwrap();
+
+        let (port, state, server_thread) =
+            start_headless_server(0, data_dir.clone(), None, Some(&proj_dir)).unwrap();
+        let origin = format!("http://127.0.0.1:{port}");
+        let auth_hdr = [
+            ("Origin", origin.as_str()),
+            ("Sec-Fetch-Site", "same-origin"),
+            ("X-QuPath-Token", state.token.as_str()),
+        ];
+
+        // 1. Fetch thumbnail while slide is closed -> writes disk cache keyed with disp=none
+        let r_before = http_call(port, "GET", "/api/slide/0/thumbnail.png", &auth_hdr, &[]);
+        assert_eq!(r_before.status, 200);
+        assert!(r_before.body.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+        // 2. Save drastically different B&C display settings (only channel 0 red, min=0, max=1)
+        let disp_body = json!({
+            "channels": [
+                { "index": 0, "color": -65536, "min": 0.0, "max": 1.0, "visible": true },
+                { "index": 1, "color": -16711936, "min": 0.0, "max": 1.0, "visible": false },
+                { "index": 2, "color": -16776961, "min": 0.0, "max": 1.0, "visible": false },
+                { "index": 3, "color": -1, "min": 0.0, "max": 1.0, "visible": false },
+                { "index": 4, "color": -1, "min": 0.0, "max": 1.0, "visible": false },
+                { "index": 5, "color": -1, "min": 0.0, "max": 1.0, "visible": false }
+            ]
+        })
+        .to_string();
+        let r_disp = http_call(port, "POST", "/api/slide/0/display", &auth_hdr, disp_body.as_bytes());
+        assert_eq!(r_disp.status, 200);
+
+        // 3. Re-open the project to evict all open slides from RAM (simulating restart/eviction)
+        let open_body = json!({ "path": qpproj_path.to_string_lossy() }).to_string();
+        let r_reopen = http_call(port, "POST", "/api/project/open", &auth_hdr, open_body.as_bytes());
+        assert_eq!(r_reopen.status, 200);
+
+        // 4. Fetch thumbnail while slide is closed again -> must NOT serve stale disp=none cache
+        let r_after = http_call(port, "GET", "/api/slide/0/thumbnail.png", &auth_hdr, &[]);
+        assert_eq!(r_after.status, 200);
+        assert!(r_after.body.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert_ne!(
+            r_before.body, r_after.body,
+            "thumbnail disk cache must invalidate after persisted B&C display settings change"
+        );
+
+        request_shutdown(&state);
+        let _ = server_thread.join();
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn overlapping_project_opens_keep_latest_project() {
+        let base = std::env::temp_dir().join(format!("qupath_open_seq_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let dir_a = base.join("proj_a");
+        let dir_b = base.join("proj_b");
+        let data_dir = base.join("appdata");
+        fs::create_dir_all(&dir_a).unwrap();
+        fs::create_dir_all(&dir_b).unwrap();
+        fs::create_dir_all(&data_dir).unwrap();
+
+        let proj_a_path = dir_a.join("project.qpproj");
+        let proj_b_path = dir_b.join("project.qpproj");
+        fs::write(&proj_a_path, br#"{"version":"0.7.0","images":[]}"#).unwrap();
+        fs::write(&proj_b_path, br#"{"version":"0.7.0","images":[]}"#).unwrap();
+
+        // Start WITH initial_project (matching `--project <path>`) so project_open_gen starts at 1
+        let (port, state, server_thread) =
+            start_headless_server(0, data_dir.clone(), None, Some(&proj_a_path)).unwrap();
+        let origin = format!("http://127.0.0.1:{port}");
+        let auth_hdr = [
+            ("Origin", origin.as_str()),
+            ("Sec-Fetch-Site", "same-origin"),
+            ("X-QuPath-Token", state.token.as_str()),
+        ];
+
+        // 1. Startup project open from fresh page session (`seq: 1`) must succeed with 200 (not 409!)
+        let open_startup = json!({
+            "path": proj_a_path.to_string_lossy(),
+            "client_id": "tab-1",
+            "seq": 1
+        })
+        .to_string();
+        let r_startup = http_call(port, "POST", "/api/project/open", &auth_hdr, open_startup.as_bytes());
+        assert_eq!(r_startup.status, 200, "startup seq=1 must not clash with server initial_project");
+
+        // 2. Direct SlideManager out-of-order commit: gen 1 starts, gen 2 starts & commits, gen 1 finishes last
+        let g1 = state.slides.begin_project_open(Some("tab-1"), Some(2)).unwrap();
+        let g2 = state.slides.begin_project_open(Some("tab-1"), Some(3)).unwrap();
+        let loaded_a = project::open_project_or_slide(&proj_a_path).unwrap();
+        let loaded_b = project::open_project_or_slide(&proj_b_path).unwrap();
+        assert!(state.slides.commit_project_if_latest(g2, loaded_b));
+        assert!(!state.slides.commit_project_if_latest(g1, loaded_a));
+        assert_eq!(
+            PathBuf::from(state.slides.current_project().unwrap().path),
+            proj_b_path
+        );
+
+        // 3. HTTP endpoint rejects stale seq from the same client session (`seq: 2` after `seq: 4`) with 409
+        let open_b = json!({
+            "path": proj_b_path.to_string_lossy(),
+            "client_id": "tab-1",
+            "seq": 4
+        })
+        .to_string();
+        let r_b = http_call(port, "POST", "/api/project/open", &auth_hdr, open_b.as_bytes());
+        assert_eq!(r_b.status, 200);
+
+        let open_a_stale = json!({
+            "path": proj_a_path.to_string_lossy(),
+            "client_id": "tab-1",
+            "seq": 2
+        })
+        .to_string();
+        let r_a = http_call(port, "POST", "/api/project/open", &auth_hdr, open_a_stale.as_bytes());
+        assert_eq!(r_a.status, 409);
+
+        let r_status = http_call(port, "GET", "/api/status", &auth_hdr, &[]);
+        let status_v: Value = serde_json::from_slice(&r_status.body).unwrap();
+        assert_eq!(
+            PathBuf::from(status_v["current_project_path"].as_str().unwrap()),
+            proj_b_path
+        );
+
+        // 4. Page reload / new client session (`tab-2`) starting again at `seq: 1` must succeed with 200
+        let open_reloaded = json!({
+            "path": proj_a_path.to_string_lossy(),
+            "client_id": "tab-2",
+            "seq": 1
+        })
+        .to_string();
+        let r_reloaded = http_call(port, "POST", "/api/project/open", &auth_hdr, open_reloaded.as_bytes());
+        assert_eq!(r_reloaded.status, 200, "reloaded frontend starting at seq=1 must succeed");
+        let r_status2 = http_call(port, "GET", "/api/status", &auth_hdr, &[]);
+        let status_v2: Value = serde_json::from_slice(&r_status2.body).unwrap();
+        assert_eq!(
+            PathBuf::from(status_v2["current_project_path"].as_str().unwrap()),
+            proj_a_path
+        );
+
+        request_shutdown(&state);
+        let _ = server_thread.join();
+        let _ = fs::remove_dir_all(&base);
+    }
 }

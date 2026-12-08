@@ -41,7 +41,8 @@ export async function loadStatus(): Promise<void> {
   try {
     const status = await api.status();
     setState({ status });
-    if (status.current_project_path && !getState().project) {
+    const cur = getState();
+    if (status.current_project_path && !cur.project && !cur.projectLoading) {
       await openProjectPath(status.current_project_path, true);
     }
   } catch (e) {
@@ -50,9 +51,29 @@ export async function loadStatus(): Promise<void> {
 }
 
 function applyProject(project: Project): void {
+  slideCtrl?.abort();
+  histCtrl?.abort();
+  annCtrl?.abort();
+  hitCtrl?.abort();
   setState((s) => ({
     project,
+    projectRev: s.projectRev + 1,
     projectLoading: false,
+    slideIndex: -1,
+    infoLoading: false,
+    info: null,
+    histograms: null,
+    channels: [],
+    defaultChannels: [],
+    annotations: [],
+    hiddenAnnotations: [],
+    selectedAnnotation: null,
+    hit: null,
+    classifyResult: null,
+    classCounts: [],
+    dirty: false,
+    z: 0,
+    t: 0,
     status: s.status
       ? {
           ...s.status,
@@ -64,10 +85,18 @@ function applyProject(project: Project): void {
   if (project.entries.length > 0) void selectSlide(project.entries[0].index);
 }
 
+const CLIENT_ID =
+  typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+    ? crypto.randomUUID()
+    : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+let openSeq = 0;
+
 export async function pickProject(): Promise<void> {
+  const seq = ++openSeq;
   setState({ projectLoading: true });
   try {
-    const res = await api.pickProject();
+    const res = await api.pickProject(CLIENT_ID, seq);
+    if (seq !== openSeq) return;
     // The backend sends `cancelled: false` alongside a picked project.
     if (!('entries' in res)) {
       setState({ projectLoading: false });
@@ -75,7 +104,9 @@ export async function pickProject(): Promise<void> {
     }
     applyProject(res);
   } catch (e) {
+    if (seq !== openSeq) return;
     setState({ projectLoading: false });
+    if (e instanceof ApiError && e.status === 409) return;
     reportError(e);
   }
 }
@@ -83,11 +114,16 @@ export async function pickProject(): Promise<void> {
 export async function openProjectPath(path: string, quiet = false): Promise<void> {
   const trimmed = path.trim();
   if (!trimmed) return;
+  const seq = ++openSeq;
   setState({ projectLoading: true });
   try {
-    applyProject(await api.openProject(trimmed));
+    const proj = await api.openProject(trimmed, CLIENT_ID, seq);
+    if (seq !== openSeq) return;
+    applyProject(proj);
   } catch (e) {
+    if (seq !== openSeq) return;
     setState({ projectLoading: false });
+    if (e instanceof ApiError && e.status === 409) return;
     if (!quiet) reportError(e);
   }
 }
@@ -104,11 +140,15 @@ export async function openClassic(): Promise<void> {
 // ------------------------------------------------------------------ slides
 
 let slideCtrl: AbortController | null = null;
+let histCtrl: AbortController | null = null;
 
 export async function selectSlide(index: number): Promise<void> {
   const s = getState();
   if (s.slideIndex === index && s.info) return;
   slideCtrl?.abort();
+  histCtrl?.abort();
+  annCtrl?.abort();
+  hitCtrl?.abort();
   const ctrl = new AbortController();
   slideCtrl = ctrl;
   setState({
@@ -160,12 +200,15 @@ export function stepSlide(delta: number): void {
 export async function loadHistograms(): Promise<void> {
   const s = getState();
   if (s.slideIndex < 0) return;
+  histCtrl?.abort();
+  const ctrl = new AbortController();
+  histCtrl = ctrl;
   const idx = s.slideIndex;
   try {
-    const histograms = await api.histograms(idx, s.z, s.t);
-    if (getState().slideIndex === idx) setState({ histograms });
+    const histograms = await api.histograms(idx, s.z, s.t, ctrl.signal);
+    if (getState().slideIndex === idx && !ctrl.signal.aborted) setState({ histograms });
   } catch (e) {
-    reportError(e);
+    if (!ctrl.signal.aborted) reportError(e);
   }
 }
 
