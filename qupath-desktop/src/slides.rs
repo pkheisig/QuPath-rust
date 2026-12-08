@@ -16,8 +16,8 @@ use qupath_rust_core::qpdata::{
 use qupath_rust_core::qpdata_transcode::transcode_qpdata_to_qprust;
 use qupath_rust_core::qpdata_write::write_store_to_qpdata;
 use qupath_rust_core::tiff::{
-    evict_handle_caches, next_tiff_handle_id, RawTileArcs, RawTileResult, TiffHandle,
-    PIXEL_FLOAT32, PIXEL_UINT16, PIXEL_UINT8,
+    evict_handle_caches, file_identity_hash_for, next_tiff_handle_id, RawTileArcs, RawTileResult,
+    TiffHandle, PIXEL_FLOAT32, PIXEL_UINT16, PIXEL_UINT8,
 };
 use rand::TryRngCore;
 use serde::{Deserialize, Serialize};
@@ -709,7 +709,8 @@ impl SlideManager {
         }
 
         // 3. Check local NVMe thumbnail cache keyed by file identity (path, len, mtime, series),
-        //    plane (z, t), and persisted display hash so replaced files or changed B&C never go stale.
+        //    plane (z, t), and persisted display hash BEFORE reading any cached PNG so saved B&C
+        //    changes always invalidate stale thumbnails without needing to open the TIFF first.
         let (file_len, mtime_nanos) = fs::metadata(&entry.image_path)
             .map(|m| {
                 let mt = m
@@ -721,15 +722,19 @@ impl SlideManager {
                 (m.len(), mt)
             })
             .unwrap_or((0, 0));
+        let id_hash = file_identity_hash_for(&entry.image_path, file_len, mtime_nanos, entry.series);
+        let disp_bytes = fs::read(self.display_prefs_path(&id_hash)).ok();
+        let disp_hash = disp_bytes
+            .as_deref()
+            .map(|b| fnv1a_64_hex(&String::from_utf8_lossy(b)))
+            .unwrap_or_else(|| "none".to_string());
         let thumb_dir = self.data_dir.join("thumbs");
-        let fast_meta_key = |disp_hash: &str| -> String {
-            fnv1a_64_hex(&format!(
-                "{}|len={}|mt={}|s={}|z={}|t={}|disp={}",
-                entry.image_path, file_len, mtime_nanos, entry.series, z, t, disp_hash
-            ))
-        };
-        let default_cache_path = thumb_dir.join(format!("thumb_{}.png", fast_meta_key("none")));
-        if let Ok(bytes) = fs::read(&default_cache_path) {
+        let cache_key = fnv1a_64_hex(&format!(
+            "{}|len={}|mt={}|s={}|z={}|t={}|disp={}",
+            entry.image_path, file_len, mtime_nanos, entry.series, z, t, disp_hash
+        ));
+        let cache_path = thumb_dir.join(format!("thumb_{cache_key}.png"));
+        if let Ok(bytes) = fs::read(&cache_path) {
             if bytes.len() > 8 {
                 return Ok(("image/png", bytes));
             }
@@ -747,22 +752,6 @@ impl SlideManager {
             return Err(format!("Slide '{}' has no image path", entry.name));
         }
         let tiff = TiffHandle::open(&entry.image_path, entry.series)?;
-        let id_hash = tiff.file_identity_hash().to_string();
-        let disp_bytes = fs::read(self.display_prefs_path(&id_hash)).ok();
-        let disp_hash = disp_bytes
-            .as_deref()
-            .map(|b| fnv1a_64_hex(&String::from_utf8_lossy(b)))
-            .unwrap_or_else(|| "none".to_string());
-        let cache_key = fast_meta_key(&disp_hash);
-        let cache_path = thumb_dir.join(format!("thumb_{cache_key}.png"));
-        if disp_bytes.is_some() {
-            if let Ok(bytes) = fs::read(&cache_path) {
-                if bytes.len() > 8 {
-                    return Ok(("image/png", bytes));
-                }
-            }
-        }
-
         let ov = tiff.load_overview_uncached_bg(z, t)?;
         let mut channels = disp_bytes
             .as_deref()

@@ -1680,4 +1680,75 @@ mod tests {
         let _ = server_thread.join();
         let _ = fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn thumbnail_disk_cache_invalidates_after_display_change() {
+        let base = std::env::temp_dir().join(format!("qupath_thumb_disp_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let proj_dir = base.join("proj");
+        let data_dir = base.join("appdata");
+        fs::create_dir_all(&proj_dir).unwrap();
+        fs::create_dir_all(&data_dir).unwrap();
+
+        let tiff_path = proj_dir.join("slide.ome.tif");
+        write_synthetic_10ch_f32_bigtiff(&tiff_path);
+
+        let qpproj = json!({
+            "version": "0.7.0",
+            "images": [{
+                "entryID": 1,
+                "imageName": "slide.ome.tif",
+                "serverBuilder": { "builderType": "uri", "uri": "slide.ome.tif" }
+            }]
+        });
+        let qpproj_path = proj_dir.join("project.qpproj");
+        fs::write(&qpproj_path, serde_json::to_vec_pretty(&qpproj).unwrap()).unwrap();
+
+        let (port, state, server_thread) =
+            start_headless_server(0, data_dir.clone(), None, Some(&proj_dir)).unwrap();
+        let origin = format!("http://127.0.0.1:{port}");
+        let auth_hdr = [
+            ("Origin", origin.as_str()),
+            ("Sec-Fetch-Site", "same-origin"),
+            ("X-QuPath-Token", state.token.as_str()),
+        ];
+
+        // 1. Fetch thumbnail while slide is closed -> writes disk cache keyed with disp=none
+        let r_before = http_call(port, "GET", "/api/slide/0/thumbnail.png", &auth_hdr, &[]);
+        assert_eq!(r_before.status, 200);
+        assert!(r_before.body.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+        // 2. Save drastically different B&C display settings (only channel 0 red, min=0, max=1)
+        let disp_body = json!({
+            "channels": [
+                { "index": 0, "color": -65536, "min": 0.0, "max": 1.0, "visible": true },
+                { "index": 1, "color": -16711936, "min": 0.0, "max": 1.0, "visible": false },
+                { "index": 2, "color": -16776961, "min": 0.0, "max": 1.0, "visible": false },
+                { "index": 3, "color": -1, "min": 0.0, "max": 1.0, "visible": false },
+                { "index": 4, "color": -1, "min": 0.0, "max": 1.0, "visible": false },
+                { "index": 5, "color": -1, "min": 0.0, "max": 1.0, "visible": false }
+            ]
+        })
+        .to_string();
+        let r_disp = http_call(port, "POST", "/api/slide/0/display", &auth_hdr, disp_body.as_bytes());
+        assert_eq!(r_disp.status, 200);
+
+        // 3. Re-open the project to evict all open slides from RAM (simulating restart/eviction)
+        let open_body = json!({ "path": qpproj_path.to_string_lossy() }).to_string();
+        let r_reopen = http_call(port, "POST", "/api/project/open", &auth_hdr, open_body.as_bytes());
+        assert_eq!(r_reopen.status, 200);
+
+        // 4. Fetch thumbnail while slide is closed again -> must NOT serve stale disp=none cache
+        let r_after = http_call(port, "GET", "/api/slide/0/thumbnail.png", &auth_hdr, &[]);
+        assert_eq!(r_after.status, 200);
+        assert!(r_after.body.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert_ne!(
+            r_before.body, r_after.body,
+            "thumbnail disk cache must invalidate after persisted B&C display settings change"
+        );
+
+        request_shutdown(&state);
+        let _ = server_thread.join();
+        let _ = fs::remove_dir_all(&base);
+    }
 }

@@ -85,10 +85,14 @@ function applyProject(project: Project): void {
   if (project.entries.length > 0) void selectSlide(project.entries[0].index);
 }
 
+let openSeq = 0;
+
 export async function pickProject(): Promise<void> {
+  const seq = ++openSeq;
   setState({ projectLoading: true });
   try {
     const res = await api.pickProject();
+    if (seq !== openSeq) return;
     // The backend sends `cancelled: false` alongside a picked project.
     if (!('entries' in res)) {
       setState({ projectLoading: false });
@@ -96,6 +100,7 @@ export async function pickProject(): Promise<void> {
     }
     applyProject(res);
   } catch (e) {
+    if (seq !== openSeq) return;
     setState({ projectLoading: false });
     reportError(e);
   }
@@ -104,10 +109,14 @@ export async function pickProject(): Promise<void> {
 export async function openProjectPath(path: string, quiet = false): Promise<void> {
   const trimmed = path.trim();
   if (!trimmed) return;
+  const seq = ++openSeq;
   setState({ projectLoading: true });
   try {
-    applyProject(await api.openProject(trimmed));
+    const proj = await api.openProject(trimmed);
+    if (seq !== openSeq) return;
+    applyProject(proj);
   } catch (e) {
+    if (seq !== openSeq) return;
     setState({ projectLoading: false });
     if (!quiet) reportError(e);
   }

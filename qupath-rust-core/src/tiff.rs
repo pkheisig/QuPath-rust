@@ -67,6 +67,17 @@ pub const PIXEL_FLOAT64: u32 = 7;
 /// to cut `FLOAT32` tile memory and memory bandwidth by 2.0× with zero visual loss.
 pub const PIXEL_FLOAT16: u32 = 9;
 
+/// Compute the canonical file identity hash from path, byte length, mtime, and series without
+/// requiring an opened `TiffHandle`.
+pub fn file_identity_hash_for(path: &str, file_len: u64, mtime_nanos: u128, series: usize) -> String {
+    crate::cache::hash128_hex(&[
+        path.as_bytes(),
+        &file_len.to_le_bytes(),
+        &mtime_nanos.to_le_bytes(),
+        &(series as u64).to_le_bytes(),
+    ])
+}
+
 #[inline(always)]
 pub fn f32_to_f16_bits(v: f32) -> u16 {
     let bits = v.to_bits();
@@ -3772,13 +3783,15 @@ impl TiffHandle {
     }
 
     /// Background overview loader that never inserts into `OVERVIEW_RAM` (so thumbnail generation
-    /// for closed slides can never evict the active slide's overview from memory).
+    /// for closed slides can never evict the active slide's overview from memory). Uses a fresh
+    /// handle ID so concurrent uncached loads for different files never contend on one single-flight lock.
     pub fn load_overview_uncached_bg(
         &self,
         z: u32,
         t: u32,
     ) -> Result<Arc<crate::cache::OverviewData>, String> {
-        self.get_or_load_overview_inner(0, z, t, true, false)
+        let temp_id = next_tiff_handle_id();
+        self.get_or_load_overview_inner(temp_id, z, t, true, false)
     }
 
     fn get_or_load_overview_inner(
@@ -3997,12 +4010,7 @@ impl TiffHandle {
 
     /// 128-bit identity hash of `(path, file_len, mtime_nanos, series)` for local NVMe caches.
     pub fn file_identity_hash(&self) -> String {
-        crate::cache::hash128_hex(&[
-            self.path.as_bytes(),
-            &self.file_len.to_le_bytes(),
-            &self.mtime_nanos.to_le_bytes(),
-            &(self.series as u64).to_le_bytes(),
-        ])
+        file_identity_hash_for(&self.path, self.file_len, self.mtime_nanos, self.series)
     }
 
     #[inline]
