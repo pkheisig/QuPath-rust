@@ -478,12 +478,19 @@ fn viewport_rgba(
         Err(e) => return write_error(out, "400 Bad Request", &e, keep_alive),
     };
 
-    // Reuse a tiny global pool (at most 2 buffers, <= 8 MiB each) across ALL HTTP connections so
-    // even fresh TCP connections pay ZERO OS page-fault overhead while capping total scratch RAM!
+    // Reuse a tiny global pool (at most 2 buffers, <= 24 MiB each on >=16 GiB RAM, <= 12 MiB on
+    // smaller machines) across ALL HTTP connections so 1.5x-DPR viewports (12–17 MiB) pay ZERO
+    // VirtualAlloc / OS page-fault / VirtualFree overhead while capping total scratch RAM!
     static VP_POOL: std::sync::OnceLock<parking_lot::Mutex<Vec<Vec<u32>>>> =
         std::sync::OnceLock::new();
     const VP_POOL_MAX_BUFS: usize = 2;
-    const VP_POOL_MAX_U32: usize = 2 * 1024 * 1024; // 8 MiB per buffer
+    let vp_pool_max_u32: usize = if qupath_rust_core::cache::detect_system_ram_bytes()
+        .is_some_and(|b| b >= 16 * 1024 * 1024 * 1024)
+    {
+        6 * 1024 * 1024 // 24 MiB per buffer
+    } else {
+        3 * 1024 * 1024 // 12 MiB per buffer
+    };
     let pool = VP_POOL.get_or_init(|| parking_lot::Mutex::new(Vec::new()));
 
     let n_pix = (out_w as usize) * (out_h as usize);
@@ -515,7 +522,7 @@ fn viewport_rgba(
     ) {
         Ok(h) => h,
         Err(e) => {
-            if buf.capacity() <= VP_POOL_MAX_U32 {
+            if buf.capacity() <= vp_pool_max_u32 {
                 let mut g = pool.lock();
                 if g.len() < VP_POOL_MAX_BUFS {
                     g.push(buf);
@@ -535,8 +542,8 @@ fn viewport_rgba(
         slice[3] = (level as u32).to_le();
         send_binary(out, bytemuck::cast_slice(slice), keep_alive)
     };
-    if buf.capacity() > VP_POOL_MAX_U32 {
-        buf.truncate(VP_POOL_MAX_U32);
+    if buf.capacity() > vp_pool_max_u32 {
+        buf.truncate(vp_pool_max_u32);
         buf.shrink_to_fit();
     }
     {

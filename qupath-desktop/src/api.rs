@@ -14,6 +14,7 @@ use rayon::prelude::*;
 use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use crate::classifier::{deterministic_class_color, load_classifier_file};
 use crate::geometry::{point_in_rings, simplify_ring_rdp, Ring};
@@ -1023,7 +1024,7 @@ fn pack_f32_planes_to_f16_wire(width: u32, height: u32, planes: &[&[u8]]) -> Vec
     out
 }
 
-fn handle_slide_overview_raw(state: &AppState, slide: &OpenedSlide, query: &str) -> ApiResponse {
+fn handle_slide_overview_raw(state: &AppState, slide: &Arc<OpenedSlide>, query: &str) -> ApiResponse {
     let z = query_u32(query, "z", 0);
     let t = query_u32(query, "t", 0);
     let max_dim = query_u32(query, "max_dim", 0);
@@ -1104,6 +1105,11 @@ fn handle_slide_overview_raw(state: &AppState, slide: &OpenedSlide, query: &str)
             &plane_slices,
         )
     };
+    // Once a slide settles long enough for overview-raw to run (~200 ms), quietly pre-open its
+    // TiffHandle on the background prefetch worker so the first zoom tick pays 0 ms SMB open cost.
+    if slide.tiff_if_open().is_none() {
+        state.slides.enqueue_tiff_warmup(Arc::clone(slide));
+    }
     ApiResponse::binary(payload)
 }
 

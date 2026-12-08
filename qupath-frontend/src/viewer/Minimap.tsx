@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { api } from '../api/client';
 import { type Camera, type Viewport, visibleRect } from './camera';
 
@@ -10,26 +10,45 @@ interface Props {
   imageHeight: number;
   camera: Camera;
   viewport: Viewport;
-  /** Bumped on every camera change so the viewport box re-renders. */
-  tick: number;
+  /** Subscribe to imperative camera updates so the viewport box updates at 60-120 fps with 0 React commits. */
+  subscribeCamera: (fn: (cam: Camera, vp: Viewport) => void) => () => void;
   onCenter: (x: number, y: number) => void;
 }
 
 const MAX_W = 150;
 const MAX_H = 150;
 
-export function Minimap({ slideIndex, z, t, imageWidth, imageHeight, camera, viewport, onCenter }: Props) {
+export function Minimap({ slideIndex, z, t, imageWidth, imageHeight, camera, viewport, subscribeCamera, onCenter }: Props) {
   const ref = useRef<HTMLDivElement>(null);
+  const boxRef = useRef<HTMLDivElement>(null);
   const [failed, setFailed] = useState<string | null>(null);
   const scale = Math.min(MAX_W / imageWidth, MAX_H / imageHeight);
   const w = Math.max(24, Math.round(imageWidth * scale));
   const h = Math.max(24, Math.round(imageHeight * scale));
-  const v = visibleRect(camera, viewport);
-  const bx = Math.max(0, v.minX * scale);
-  const by = Math.max(0, v.minY * scale);
-  const bw = Math.min(w, v.maxX * scale) - bx;
-  const bh = Math.min(h, v.maxY * scale) - by;
   const src = api.thumbnailUrl(slideIndex, z, t, true);
+
+  useEffect(() => {
+    const apply = (cam: Camera, vp: Viewport) => {
+      const el = boxRef.current;
+      if (!el) return;
+      const v = visibleRect(cam, vp);
+      const bx = Math.max(0, v.minX * scale);
+      const by = Math.max(0, v.minY * scale);
+      const bw = Math.min(w, v.maxX * scale) - bx;
+      const bh = Math.min(h, v.maxY * scale) - by;
+      if (bw > 0 && bh > 0) {
+        el.style.display = '';
+        el.style.left = `${bx}px`;
+        el.style.top = `${by}px`;
+        el.style.width = `${Math.max(3, bw)}px`;
+        el.style.height = `${Math.max(3, bh)}px`;
+      } else {
+        el.style.display = 'none';
+      }
+    };
+    apply(camera, viewport);
+    return subscribeCamera(apply);
+  }, [scale, w, h, subscribeCamera]);
 
   const centerFrom = (e: React.PointerEvent<HTMLDivElement>) => {
     const r = ref.current!.getBoundingClientRect();
@@ -56,9 +75,7 @@ export function Minimap({ slideIndex, z, t, imageWidth, imageHeight, camera, vie
       role="img"
     >
       {failed !== src && <img src={src} alt="" draggable={false} onError={() => setFailed(src)} />}
-      {bw > 0 && bh > 0 && (
-        <div className="minimap-box" style={{ left: bx, top: by, width: Math.max(3, bw), height: Math.max(3, bh) }} />
-      )}
+      <div ref={boxRef} className="minimap-box" style={{ display: 'none' }} />
     </div>
   );
 }

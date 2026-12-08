@@ -5,7 +5,7 @@ import { hitTest, loadAnnotations, mutateAnnotations, notifyFirstViewportPainted
 import { activeTool, getState, setView, useStore } from '../state/store';
 import { OverlayLayer, type Draft } from './OverlayLayer';
 import { WebGLSlideCanvas } from './WebGLSlideCanvas';
-import { type Camera, type Viewport, clampCamera, fitCamera, screenToImage, zoomAt } from './camera';
+import { type Camera, MIN_DS, type Viewport, clampCamera, fitCamera, maxDownsample, screenToImage, zoomAt } from './camera';
 import { annotationAt, brushOutline, ellipsePolygon, rectPolygon } from './geometry';
 import { decodeRaw } from './rawFormat';
 import { Minimap } from './Minimap';
@@ -39,10 +39,25 @@ export function SlideViewer() {
   const vp = useRef<Viewport>({ width: 1, height: 1 });
   const drag = useRef<DragState | null>(null);
   const draft = useRef<Draft | null>(null);
-  const anim = useRef<{ raf: number; targetDs: number; ax: number; ay: number } | null>(null);
+  const anim = useRef<{
+    raf: number;
+    targetDs: number;
+    ax: number;
+    ay: number;
+    imgX: number;
+    imgY: number;
+    lastNow: number;
+    lastEventNow: number;
+  } | null>(null);
+  const panRaf = useRef(0);
+  const panDelta = useRef<[number, number]>([0, 0]);
+  const directCam = useRef<Camera | null>(null);
+  const settleTimer = useRef(0);
+  const lastDsReport = useRef(0);
+  const lastCursorReport = useRef(0);
+  const camListeners = useRef(new Set<(c: Camera, v: Viewport) => void>());
   const fittedFor = useRef<string>('');
   const [glError, setGlError] = useState<string | null>(null);
-  const [camTick, setCamTick] = useState(0);
   const [pending, setPending] = useState(0);
 
   const projectPath = useStore((s) => s.project?.path ?? '');
@@ -74,61 +89,139 @@ export function SlideViewer() {
   const annBucket = useRef(1);
   const annTimer = useRef(0);
 
-  const applyCamera = useCallback((next: Camera) => {
-    const i = getState().info;
-    const c = i ? clampCamera(next, i.width, i.height, vp.current) : next;
-    cam.current = c;
-    glCanvas.current?.setCamera(c);
-    overlay.current?.setCamera(c);
-    setView({ ds: c.ds });
-    setCamTick((n) => (n + 1) & 0xffff);
-    const bucket = 2 ** Math.floor(Math.log2(Math.max(1, c.ds)));
+  const subscribeCamera = useCallback((fn: (c: Camera, v: Viewport) => void) => {
+    camListeners.current.add(fn);
+    return () => {
+      camListeners.current.delete(fn);
+    };
+  }, []);
+
+  const notifyCamListeners = useCallback((c: Camera) => {
+    const v = vp.current;
+    for (const fn of camListeners.current) fn(c, v);
+  }, []);
+
+  const maybeRefreshAnnotations = useCallback((ds: number, immediate = false) => {
+    const bucket = 2 ** Math.floor(Math.log2(Math.max(1, ds)));
     if (bucket !== annBucket.current) {
       annBucket.current = bucket;
       window.clearTimeout(annTimer.current);
-      annTimer.current = window.setTimeout(() => void loadAnnotations(bucket), 260);
+      if (immediate) {
+        void loadAnnotations(bucket);
+      } else {
+        annTimer.current = window.setTimeout(() => void loadAnnotations(bucket), 180);
+      }
     }
   }, []);
 
-  const stopAnim = () => {
+  const endInteraction = useCallback(() => {
+    window.clearTimeout(settleTimer.current);
+    settleTimer.current = 0;
+    glCanvas.current?.setInteraction('idle');
+    overlay.current?.setInteracting(false);
+    lastDsReport.current = performance.now();
+    setView({ ds: cam.current.ds });
+    maybeRefreshAnnotations(cam.current.ds, true);
+  }, [maybeRefreshAnnotations]);
+
+  const scheduleSettle = useCallback(
+    (ms = 75) => {
+      window.clearTimeout(settleTimer.current);
+      settleTimer.current = window.setTimeout(() => {
+        settleTimer.current = 0;
+        endInteraction();
+      }, ms);
+    },
+    [endInteraction],
+  );
+
+  const applyCamera = useCallback(
+    (next: Camera, opts?: { interactive?: boolean; sync?: boolean }) => {
+      const i = getState().info;
+      const c = i ? clampCamera(next, i.width, i.height, vp.current) : next;
+      cam.current = c;
+      const sync = opts?.sync ?? false;
+      const interactive = opts?.interactive ?? false;
+      glCanvas.current?.setCamera(c, sync);
+      overlay.current?.setCamera(c, sync);
+      if (sync) {
+        glCanvas.current?.renderNow();
+        overlay.current?.renderNow();
+      }
+      notifyCamListeners(c);
+      const now = performance.now();
+      if (!interactive || now - lastDsReport.current >= 100) {
+        lastDsReport.current = now;
+        setView({ ds: c.ds });
+      }
+      if (!interactive) {
+        maybeRefreshAnnotations(c.ds, false);
+      }
+    },
+    [notifyCamListeners, maybeRefreshAnnotations],
+  );
+
+  const stopAnim = useCallback(() => {
     if (anim.current) cancelAnimationFrame(anim.current.raf);
     anim.current = null;
-  };
+    if (panRaf.current) {
+      cancelAnimationFrame(panRaf.current);
+      panRaf.current = 0;
+    }
+    panDelta.current = [0, 0];
+    directCam.current = null;
+  }, []);
 
   const fit = useCallback(() => {
     const i = getState().info;
     if (!i) return;
     stopAnim();
+    window.clearTimeout(settleTimer.current);
+    glCanvas.current?.setInteraction('idle');
+    overlay.current?.setInteracting(false);
     applyCamera(fitCamera(i.width, i.height, vp.current));
-  }, [applyCamera]);
+  }, [applyCamera, stopAnim]);
 
   const showBBox = useCallback(
     (b: BBox) => {
       stopAnim();
+      window.clearTimeout(settleTimer.current);
+      glCanvas.current?.setInteraction('idle');
+      overlay.current?.setInteracting(false);
       const w = Math.max(b[2] - b[0], 1);
       const h = Math.max(b[3] - b[1], 1);
       const ds = Math.max(w / (vp.current.width * 0.7), h / (vp.current.height * 0.7), 0.25);
       applyCamera({ cx: (b[0] + b[2]) / 2, cy: (b[1] + b[3]) / 2, ds });
     },
-    [applyCamera],
+    [applyCamera, stopAnim],
   );
 
   useEffect(() => {
+    const resetIdle = () => {
+      stopAnim();
+      window.clearTimeout(settleTimer.current);
+      settleTimer.current = 0;
+      glCanvas.current?.setInteraction('idle');
+      overlay.current?.setInteracting(false);
+    };
     registerViewer({
       fit,
       oneToOne: () => {
-        stopAnim();
+        resetIdle();
         applyCamera({ ...cam.current, ds: 1 });
       },
       showBBox,
-      centerOn: (x, y) => applyCamera({ ...cam.current, cx: x, cy: y }),
+      centerOn: (x, y) => {
+        resetIdle();
+        applyCamera({ ...cam.current, cx: x, cy: y });
+      },
       setDownsample: (ds) => {
-        stopAnim();
+        resetIdle();
         applyCamera({ ...cam.current, ds });
       },
     });
     return () => registerViewer(null);
-  }, [fit, showBBox, applyCamera]);
+  }, [fit, showBBox, applyCamera, stopAnim]);
 
   // ------------------------------------------------------------ lifecycle
 
@@ -179,18 +272,24 @@ export function SlideViewer() {
     return () => {
       ro.disconnect();
       stopAnim();
+      window.clearTimeout(settleTimer.current);
+      window.clearTimeout(annTimer.current);
       glCanvas.current?.destroy();
       overlay.current?.destroy();
       glCanvas.current = null;
       overlay.current = null;
     };
-  }, [applyCamera]);
+  }, [applyCamera, stopAnim]);
 
   useEffect(() => setView({ pending }), [pending]);
 
   // Slide / plane source: run in useLayoutEffect and flush viewport-rgba synchronously so
   // the first slide pixels request launches < 1 ms after `info` arrives (zero rAF wait).
   useLayoutEffect(() => {
+    stopAnim();
+    window.clearTimeout(settleTimer.current);
+    settleTimer.current = 0;
+    overlay.current?.setInteracting(false);
     const gl = glCanvas.current;
     const curInfo = getState().info;
     if (!slideKey || !curInfo) {
@@ -223,6 +322,7 @@ export function SlideViewer() {
           outH: p.outH,
           z,
           t,
+          cachedOnly: p.cachedOnly,
           channels: p.display.channels,
           gamma: p.display.gamma,
           invert: p.display.invert,
@@ -253,7 +353,7 @@ export function SlideViewer() {
       window.clearTimeout(timer);
       ctrl.abort();
     };
-  }, [slideKey, projectPath, z, t, applyCamera]);
+  }, [slideKey, projectPath, z, t, applyCamera, stopAnim]);
 
   // Display uniforms — GPU only, no network, no re-upload.
   useEffect(() => {
@@ -417,33 +517,65 @@ export function SlideViewer() {
       }
     }
     e.currentTarget.setPointerCapture(e.pointerId);
+    if (mode === 'pan') {
+      window.clearTimeout(settleTimer.current);
+      glCanvas.current?.setInteraction('pan');
+      overlay.current?.setInteracting(true);
+    }
     drag.current = { pointerId: e.pointerId, button: e.button, startX: sx, startY: sy, lastX: sx, lastY: sy, moved: false, mode, startImg: img };
   };
 
+  const flushPanFrame = useCallback(() => {
+    panRaf.current = 0;
+    const direct = directCam.current;
+    if (direct) {
+      directCam.current = null;
+      applyCamera(direct, { interactive: true, sync: true });
+      return;
+    }
+    const [dx, dy] = panDelta.current;
+    if (dx === 0 && dy === 0) return;
+    panDelta.current = [0, 0];
+    applyCamera(
+      { ...cam.current, cx: cam.current.cx - dx * cam.current.ds, cy: cam.current.cy - dy * cam.current.ds },
+      { interactive: true, sync: true },
+    );
+  }, [applyCamera]);
+
   const onPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
     const [sx, sy] = local(e);
-    const img = screenToImage(cam.current, vp.current, sx, sy);
-    const i = getState().info;
-    if (i) setView({ cursor: img[0] >= 0 && img[1] >= 0 && img[0] <= i.width && img[1] <= i.height ? img : null });
     const d = drag.current;
     if (d && d.pointerId === e.pointerId) {
       if (Math.hypot(sx - d.startX, sy - d.startY) > CLICK_SLOP) d.moved = true;
       if (d.mode === 'pan') {
         const dx = sx - d.lastX;
         const dy = sy - d.lastY;
-        applyCamera({ ...cam.current, cx: cam.current.cx - dx * cam.current.ds, cy: cam.current.cy - dy * cam.current.ds });
-      } else if (d.mode === 'shape' && draft.current && 'a' in draft.current) {
-        setDraft({ ...draft.current, b: img });
-      } else if (d.mode === 'brush' && draft.current?.kind === 'brush') {
-        const path = draft.current.path;
-        const last = path[path.length - 1];
-        if (Math.hypot(img[0] - last[0], img[1] - last[1]) > draft.current.radius * 0.25) {
-          setDraft({ ...draft.current, path: [...path, img] });
+        panDelta.current[0] += dx;
+        panDelta.current[1] += dy;
+        if (!panRaf.current) panRaf.current = requestAnimationFrame(flushPanFrame);
+      } else {
+        const img = screenToImage(cam.current, vp.current, sx, sy);
+        if (d.mode === 'shape' && draft.current && 'a' in draft.current) {
+          setDraft({ ...draft.current, b: img });
+        } else if (d.mode === 'brush' && draft.current?.kind === 'brush') {
+          const path = draft.current.path;
+          const last = path[path.length - 1];
+          if (Math.hypot(img[0] - last[0], img[1] - last[1]) > draft.current.radius * 0.25) {
+            setDraft({ ...draft.current, path: [...path, img] });
+          }
         }
       }
       d.lastX = sx;
       d.lastY = sy;
       return;
+    }
+    if (anim.current) return;
+    const img = screenToImage(cam.current, vp.current, sx, sy);
+    const i = getState().info;
+    const now = performance.now();
+    if (i && now - lastCursorReport.current >= 50) {
+      lastCursorReport.current = now;
+      setView({ cursor: img[0] >= 0 && img[1] >= 0 && img[0] <= i.width && img[1] <= i.height ? img : null });
     }
     const s = getState();
     if (draft.current?.kind === 'polygon') setDraft({ ...draft.current, cursor: img });
@@ -458,6 +590,13 @@ export function SlideViewer() {
     const d = drag.current;
     if (!d || d.pointerId !== e.pointerId) return;
     drag.current = null;
+    if (d.mode === 'pan') {
+      if (panRaf.current) {
+        cancelAnimationFrame(panRaf.current);
+        flushPanFrame();
+      }
+      endInteraction();
+    }
     const [sx, sy] = local(e);
     const img = screenToImage(cam.current, vp.current, sx, sy);
     const s = getState();
@@ -512,38 +651,101 @@ export function SlideViewer() {
     overlay.current?.setHover(null);
   };
 
-  // Wheel: cursor-centred zoom; discrete wheels animate, trackpads track directly.
+  // Wheel: frame-rate-independent cursor-centred zoom; WebGL2 + Overlay render in lockstep
+  // inside ONE unified rAF with 0 React re-renders and destination-targeted tile loading.
   useEffect(() => {
     const host = hostRef.current;
     if (!host) return;
     const onWheel = (e: WheelEvent) => {
       e.preventDefault();
-      if (!getState().info) return;
+      const infoNow = getState().info;
+      if (!infoNow) return;
       const r = host.getBoundingClientRect();
       const sx = e.clientX - r.left;
       const sy = e.clientY - r.top;
       const unit = e.deltaMode === 1 ? 32 : e.deltaMode === 2 ? 400 : 1;
       const dy = e.deltaY * unit;
-      const smooth = e.deltaMode !== 0 || (Math.abs(dy) >= 50 && !e.ctrlKey);
+      if (dy === 0) return;
+      const smooth = e.deltaMode !== 0 || (Math.abs(dy) >= 40 && !e.ctrlKey);
       const factor = Math.exp(dy * (e.ctrlKey ? 0.01 : smooth ? 0.0036 : 0.0024));
+      const maxDs = maxDownsample(infoNow.width, infoNow.height, vp.current);
+
       if (!smooth) {
-        stopAnim();
-        applyCamera(zoomAt(cam.current, vp.current, sx, sy, cam.current.ds * factor));
+        if (anim.current) {
+          cancelAnimationFrame(anim.current.raf);
+          anim.current = null;
+        }
+        const baseCam = directCam.current ?? cam.current;
+        const nextCam = clampCamera(
+          zoomAt(baseCam, vp.current, sx, sy, Math.min(Math.max(baseCam.ds * factor, MIN_DS), maxDs)),
+          infoNow.width,
+          infoNow.height,
+          vp.current,
+        );
+        directCam.current = nextCam;
+        glCanvas.current?.setInteraction('zoom', nextCam);
+        overlay.current?.setInteracting(true);
+        if (!panRaf.current) panRaf.current = requestAnimationFrame(flushPanFrame);
+        scheduleSettle(90);
         return;
       }
-      const base = anim.current ? anim.current.targetDs : cam.current.ds;
-      const targetDs = base * factor;
-      if (anim.current) cancelAnimationFrame(anim.current.raf);
-      const state = { raf: 0, targetDs, ax: sx, ay: sy };
+
+      const now = performance.now();
+      const baseDs = anim.current ? anim.current.targetDs : cam.current.ds;
+      const targetDs = Math.min(Math.max(baseDs * factor, MIN_DS), maxDs);
+      const [imgX, imgY] = screenToImage(cam.current, vp.current, sx, sy);
+      const targetCam = clampCamera(
+        {
+          ds: targetDs,
+          cx: imgX - (sx - vp.current.width / 2) * targetDs,
+          cy: imgY - (sy - vp.current.height / 2) * targetDs,
+        },
+        infoNow.width,
+        infoNow.height,
+        vp.current,
+      );
+
+      window.clearTimeout(settleTimer.current);
+      settleTimer.current = 0;
+      glCanvas.current?.setInteraction('zoom', targetCam);
+      overlay.current?.setInteracting(true);
+
+      if (anim.current) {
+        // Update target in-place without cancelling/restarting rAF (zero stutter during rapid scroll).
+        anim.current.targetDs = targetDs;
+        anim.current.ax = sx;
+        anim.current.ay = sy;
+        anim.current.imgX = imgX;
+        anim.current.imgY = imgY;
+        anim.current.lastEventNow = now;
+        return;
+      }
+
+      const state = { raf: 0, targetDs, ax: sx, ay: sy, imgX, imgY, lastNow: now, lastEventNow: now };
       anim.current = state;
-      const step = () => {
+      const step = (frameNow: number) => {
         if (anim.current !== state) return;
+        const dt = Math.min(0.05, Math.max(1 / 240, (frameNow - state.lastNow) / 1000));
+        state.lastNow = frameNow;
         const cur = cam.current.ds;
-        const nextDs = Math.exp(Math.log(cur) + (Math.log(state.targetDs) - Math.log(cur)) * 0.32);
-        const done = Math.abs(Math.log(nextDs / state.targetDs)) < 0.004;
-        applyCamera(zoomAt(cam.current, vp.current, state.ax, state.ay, done ? state.targetDs : nextDs));
-        if (done || Math.abs(cam.current.ds - (done ? state.targetDs : nextDs)) > 1e-9) {
+        // Frame-rate-independent critically-fast exponential ease (settles 99.5% in ~180 ms at any Hz).
+        const alpha = 1 - Math.exp(-24 * dt);
+        const nextDs = Math.exp(Math.log(cur) + (Math.log(state.targetDs) - Math.log(cur)) * alpha);
+        const done = Math.abs(Math.log(nextDs / state.targetDs)) < 0.005;
+        const appliedDs = done ? state.targetDs : nextDs;
+        applyCamera(
+          {
+            ds: appliedDs,
+            cx: state.imgX - (state.ax - vp.current.width / 2) * appliedDs,
+            cy: state.imgY - (state.ay - vp.current.height / 2) * appliedDs,
+          },
+          { interactive: true, sync: true },
+        );
+        if (done || Math.abs(cam.current.ds - appliedDs) > 1e-6) {
           anim.current = null;
+          const idleElapsed = performance.now() - state.lastEventNow;
+          if (idleElapsed >= 65) endInteraction();
+          else scheduleSettle(Math.max(25, 70 - idleElapsed));
           return;
         }
         state.raf = requestAnimationFrame(step);
@@ -552,7 +754,7 @@ export function SlideViewer() {
     };
     host.addEventListener('wheel', onWheel, { passive: false });
     return () => host.removeEventListener('wheel', onWheel);
-  }, [applyCamera]);
+  }, [applyCamera, endInteraction, flushPanFrame, scheduleSettle]);
 
   const cursorClass =
     tool === 'move' ? 'cur-move' : tool === 'select' ? 'cur-select' : tool === 'brush' ? 'cur-brush' : 'cur-draw';
@@ -586,7 +788,7 @@ export function SlideViewer() {
           imageHeight={info.height}
           camera={cam.current}
           viewport={vp.current}
-          tick={camTick}
+          subscribeCamera={subscribeCamera}
           onCenter={(x, y) => {
             stopAnim();
             applyCamera({ ...cam.current, cx: x, cy: y });

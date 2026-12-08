@@ -53,15 +53,57 @@ export interface SlideSource {
     h: number;
     outW: number;
     outH: number;
+    cachedOnly?: boolean;
     display: DisplaySettings;
   }) => string;
 }
 
-interface ViewportImage {
+export type InteractionMode = 'idle' | 'zoom' | 'pan';
+
+interface ViewportLayer {
+  tex: WebGLTexture;
+  texW: number;
+  texH: number;
+  w: number;
+  h: number;
   rect: ImageRect;
-  width: number;
-  height: number;
   level: number;
+  ds: number;
+  crisp: boolean;
+  displaySig: string;
+  lastUsed: number;
+}
+
+interface ViewportInflightMeta {
+  level: number;
+  rect: ImageRect;
+  ds: number;
+  cachedOnly: boolean;
+  crisp: boolean;
+  displaySig: string;
+}
+
+const MAX_VP_LAYERS = 6;
+
+function computeDisplaySig(d: DisplaySettings): string {
+  let s = `${d.gamma}|${d.invert ? 1 : 0}|${d.grayscale ? 1 : 0}`;
+  for (let i = 0; i < d.channels.length; i++) {
+    const c = d.channels[i];
+    if (!c.visible) continue;
+    s += `;${c.index ?? i}:${c.min}:${c.max}:${c.color}`;
+  }
+  return s;
+}
+
+function rectOverlapRatio(a: ImageRect, b: ImageRect): number {
+  const ix0 = Math.max(a.minX, b.minX);
+  const iy0 = Math.max(a.minY, b.minY);
+  const ix1 = Math.min(a.maxX, b.maxX);
+  const iy1 = Math.min(a.maxY, b.maxY);
+  if (ix1 <= ix0 || iy1 <= iy0) return 0;
+  const inter = (ix1 - ix0) * (iy1 - iy0);
+  const areaA = Math.max(1, (a.maxX - a.minX) * (a.maxY - a.minY));
+  return inter / areaA;
 }
 
 interface Batch {
@@ -153,16 +195,22 @@ export class WebGLSlideCanvas {
   private queue: TileRequest[] = [];
   private generation = 0;
 
-  // 1-shot server-composited RGBA8 viewport fast path (zero 367 MB raw tile transfers).
-  private vpTex: WebGLTexture | null = null;
-  private vpTexW = 0;
-  private vpTexH = 0;
-  private vpImage: ViewportImage | null = null;
+  // Multi-layer GPU RGBA8 viewport stack (up to 6 reusable bucketed textures across zoom levels
+  // and recent panned regions: zero texImage2D reallocation jitter, instant zoom-out & pan-back).
+  private vpLayers: ViewportLayer[] = [];
+  private vpUseTick = 0;
   private vpCtrl: AbortController | null = null;
   private vpInflight = false;
+  private vpInflightMeta: ViewportInflightMeta | null = null;
   private vpQueued = false;
   private vpLastSig = '';
+  private vpLastMissSig = '';
   private vpPaintedKey = '';
+  private lastReportedPending = 0;
+
+  private interactionMode: InteractionMode = 'idle';
+  private targetCamera: Camera | null = null;
+  private displaySig = '';
 
   private camera: Camera = { cx: 0, cy: 0, ds: 1 };
   private viewport: Viewport = { width: 1, height: 1 };
@@ -213,15 +261,48 @@ export class WebGLSlideCanvas {
     this.requestFrame();
   }
 
-  setCamera(cam: Camera): void {
+  setCamera(cam: Camera, deferRender = false): void {
     this.camera = cam;
     this.tilesDirty = true;
-    this.requestFrame();
+    if (!deferRender) this.requestFrame();
+  }
+
+  /** Inform the canvas whether the user is actively zooming/panning or settled (`idle`). */
+  setInteraction(mode: InteractionMode, targetCam?: Camera): void {
+    const prev = this.interactionMode;
+    this.interactionMode = mode;
+    this.targetCamera = mode === 'zoom' && targetCam ? targetCam : null;
+    if (mode === 'idle') {
+      this.vpLastMissSig = '';
+      if (prev !== 'idle') {
+        this.tilesDirty = true;
+        this.flushViewportNow();
+      }
+    } else if (targetCam || prev !== mode) {
+      this.tilesDirty = true;
+    }
+  }
+
+  /** Synchronously update scheduling and render in the caller's unified rAF callback (zero tearing). */
+  renderNow(): void {
+    if (this.destroyed || this.lost) return;
+    if (this.rafId) {
+      cancelAnimationFrame(this.rafId);
+      this.rafId = 0;
+    }
+    if (this.tilesDirty) this.updateWanted();
+    this.render();
   }
 
   setDisplay(display: DisplaySettings): void {
     this.display = display;
-    if (this.source?.viewportUrl) this.tilesDirty = true;
+    const nextSig = computeDisplaySig(display);
+    if (nextSig !== this.displaySig) {
+      this.displaySig = nextSig;
+      this.vpLastSig = '';
+      this.vpLastMissSig = '';
+      if (this.source?.viewportUrl) this.tilesDirty = true;
+    }
     this.requestFrame();
   }
 
@@ -249,7 +330,16 @@ export class WebGLSlideCanvas {
   }
 
   pending(): number {
-    return this.inflight.size + this.queue.length + (this.vpInflight ? 1 : 0);
+    const vpBusy = this.vpInflight && !(this.vpInflightMeta?.cachedOnly ?? false) ? 1 : 0;
+    return this.inflight.size + this.queue.length + vpBusy;
+  }
+
+  private emitPending(): void {
+    const n = this.pending();
+    if (n !== this.lastReportedPending) {
+      this.lastReportedPending = n;
+      this.opts.onPending?.(n);
+    }
   }
 
   destroy(): void {
@@ -441,12 +531,13 @@ export class WebGLSlideCanvas {
   }
 
   private deleteViewport(): void {
-    if (this.vpTex && !this.lost) this.gl.deleteTexture(this.vpTex);
-    this.vpTex = null;
-    this.vpTexW = 0;
-    this.vpTexH = 0;
-    this.vpImage = null;
+    if (!this.lost) {
+      for (const l of this.vpLayers) this.gl.deleteTexture(l.tex);
+    }
+    this.vpLayers = [];
+    this.vpInflightMeta = null;
     this.vpLastSig = '';
+    this.vpLastMissSig = '';
   }
 
   private clearTiles(): void {
@@ -474,17 +565,34 @@ export class WebGLSlideCanvas {
     this.vpCtrl?.abort();
     this.vpCtrl = null;
     this.vpInflight = false;
+    this.vpInflightMeta = null;
     this.vpQueued = false;
-    this.opts.onPending?.(0);
+    this.vpLastMissSig = '';
+    this.interactionMode = 'idle';
+    this.targetCamera = null;
+    this.emitPending();
   }
 
   // ---------------------------------------------------------------- scheduling
 
-  private targetLevelIndex(levels: PyramidLevel[]): number {
-    const effective = (this.camera.ds / Math.min(this.dpr, 1.5)) * 1.35;
+  private targetLevelIndex(levels: PyramidLevel[], cam: Camera = this.camera, interacting = false): number {
+    const effDpr = Math.min(this.dpr, 1.5);
+    const effective = (cam.ds / effDpr) * 1.65;
     let best = 0;
     for (let i = 0; i < levels.length; i++) {
       if (levels[i].downsample <= effective) best = i;
+    }
+    // Tile-budget guard: never drop onto a finer pyramid level whose visible viewport would
+    // span > 24 tiles while moving (> 48 settled) when a coarser pyramid level exists.
+    if (this.source && levels.length > 1) {
+      const view = visibleRect(cam, this.viewport);
+      const budget = interacting ? 24 : 48;
+      while (best < levels.length - 1) {
+        const [x0, y0, x1, y1] = this.tileRange(levels[best], view);
+        const nTiles = Math.max(0, x1 - x0 + 1) * Math.max(0, y1 - y0 + 1);
+        if (nTiles <= budget) break;
+        best++;
+      }
     }
     return best;
   }
@@ -515,11 +623,14 @@ export class WebGLSlideCanvas {
     if (!this.source || this.lost) return;
     const levels = this.sortedLevels();
     if (levels.length === 0) return;
-    const target = levels[this.targetLevelIndex(levels)];
     if (this.source.viewportUrl) {
-      this.updateViewport(target);
+      const interacting = this.interactionMode !== 'idle';
+      const fetchCam = this.interactionMode === 'zoom' && this.targetCamera ? this.targetCamera : this.camera;
+      const target = levels[this.targetLevelIndex(levels, fetchCam, interacting)];
+      this.updateViewport(target, fetchCam, false);
       return;
     }
+    const target = levels[this.targetLevelIndex(levels)];
     const view = visibleRect(this.camera, this.viewport);
     const [x0, y0, x1, y1] = this.tileRange(target, view);
     const g = this.source.geometry;
@@ -580,7 +691,7 @@ export class WebGLSlideCanvas {
     if (!src) return;
     if (src.batchUrl) {
       while (this.batches.length < MAX_BATCHES && this.queue.length > 0) this.startBatch(this.queue.splice(0, BATCH_TILES));
-      this.opts.onPending?.(this.pending());
+      this.emitPending();
       return;
     }
     while (this.inflight.size < this.opts.maxInflight && this.queue.length > 0) {
@@ -602,11 +713,11 @@ export class WebGLSlideCanvas {
           if (this.inflight.get(req.key) === ctrl) this.inflight.delete(req.key);
           if (gen === this.generation && !this.destroyed) {
             this.pump();
-            this.opts.onPending?.(this.pending());
+            this.emitPending();
           }
         });
     }
-    this.opts.onPending?.(this.pending());
+    this.emitPending();
   }
 
   private startBatch(reqs: TileRequest[]): void {
@@ -624,7 +735,7 @@ export class WebGLSlideCanvas {
       if (!req || gen !== this.generation || this.destroyed || this.lost) return;
       if (status === 0) this.insertTile(req, decodeRaw(payload));
       else this.opts.onError?.(new Error(new TextDecoder().decode(payload)));
-      this.opts.onPending?.(this.pending());
+      this.emitPending();
     })
       .catch((err: unknown) => {
         if (ctrl.signal.aborted) return;
@@ -640,7 +751,7 @@ export class WebGLSlideCanvas {
           if (ctrl.signal.aborted && batch.remaining.size > 0) this.tilesDirty = true;
           this.pump();
           this.requestFrame();
-          this.opts.onPending?.(this.pending());
+          this.emitPending();
         }
       });
   }
@@ -690,20 +801,38 @@ export class WebGLSlideCanvas {
     });
   }
 
-  private updateViewport(target: PyramidLevel): void {
+  private isViewCovered(ix0: number, iy0: number, ix1: number, iy1: number, desiredDs: number, requireCrisp: boolean): boolean {
+    const sig = this.displaySig;
+    const tol = 1.5;
+    const maxDs = desiredDs * (requireCrisp ? 1.12 : 1.18);
+    for (const l of this.vpLayers) {
+      if (l.displaySig !== sig) continue;
+      if (requireCrisp && !l.crisp && l.ds > desiredDs * 1.05) continue;
+      if (l.ds > maxDs) continue;
+      if (l.rect.minX <= ix0 + tol && l.rect.maxX >= ix1 - tol && l.rect.minY <= iy0 + tol && l.rect.maxY >= iy1 - tol) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private updateViewport(target: PyramidLevel, fetchCam: Camera, forceFullOnPanMiss: boolean): void {
     const src = this.source;
     if (!src?.viewportUrl || this.lost || this.destroyed || this.display.channels.length === 0) return;
     const g = src.geometry;
+    const mode = this.interactionMode;
+    const interacting = mode !== 'idle';
+
     // When zoomed out to overview level (and within GPU channel limit), the GPU overview texture
     // renders at 0 ms with live B&C uniforms — skip network ONLY when the overview texture is at
-    // least as sharp as the current screen demand (so downsampled overviews or single-level images
-    // seamlessly fall through to full-resolution viewport-rgba as soon as the user zooms in).
+    // least as sharp as the current screen demand. Keep cached vpLayers intact so zooming back in
+    // hits VRAM immediately.
     const ov = this.overview;
     const ovLevel = src.overviewLevel !== undefined ? g.levels.find((l) => l.level === src.overviewLevel) : undefined;
     const ovFullRes = !!ov && !!ovLevel && ov.width >= ovLevel.width && ov.height >= ovLevel.height;
-    const effDprCheck = Math.min(this.dpr, 1.5);
+    const effDpr = Math.min(this.dpr, 1.5);
     const ovDs = ov ? Math.max(g.width / Math.max(1, ov.width), g.height / Math.max(1, ov.height)) : Infinity;
-    const ovSharpEnough = ovFullRes || (!!ov && this.camera.ds / effDprCheck >= ovDs * 0.95);
+    const ovSharpEnough = ovFullRes || (!!ov && fetchCam.ds / effDpr >= ovDs * 0.95);
     if (
       ov &&
       src.overviewLevel !== undefined &&
@@ -711,19 +840,53 @@ export class WebGLSlideCanvas {
       ovSharpEnough &&
       this.display.channels.length <= MAX_CHANNELS
     ) {
-      this.vpImage = null;
-      this.vpLastSig = '';
       this.vpQueued = false;
       return;
     }
-    const view = visibleRect(this.camera, this.viewport);
-    const ix0 = Math.max(0, view.minX);
-    const iy0 = Math.max(0, view.minY);
-    const ix1 = Math.min(g.width, view.maxX);
-    const iy1 = Math.min(g.height, view.maxY);
-    if (ix1 <= ix0 || iy1 <= iy0) return;
+
+    const view = visibleRect(fetchCam, this.viewport);
+    const visX0 = Math.max(0, view.minX);
+    const visY0 = Math.max(0, view.minY);
+    const visX1 = Math.min(g.width, view.maxX);
+    const visY1 = Math.min(g.height, view.maxY);
+    if (visX1 <= visX0 || visY1 <= visY0) return;
 
     const ds = target.downsample;
+    const resScale = mode === 'zoom' ? 0.62 : mode === 'pan' ? 0.68 : effDpr;
+    const desiredDs = Math.max(ds, fetchCam.ds / resScale);
+
+    // Zero-network fast path: if our multi-layer GPU stack already covers this viewport at
+    // sufficient sharpness (e.g. zooming back out or small pan within overscan), skip HTTP!
+    if (this.isViewCovered(visX0, visY0, visX1, visY1, desiredDs, !interacting)) {
+      this.vpQueued = false;
+      return;
+    }
+
+    // Add 12% overscan on settled zoomed-in viewports (bounded by tile budget & texture size)
+    // so subsequent small pans and small zoom-outs are 0-network, 120 fps GPU transforms!
+    let ix0 = visX0;
+    let iy0 = visY0;
+    let ix1 = visX1;
+    let iy1 = visY1;
+    if (!interacting && (visX0 > 0 || visY0 > 0 || visX1 < g.width || visY1 < g.height)) {
+      const padX = (visX1 - visX0) * 0.12;
+      const padY = (visY1 - visY0) * 0.12;
+      const ox0 = Math.max(0, visX0 - padX);
+      const oy0 = Math.max(0, visY0 - padY);
+      const ox1 = Math.min(g.width, visX1 + padX);
+      const oy1 = Math.min(g.height, visY1 + padY);
+      const [tx0, ty0, tx1, ty1] = this.tileRange(target, { minX: ox0, minY: oy0, maxX: ox1, maxY: oy1 });
+      const nTiles = Math.max(0, tx1 - tx0 + 1) * Math.max(0, ty1 - ty0 + 1);
+      const estW = Math.ceil(((ox1 - ox0) / fetchCam.ds) * effDpr);
+      const estH = Math.ceil(((oy1 - oy0) / fetchCam.ds) * effDpr);
+      if (nTiles <= 48 && estW <= 2560 && estH <= 2048) {
+        ix0 = ox0;
+        iy0 = oy0;
+        ix1 = ox1;
+        iy1 = oy1;
+      }
+    }
+
     const x0 = Math.max(0, Math.floor(ix0 / ds));
     const y0 = Math.max(0, Math.floor(iy0 / ds));
     const x1 = Math.min(target.width, Math.ceil(ix1 / ds));
@@ -731,12 +894,23 @@ export class WebGLSlideCanvas {
     const lw = Math.max(1, x1 - x0);
     const lh = Math.max(1, y1 - y0);
 
-    const effDpr = Math.min(this.dpr, 1.5);
-    const rawOutW = Math.ceil(((lw * ds) / this.camera.ds) * effDpr);
-    const rawOutH = Math.ceil(((lh * ds) / this.camera.ds) * effDpr);
+    const rawOutW = Math.ceil(((lw * ds) / fetchCam.ds) * resScale);
+    const rawOutH = Math.ceil(((lh * ds) / fetchCam.ds) * resScale);
     // Never upsample on CPU when zoomed > 1:1; let WebGL2 GPU upsample natively!
     const outW = Math.max(1, Math.min(4096, this.maxTextureSize, lw, rawOutW));
     const outH = Math.max(1, Math.min(4096, this.maxTextureSize, lh, rawOutH));
+
+    // During wheel zoom, strictly use cached_only=1 so cold SMB tiles never cause multi-second
+    // stalls mid-spin; warm tiles sharpen in ~3 ms and cold destinations load once on settle.
+    const cachedOnly = mode === 'zoom' || (mode === 'pan' && !forceFullOnPanMiss);
+    const crisp = !interacting;
+    const curDispSig = this.displaySig;
+    const imgRect: ImageRect = {
+      minX: x0 * ds,
+      minY: y0 * ds,
+      maxX: Math.min(g.width, x1 * ds),
+      maxY: Math.min(g.height, y1 * ds),
+    };
 
     const url = src.viewportUrl({
       level: target.level,
@@ -746,43 +920,86 @@ export class WebGLSlideCanvas {
       h: lh,
       outW,
       outH,
+      cachedOnly,
       display: this.display,
     });
-    if (url === this.vpLastSig && this.vpImage) return;
+    if (url === this.vpLastSig || (cachedOnly && url === this.vpLastMissSig)) return;
+
     if (this.vpInflight) {
-      this.vpQueued = true;
-      return;
+      const m = this.vpInflightMeta;
+      const shouldAbort =
+        !m ||
+        m.displaySig !== curDispSig ||
+        (crisp && !m.crisp) ||
+        m.level !== target.level ||
+        rectOverlapRatio(imgRect, m.rect) < 0.55 ||
+        Math.abs(Math.log(Math.max(1e-6, desiredDs) / Math.max(1e-6, m.ds))) > 0.45;
+      if (!shouldAbort) {
+        this.vpQueued = true;
+        return;
+      }
+      this.vpCtrl?.abort();
+      this.vpCtrl = null;
+      this.vpInflight = false;
+      this.vpInflightMeta = null;
     }
+
     this.vpInflight = true;
+    this.vpInflightMeta = {
+      level: target.level,
+      rect: imgRect,
+      ds: desiredDs,
+      cachedOnly,
+      crisp,
+      displaySig: curDispSig,
+    };
     this.vpQueued = false;
     this.vpLastSig = url;
     const ctrl = new AbortController();
     this.vpCtrl = ctrl;
     const gen = this.generation;
     const srcKey = src.key;
-    const imgRect: ImageRect = {
-      minX: x0 * ds,
-      minY: y0 * ds,
-      maxX: Math.min(g.width, x1 * ds),
-      maxY: Math.min(g.height, y1 * ds),
-    };
-    this.opts.onPending?.(this.pending());
+    this.emitPending();
     fetchBinary(url, ctrl.signal)
-      .then(({ buffer }) => {
-        if (gen !== this.generation || this.destroyed || this.lost || buffer.byteLength < 16) return;
+      .then(({ buffer, status }) => {
+        if (gen !== this.generation || this.destroyed || this.lost) return;
+        if (status === 204 || buffer.byteLength < 16) {
+          this.vpLastSig = '';
+          if (cachedOnly) this.vpLastMissSig = url;
+          // During pan drag, a cold cache miss falls back once to an abortable full fetch so
+          // panning into unvisited SMB areas still fills in smoothly.
+          if (this.interactionMode === 'pan' && cachedOnly && !forceFullOnPanMiss) {
+            if (this.vpCtrl === ctrl) {
+              this.vpCtrl = null;
+              this.vpInflight = false;
+              this.vpInflightMeta = null;
+            }
+            const lvls = this.sortedLevels();
+            if (lvls.length > 0) {
+              this.updateViewport(lvls[this.targetLevelIndex(lvls, this.camera, true)], this.camera, true);
+            }
+          }
+          return;
+        }
         const dv = new DataView(buffer);
         const w = dv.getUint32(0, true);
         const h = dv.getUint32(4, true);
         const lvl = dv.getUint32(12, true);
         if (w <= 0 || h <= 0 || 16 + w * h * 4 > buffer.byteLength) return;
         const pixels = new Uint8Array(buffer, 16, w * h * 4);
-        this.uploadViewport(pixels, w, h, imgRect, lvl);
-        // Paint immediately (synchronously) instead of waiting up to 16.7 ms for next rAF!
-        if (this.rafId) {
-          cancelAnimationFrame(this.rafId);
-          this.rafId = 0;
+        this.uploadViewport(pixels, w, h, imgRect, lvl, crisp, curDispSig);
+        if (this.interactionMode === 'idle') {
+          // Idle (initial slide step or settled crisp frame): paint immediately so slide
+          // stepping pays 0 ms of rAF wait.
+          if (this.rafId) {
+            cancelAnimationFrame(this.rafId);
+            this.rafId = 0;
+          }
+          this.render();
+        } else {
+          // Actively animating: let the unified rAF present the uploaded texture cleanly.
+          this.requestFrame();
         }
-        this.render();
         if (this.vpPaintedKey !== srcKey) {
           this.vpPaintedKey = srcKey;
           this.opts.onFirstViewport?.(srcKey);
@@ -797,41 +1014,94 @@ export class WebGLSlideCanvas {
         if (this.vpCtrl === ctrl) {
           this.vpCtrl = null;
           this.vpInflight = false;
+          this.vpInflightMeta = null;
         }
         if (gen === this.generation && !this.destroyed) {
-          this.opts.onPending?.(this.pending());
+          this.emitPending();
           if (this.vpQueued && !this.vpInflight) {
             this.vpQueued = false;
             const lvls = this.sortedLevels();
-            if (lvls.length > 0) this.updateViewport(lvls[this.targetLevelIndex(lvls)]);
+            if (lvls.length > 0) {
+              const inter = this.interactionMode !== 'idle';
+              const fCam = this.interactionMode === 'zoom' && this.targetCamera ? this.targetCamera : this.camera;
+              this.updateViewport(lvls[this.targetLevelIndex(lvls, fCam, inter)], fCam, false);
+            }
           }
         }
       });
   }
 
-  private uploadViewport(pixels: Uint8Array, w: number, h: number, rect: ImageRect, level: number): void {
+  private uploadViewport(
+    pixels: Uint8Array,
+    w: number,
+    h: number,
+    rect: ImageRect,
+    level: number,
+    crisp: boolean,
+    displaySig: string,
+  ): void {
     const gl = this.gl;
-    if (!this.vpTex) {
+    const ds = Math.max((rect.maxX - rect.minX) / Math.max(1, w), (rect.maxY - rect.minY) / Math.max(1, h));
+    this.vpUseTick++;
+
+    // Choose a GPU texture slot to reuse:
+    // 1. Stale display settings slot;
+    // 2. Non-crisp interactive slot at the same level;
+    // 3. Same-level crisp slot with > 65% overlap;
+    // 4. New slot up to MAX_VP_LAYERS;
+    // 5. LRU non-coarsest slot (preserving the coarsest overview layer for instant zoom-out).
+    let slot: ViewportLayer | undefined = this.vpLayers.find((l) => l.displaySig !== displaySig);
+    if (!slot) slot = this.vpLayers.find((l) => l.level === level && !l.crisp);
+    if (!slot && crisp) slot = this.vpLayers.find((l) => l.level === level && rectOverlapRatio(rect, l.rect) > 0.65);
+    if (!slot && this.vpLayers.length < MAX_VP_LAYERS) {
       const tex = gl.createTexture();
       if (!tex) return;
-      this.vpTex = tex;
       gl.bindTexture(gl.TEXTURE_2D, tex);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-    } else {
-      gl.bindTexture(gl.TEXTURE_2D, this.vpTex);
+      slot = { tex, texW: 0, texH: 0, w: 0, h: 0, rect, level, ds, crisp, displaySig, lastUsed: this.vpUseTick };
+      this.vpLayers.push(slot);
     }
+    if (!slot) {
+      let coarsest: ViewportLayer | null = null;
+      for (const l of this.vpLayers) {
+        if (l.displaySig === displaySig && (!coarsest || l.ds > coarsest.ds)) coarsest = l;
+      }
+      let victim = this.vpLayers[0];
+      for (const l of this.vpLayers) {
+        if (l === coarsest && this.vpLayers.length > 1) continue;
+        if (victim === coarsest || l.lastUsed < victim.lastUsed) victim = l;
+      }
+      slot = victim;
+    }
+
+    const bucketW = Math.min(this.maxTextureSize, Math.max(64, Math.ceil(w / 64) * 64));
+    const bucketH = Math.min(this.maxTextureSize, Math.max(64, Math.ceil(h / 64) * 64));
+    gl.bindTexture(gl.TEXTURE_2D, slot.tex);
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
-    if (w === this.vpTexW && h === this.vpTexH) {
+    const canReuse =
+      slot.texW >= w &&
+      slot.texH >= h &&
+      slot.texW <= Math.max(bucketW * 2, 512) &&
+      slot.texH <= Math.max(bucketH * 2, 512);
+    if (canReuse) {
       gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
     } else {
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
-      this.vpTexW = w;
-      this.vpTexH = h;
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, bucketW, bucketH, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+      slot.texW = bucketW;
+      slot.texH = bucketH;
     }
-    this.vpImage = { rect, width: w, height: h, level };
+    slot.w = w;
+    slot.h = h;
+    slot.rect = rect;
+    slot.level = level;
+    slot.ds = ds;
+    slot.crisp = crisp;
+    slot.displaySig = displaySig;
+    slot.lastUsed = this.vpUseTick;
   }
 
   private render(): void {
@@ -873,18 +1143,32 @@ export class WebGLSlideCanvas {
 
     if (this.overview) draw(this.overview);
 
-    if (this.vpTex && this.vpImage && rectsIntersect(this.vpImage.rect, view)) {
-      const p = this.program('rgba');
-      gl.useProgram(p.program);
-      gl.uniform3f(p.uCam, this.camera.cx, this.camera.cy, this.camera.ds);
-      gl.uniform2f(p.uView, this.viewport.width, this.viewport.height);
-      gl.uniform1i(p.uTex, 0);
-      gl.uniform1f(p.uOpacity, 1);
-      gl.activeTexture(gl.TEXTURE0);
-      gl.bindTexture(gl.TEXTURE_2D, this.vpTex);
-      gl.uniform4f(p.uRect, this.vpImage.rect.minX, this.vpImage.rect.minY, this.vpImage.rect.maxX, this.vpImage.rect.maxY);
-      gl.uniform4f(p.uUvRect, 0, 0, 1, 1);
-      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    if (this.vpLayers.length > 0) {
+      const hasFresh = this.vpLayers.some((l) => l.displaySig === this.displaySig);
+      const drawable = this.vpLayers.filter((l) => {
+        if (!rectsIntersect(l.rect, view)) return false;
+        if (l.displaySig === this.displaySig) return true;
+        // If GPU overview is ready, hide stale display layers so live B&C sliders show at 0 ms.
+        return !this.overview && !hasFresh;
+      });
+      if (drawable.length > 0) {
+        drawable.sort((a, b) => b.ds - a.ds || a.lastUsed - b.lastUsed);
+        const p = this.program('rgba');
+        gl.useProgram(p.program);
+        gl.uniform3f(p.uCam, this.camera.cx, this.camera.cy, this.camera.ds);
+        gl.uniform2f(p.uView, this.viewport.width, this.viewport.height);
+        gl.uniform1i(p.uTex, 0);
+        gl.uniform1f(p.uOpacity, 1);
+        gl.activeTexture(gl.TEXTURE0);
+        for (const l of drawable) {
+          gl.bindTexture(gl.TEXTURE_2D, l.tex);
+          gl.uniform4f(p.uRect, l.rect.minX, l.rect.minY, l.rect.maxX, l.rect.maxY);
+          const u1 = l.w < l.texW ? (l.w > 1 ? (l.w - 0.5) / l.texW : 0.5 / l.texW) : 1;
+          const v1 = l.h < l.texH ? (l.h > 1 ? (l.h - 0.5) / l.texH : 0.5 / l.texH) : 1;
+          gl.uniform4f(p.uUvRect, 0, 0, u1, v1);
+          gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+        }
+      }
     }
 
     const levels = this.sortedLevels();
@@ -953,12 +1237,11 @@ export class WebGLSlideCanvas {
     this.vpCtrl?.abort();
     this.vpCtrl = null;
     this.vpInflight = false;
+    this.vpInflightMeta = null;
     this.vpQueued = false;
-    this.vpTex = null;
-    this.vpTexW = 0;
-    this.vpTexH = 0;
-    this.vpImage = null;
+    this.vpLayers = [];
     this.vpLastSig = '';
+    this.vpLastMissSig = '';
     this.cache.clear();
     this.cacheBytes = 0;
     this.overview = null;

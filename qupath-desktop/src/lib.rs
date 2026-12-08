@@ -2047,4 +2047,94 @@ mod tests {
         let _ = server_thread.join();
         let _ = fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn viewport_cached_only_does_not_open_unopened_tiff() {
+        let base = std::env::temp_dir().join(format!(
+            "qp_cached_only_no_open_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let data_dir = base.join("data_dir");
+        fs::create_dir_all(&data_dir).unwrap();
+        let img = base.join("slide.tif");
+        {
+            // Wide image (>1600 px) so compact preview is downsampled and zooming to 1:1 on a 32x32
+            // sub-region bypasses PREVIEW_RAM and exercises the TILE_RAM cached_only=1 miss path.
+            let (w, h) = (2048u32, 32u32);
+            let pixel_bytes = vec![42u8; (w * h) as usize];
+            let mut out = Vec::new();
+            out.extend_from_slice(b"II");
+            out.extend_from_slice(&42u16.to_le_bytes());
+            let ifd_off = 8u32 + pixel_bytes.len() as u32;
+            out.extend_from_slice(&ifd_off.to_le_bytes());
+            out.extend_from_slice(&pixel_bytes);
+            let entries: &[(u16, u16, u32, u32)] = &[
+                (256, 4, 1, w),
+                (257, 4, 1, h),
+                (258, 3, 1, 8),
+                (259, 3, 1, 1),
+                (262, 3, 1, 1),
+                (273, 4, 1, 8),
+                (277, 3, 1, 1),
+                (278, 4, 1, h),
+                (279, 4, 1, pixel_bytes.len() as u32),
+            ];
+            out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+            for (tag, typ, cnt, val) in entries {
+                out.extend_from_slice(&tag.to_le_bytes());
+                out.extend_from_slice(&typ.to_le_bytes());
+                out.extend_from_slice(&cnt.to_le_bytes());
+                out.extend_from_slice(&val.to_le_bytes());
+            }
+            out.extend_from_slice(&0u32.to_le_bytes());
+            fs::write(&img, &out).unwrap();
+        }
+
+        // Prime fast_meta cache on disk via a first open, then reopen cleanly in a fresh AppState
+        // so `slide.tiff_if_open()` starts as `None` (lazy TIFF handle).
+        let open_body = json!({ "path": img.to_string_lossy(), "fast": true }).to_string();
+        {
+            let (p1, s1, t1) = start_headless_server(0, data_dir.clone(), None, None).unwrap();
+            let o1 = format!("http://127.0.0.1:{p1}");
+            let h1 = [("Origin", o1.as_str()), ("X-QuPath-Token", s1.token.as_str())];
+            assert_eq!(http_call(p1, "POST", "/api/project/open", &h1, open_body.as_bytes()).status, 200);
+            assert_eq!(http_call(p1, "GET", "/api/slide/0/info?fast=1", &h1, &[]).status, 200);
+            request_shutdown(&s1);
+            let _ = t1.join();
+        }
+
+        let (port, state, server_thread) =
+            start_headless_server(0, data_dir, None, None).unwrap();
+        let origin = format!("http://127.0.0.1:{port}");
+        let auth_hdr = [
+            ("Origin", origin.as_str()),
+            ("X-QuPath-Token", state.token.as_str()),
+        ];
+        assert_eq!(http_call(port, "POST", "/api/project/open", &auth_hdr, open_body.as_bytes()).status, 200);
+        let slide0 = state.slides.get_or_open_slide(0).unwrap();
+        assert!(slide0.tiff_if_open().is_none(), "fast-meta open must keep TiffHandle lazy");
+
+        // Requesting viewport-rgba with cached_only=1 on an unopened slide must return 204
+        // immediately without blocking on TiffHandle::open.
+        let r = http_call(
+            port,
+            "GET",
+            "/api/slide/0/viewport-rgba?level=0&x=0&y=0&w=32&h=32&out_w=32&out_h=32&z=0&t=0&cached_only=1",
+            &auth_hdr,
+            &[],
+        );
+        assert_eq!(r.status, 204, "cold cached_only=1 must return 204 No Content");
+        assert!(
+            slide0.tiff_if_open().is_none(),
+            "cached_only=1 must never open an unopened TiffHandle"
+        );
+
+        request_shutdown(&state);
+        let _ = server_thread.join();
+        let _ = fs::remove_dir_all(&base);
+    }
 }

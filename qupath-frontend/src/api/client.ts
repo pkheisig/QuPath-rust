@@ -324,10 +324,17 @@ function flattenMeasurements(t: MeasurementTable): MeasurementTable {
   return { ...t, rows };
 }
 
-export async function fetchBinary(url: string, signal?: AbortSignal): Promise<{ buffer: ArrayBuffer; headers: Headers }> {
+export async function fetchBinary(
+  url: string,
+  signal?: AbortSignal,
+): Promise<{ buffer: ArrayBuffer; headers: Headers; status: number }> {
   const res = await fetch(url, { signal });
   if (!res.ok) throw await failure(res);
-  return { buffer: await res.arrayBuffer(), headers: res.headers };
+  return {
+    buffer: res.status === 204 ? new ArrayBuffer(0) : await res.arrayBuffer(),
+    headers: res.headers,
+    status: res.status,
+  };
 }
 
 /**

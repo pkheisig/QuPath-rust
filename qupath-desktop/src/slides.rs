@@ -300,6 +300,12 @@ impl OpenedSlide {
         guard
     }
 
+    /// Return the cached `TiffHandle` only if already opened (never blocks on disk/SMB I/O).
+    #[inline]
+    pub fn tiff_if_open(&self) -> Option<Arc<TiffHandle>> {
+        self.tiff_slot.read().clone()
+    }
+
     /// Lazily open and cache the underlying `TiffHandle` (only needed for full-res tile reads or
     /// when a slide has no cached compact preview yet).
     pub fn tiff(&self) -> Result<Arc<TiffHandle>, String> {
@@ -415,16 +421,21 @@ impl Drop for OpenedSlide {
     }
 }
 
-struct PrefetchJob {
-    slide: Arc<OpenedSlide>,
-    level: usize,
-    tx0: u32,
-    ty0: u32,
-    tx1: u32,
-    ty1: u32,
-    z: u32,
-    t: u32,
-    channels: Vec<u32>,
+enum PrefetchJob {
+    WarmTiff {
+        slide: Arc<OpenedSlide>,
+    },
+    Halo {
+        slide: Arc<OpenedSlide>,
+        level: usize,
+        tx0: u32,
+        ty0: u32,
+        tx1: u32,
+        ty1: u32,
+        z: u32,
+        t: u32,
+        channels: Vec<u32>,
+    },
 }
 
 pub struct SlideManager {
@@ -478,18 +489,37 @@ impl SlideManager {
                 if cache::is_foreground_busy() {
                     continue;
                 }
-                if let Ok(tiff) = job.slide.tiff() {
-                    let _ = tiff.warm_tiles_region(
-                        job.slide.handle_id,
-                        job.level,
-                        job.tx0,
-                        job.ty0,
-                        job.tx1,
-                        job.ty1,
-                        job.z,
-                        job.t,
-                        &job.channels,
-                    );
+                match job {
+                    PrefetchJob::WarmTiff { slide } => {
+                        if slide.tiff_if_open().is_none() {
+                            let _ = slide.tiff();
+                        }
+                    }
+                    PrefetchJob::Halo {
+                        slide,
+                        level,
+                        tx0,
+                        ty0,
+                        tx1,
+                        ty1,
+                        z,
+                        t,
+                        channels,
+                    } => {
+                        if let Ok(tiff) = slide.tiff() {
+                            let _ = tiff.warm_tiles_region(
+                                slide.handle_id,
+                                level,
+                                tx0,
+                                ty0,
+                                tx1,
+                                ty1,
+                                z,
+                                t,
+                                &channels,
+                            );
+                        }
+                    }
                 }
             });
         Self {
@@ -1142,7 +1172,10 @@ impl SlideManager {
         }
 
         if cache_only {
-            return slide.tiff()?.composite_tile_region_cached(
+            let Some(tiff) = slide.tiff_if_open() else {
+                return Ok(false);
+            };
+            return tiff.composite_tile_region_cached(
                 slide.handle_id,
                 level,
                 x,
@@ -1197,6 +1230,22 @@ impl SlideManager {
         Ok(true)
     }
 
+    /// Quietly pre-open `TiffHandle` in the background once a slide settles so the first zoom tick
+    /// pays 0 ms of SMB IFD parsing. Never overwrites a pending tile-halo prefetch job.
+    pub fn enqueue_tiff_warmup(&self, slide: Arc<OpenedSlide>) {
+        if slide.tiff_if_open().is_some() {
+            return;
+        }
+        let (lock, cv) = &*self.prefetch_slot;
+        if let Ok(mut g) = lock.lock() {
+            if matches!(*g, Some(PrefetchJob::Halo { .. })) {
+                return;
+            }
+            *g = Some(PrefetchJob::WarmTiff { slide });
+            cv.notify_one();
+        }
+    }
+
     /// Replace any pending background halo prefetch job with the latest viewport halo.
     #[allow(clippy::too_many_arguments)]
     pub fn enqueue_halo_prefetch(
@@ -1216,7 +1265,7 @@ impl SlideManager {
         }
         let (lock, cv) = &*self.prefetch_slot;
         if let Ok(mut g) = lock.lock() {
-            *g = Some(PrefetchJob {
+            *g = Some(PrefetchJob::Halo {
                 slide,
                 level,
                 tx0,
