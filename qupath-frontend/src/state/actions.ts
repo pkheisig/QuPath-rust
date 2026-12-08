@@ -552,6 +552,10 @@ export async function checkForUpdates(silent = false): Promise<void> {
 export async function handleUpdateButtonClick(): Promise<void> {
   const s = getState();
   if (s.updateApplying || s.updateChecking) return;
+  if (s.dirty) {
+    toast('Save your changes before updating.', 'error');
+    return;
+  }
   if (s.updateInfo?.update_available && s.updateInfo.can_self_update) {
     setState({
       confirm: {
@@ -566,7 +570,12 @@ export async function handleUpdateButtonClick(): Promise<void> {
 }
 
 export async function applyUpdate(): Promise<void> {
-  if (getState().updateApplying) return;
+  const s = getState();
+  if (s.updateApplying) return;
+  if (s.dirty) {
+    toast('Save your changes before updating.', 'error');
+    return;
+  }
   setState({ updateApplying: true });
   toast('Downloading update...');
   try {

@@ -42,7 +42,7 @@ fn max_open_slides_lru() -> usize {
     if cache::detect_system_ram_bytes().is_some_and(|b| b >= 16 * GIB) {
         32
     } else {
-        12
+        2
     }
 }
 
@@ -428,6 +428,11 @@ impl SlideManager {
 
     pub fn current_project(&self) -> Option<LoadedProject> {
         self.project.read().clone()
+    }
+
+    /// Returns `true` if any currently open slide has unsaved annotation or classification edits.
+    pub fn has_dirty_slides(&self) -> bool {
+        self.slides.lock().values().any(|s| s.live.read().dirty)
     }
 
     /// Claim a server-allocated generation token for a project open/pick operation.

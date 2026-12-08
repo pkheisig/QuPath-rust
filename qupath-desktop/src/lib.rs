@@ -1875,4 +1875,138 @@ mod tests {
         let _ = server_thread.join();
         let _ = fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn update_apply_refused_when_dirty_and_constant_histogram_and_fresh_classifiers() {
+        let base = std::env::temp_dir().join(format!(
+            "qupath_desktop_regress_review_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let proj_dir = base.join("proj");
+        let cls_dir = proj_dir.join("classifiers").join("object_classifiers");
+        let data_dir = base.join("data");
+        fs::create_dir_all(&cls_dir).unwrap();
+        fs::create_dir_all(&data_dir).unwrap();
+
+        // Build a 1-channel constant FLOAT32 TIFF where every pixel == 100.0
+        let tiff_path = base.join("const100.ome.tif");
+        {
+            let w: u32 = 16;
+            let h: u32 = 16;
+            let pixel_bytes: Vec<u8> = (0..(w * h))
+                .flat_map(|_| 100.0f32.to_le_bytes())
+                .collect();
+            let data_off = 8u32;
+            let ifd_off = data_off + pixel_bytes.len() as u32;
+            let mut out = Vec::new();
+            out.extend_from_slice(b"II");
+            out.extend_from_slice(&42u16.to_le_bytes());
+            out.extend_from_slice(&ifd_off.to_le_bytes());
+            out.extend_from_slice(&pixel_bytes);
+            let entries: [(u16, u16, u32, u32); 10] = [
+                (256, 4, 1, w),
+                (257, 4, 1, h),
+                (258, 3, 1, 32),
+                (259, 3, 1, 1),
+                (262, 3, 1, 1),
+                (273, 4, 1, data_off),
+                (277, 3, 1, 1),
+                (278, 4, 1, h),
+                (279, 4, 1, pixel_bytes.len() as u32),
+                (339, 3, 1, 3), // IEEE float
+            ];
+            out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+            for (tag, typ, cnt, val) in entries {
+                out.extend_from_slice(&tag.to_le_bytes());
+                out.extend_from_slice(&typ.to_le_bytes());
+                out.extend_from_slice(&cnt.to_le_bytes());
+                out.extend_from_slice(&val.to_le_bytes());
+            }
+            out.extend_from_slice(&0u32.to_le_bytes());
+            fs::write(&tiff_path, &out).unwrap();
+        }
+
+        let proj_path = proj_dir.join("project.qpproj");
+        let uri = format!("file://{}", tiff_path.to_string_lossy().replace('\\', "/"));
+        fs::write(
+            &proj_path,
+            json!({
+                "version": "0.7.0",
+                "images": [{
+                    "entryID": 1,
+                    "imageName": "const100.ome.tif",
+                    "serverBuilder": { "uri": uri }
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let (port, state, server_thread) =
+            start_headless_server(0, data_dir.clone(), None, None).unwrap();
+        let origin = format!("http://127.0.0.1:{port}");
+        let auth_hdr = [
+            ("Origin", origin.as_str()),
+            ("X-QuPath-Token", state.token.as_str()),
+        ];
+
+        // 1. Open project (writes NVMe project cache)
+        let open_body = json!({ "path": proj_path.to_string_lossy() }).to_string();
+        let r_open = http_call(port, "POST", "/api/project/open", &auth_hdr, open_body.as_bytes());
+        assert_eq!(r_open.status, 200);
+
+        // 2. Constant channel histogram must preserve exact value 100.0 (not 0.0!)
+        let r_hist = http_call(port, "GET", "/api/slide/0/histograms?z=0&t=0", &auth_hdr, &[]);
+        assert_eq!(r_hist.status, 200);
+        let hist_v: Value = serde_json::from_slice(&r_hist.body).unwrap();
+        let ch0 = &hist_v["channels"][0];
+        assert!((ch0["min"].as_f64().unwrap() - 100.0).abs() < 1e-3);
+        assert!((ch0["max"].as_f64().unwrap() - 100.0).abs() < 1e-3);
+        assert!((ch0["mean"].as_f64().unwrap() - 100.0).abs() < 1e-3);
+        assert_eq!(ch0["bins"][0].as_u64().unwrap(), 256);
+
+        // 3. Add a new classifier JSON AFTER the project cache was populated -> GET /api/project/classifiers must see it!
+        fs::write(
+            cls_dir.join("LateClassifier.json"),
+            br#"{"object_classifier_type":"SimpleThreshold","function":{"threshold":1.0}}"#,
+        )
+        .unwrap();
+        let r_open2 = http_call(port, "POST", "/api/project/open", &auth_hdr, open_body.as_bytes());
+        assert_eq!(r_open2.status, 200);
+        let r_cls = http_call(port, "GET", "/api/project/classifiers", &auth_hdr, &[]);
+        assert_eq!(r_cls.status, 200);
+        let cls_v: Value = serde_json::from_slice(&r_cls.body).unwrap();
+        assert!(
+            cls_v["classifiers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c["name"] == "LateClassifier"),
+            "newly added classifier must appear even after a project-cache hit"
+        );
+
+        // 4. Dirty slide (unsaved annotation) must refuse POST /api/update/apply with HTTP 409
+        let add_ann = json!({
+            "action": "add",
+            "roi_type": "rectangle",
+            "rings": [[[1.0, 1.0], [10.0, 1.0], [10.0, 10.0], [1.0, 10.0]]],
+            "class_name": "Tumor",
+            "z": 0,
+            "t": 0
+        })
+        .to_string();
+        let r_add = http_call(port, "POST", "/api/slide/0/annotations", &auth_hdr, add_ann.as_bytes());
+        assert_eq!(r_add.status, 200);
+
+        let r_upd = http_call(port, "POST", "/api/update/apply", &auth_hdr, b"{}");
+        assert_eq!(
+            r_upd.status, 409,
+            "POST /api/update/apply must refuse with 409 while any slide has unsaved edits"
+        );
+
+        request_shutdown(&state);
+        let _ = server_thread.join();
+        let _ = fs::remove_dir_all(&base);
+    }
 }

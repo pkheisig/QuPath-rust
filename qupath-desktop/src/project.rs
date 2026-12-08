@@ -624,7 +624,9 @@ pub fn open_project_or_slide_fast(
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     if let Some(cached) = load_cached_project(data_dir, &resolved_input, file_len, mtime_nanos) {
-        return Ok((cached, false));
+        // Always schedule background re-enrichment on cache hit so newly added classifiers or
+        // `classes.json` edits appear without adding any critical-path SMB latency.
+        return Ok((cached, true));
     }
     let proj = open_qpproj(&resolved_input, !defer_metadata_on_miss)?;
     if !defer_metadata_on_miss {

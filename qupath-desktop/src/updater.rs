@@ -150,6 +150,24 @@ pub fn detect_install_target() -> Option<InstallTarget> {
     resolve_install_target_from_exe(&exe)
 }
 
+pub fn is_dedicated_windows_install_dir(dir: &Path) -> bool {
+    let dir_str = dir.to_string_lossy().to_ascii_lowercase();
+    if dir_str.ends_with("\\target\\release")
+        || dir_str.ends_with("\\target\\debug")
+        || dir_str.contains("\\target\\x86_64-")
+        || dir_str.contains("\\deps")
+    {
+        return false;
+    }
+    // Extract basename cleanly even when testing Windows paths on macOS/Linux.
+    let base = dir_str
+        .trim_end_matches(['\\', '/'])
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or("");
+    base.starts_with("qupath-rust")
+}
+
 pub fn resolve_install_target_from_exe(exe: &Path) -> Option<InstallTarget> {
     #[cfg(target_os = "macos")]
     {
@@ -180,13 +198,9 @@ pub fn resolve_install_target_from_exe(exe: &Path) -> Option<InstallTarget> {
     #[cfg(target_os = "windows")]
     {
         let dir = exe.parent()?;
-        // Never self-overwrite a cargo build directory (`...\target\release` or `...\target\debug`)
-        let dir_str = dir.to_string_lossy().to_ascii_lowercase();
-        if dir_str.ends_with("\\target\\release")
-            || dir_str.ends_with("\\target\\debug")
-            || dir_str.contains("\\target\\x86_64-")
-            || dir_str.contains("\\deps")
-        {
+        // Require a dedicated install folder (basename starting with `QuPath-Rust`, never cargo
+        // `target/` or shared folders like Downloads/Desktop) so updates can never delete unrelated files.
+        if !is_dedicated_windows_install_dir(dir) {
             return None;
         }
         let exe_name = exe
@@ -775,8 +789,11 @@ pub fn build_windows_swap_script(
          }}\n\
          Start-Sleep -Milliseconds 300\n\
          $swapped = $false\n\
+         $restoreFailed = $false\n\
          for ($attempt = 0; $attempt -lt 15; $attempt++) {{\n\
+           if ($restoreFailed) {{ break }}\n\
            try {{\n\
+             if (-not (Test-Path -LiteralPath $target)) {{ break }}\n\
              if (Test-Path -LiteralPath $backup) {{ Remove-Item -LiteralPath $backup -Recurse -Force -ErrorAction SilentlyContinue }}\n\
              Move-Item -LiteralPath $target -Destination $backup\n\
              try {{\n\
@@ -784,7 +801,9 @@ pub fn build_windows_swap_script(
                $swapped = $true\n\
                break\n\
              }} catch {{\n\
-               if (Test-Path -LiteralPath $backup) {{ Move-Item -LiteralPath $backup -Destination $target -ErrorAction SilentlyContinue }}\n\
+               if (Test-Path -LiteralPath $backup) {{\n\
+                 try {{ Move-Item -LiteralPath $backup -Destination $target }} catch {{ $restoreFailed = $true }}\n\
+               }}\n\
                throw\n\
              }}\n\
            }} catch {{\n\
@@ -1108,5 +1127,20 @@ mod tests {
         assert!(win.contains("$pidToWait = 99"));
         assert!(win.contains("'--project', $project"));
         assert!(win.contains("it''s\\Project.qpproj"));
+        assert!(win.contains("if (-not (Test-Path -LiteralPath $target)) { break }"));
+        assert!(win.contains("$restoreFailed = $true"));
+    }
+
+    #[test]
+    fn windows_install_target_rejects_shared_folders() {
+        assert!(is_dedicated_windows_install_dir(Path::new(
+            r"C:\Users\me\AppData\Local\QuPath-Rust-Dev"
+        )));
+        assert!(!is_dedicated_windows_install_dir(Path::new(
+            r"C:\Users\me\Downloads"
+        )));
+        assert!(!is_dedicated_windows_install_dir(Path::new(
+            r"C:\Users\me\Desktop"
+        )));
     }
 }

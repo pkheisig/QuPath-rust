@@ -435,7 +435,18 @@ pub fn build_compact_preview(ov: &OverviewData, max_dim: u32) -> OverviewData {
     let nc = ov.size_c as usize;
     let max_d = max_dim.max(64);
     let need_scale = sw > max_d || sh > max_d;
-    let pack_f16 = matches!(ov.pixel_type_code, PIXEL_FLOAT32 | PIXEL_FLOAT64);
+    // Match `qupath-rust-core`'s F16 range guard: only pack FLOAT32/FLOAT64 -> FLOAT16 when every
+    // channel stays cleanly inside IEEE-754 half-precision normal range (|v| <= 60_000 and either
+    // 0 or >= 2e-4). Otherwise preserve the source float format to avoid Inf saturation / underflow.
+    let safe_for_f16 = ov.stats.len() >= nc
+        && ov.stats.iter().take(nc).all(|st| {
+            let max_abs = st.min.abs().max(st.max.abs());
+            st.min.is_finite()
+                && st.max.is_finite()
+                && max_abs <= 60_000.0
+                && (max_abs == 0.0 || max_abs >= 2e-4)
+        });
+    let pack_f16 = matches!(ov.pixel_type_code, PIXEL_FLOAT32 | PIXEL_FLOAT64) && safe_for_f16;
     if !need_scale && !pack_f16 {
         return OverviewData {
             level: ov.level,
@@ -558,6 +569,13 @@ pub fn build_compact_preview(ov: &OverviewData, max_dim: u32) -> OverviewData {
                         PIXEL_FLOAT16 => {
                             let bits = f32_to_f16_bits(avg as f32);
                             dst[out_off..out_off + 2].copy_from_slice(&bits.to_ne_bytes());
+                        }
+                        PIXEL_FLOAT32 => {
+                            let v = avg as f32;
+                            dst[out_off..out_off + 4].copy_from_slice(&v.to_ne_bytes());
+                        }
+                        PIXEL_FLOAT64 => {
+                            dst[out_off..out_off + 8].copy_from_slice(&avg.to_ne_bytes());
                         }
                         PIXEL_UINT32 => {
                             let v = avg.round().clamp(0.0, u32::MAX as f64) as u32;
@@ -1532,5 +1550,59 @@ mod tests {
         prune_tile_disk_cache_in_dir(&root, 1);
         assert!(!p.exists(), "tile file should be pruned when over cap");
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn build_compact_preview_preserves_f32_outside_f16_range() {
+        use crate::tiff::{PIXEL_FLOAT16, PIXEL_FLOAT32};
+
+        let make_ov = |vals: &[f32], min: f64, max: f64| -> OverviewData {
+            let mut planes = Vec::with_capacity(vals.len() * 4);
+            for &v in vals {
+                planes.extend_from_slice(&v.to_ne_bytes());
+            }
+            let st = ChannelStatsJson {
+                min,
+                max,
+                display_min: min,
+                display_max: max,
+                n_bins: 4,
+                counts: vec![1, 1, 1, 1],
+            };
+            OverviewData {
+                level: 0,
+                width: 4,
+                height: 4,
+                size_c: 1,
+                pixel_type_code: PIXEL_FLOAT32,
+                bytes_per_sample: 4,
+                is_rgb: false,
+                planes,
+                stats: vec![st],
+                stats_json: "[]".into(),
+            }
+        };
+
+        // Normal range [0, 500] -> packs cleanly to FLOAT16
+        let normal = make_ov(&[100.0f32; 16], 0.0, 500.0);
+        let pv_norm = build_compact_preview(&normal, 1600);
+        assert_eq!(pv_norm.pixel_type_code, PIXEL_FLOAT16);
+        assert_eq!(pv_norm.bytes_per_sample, 2);
+
+        // Values > 65_504 would overflow F16 to Inf -> must stay FLOAT32
+        let high = make_ov(&[100_000.0f32; 16], 0.0, 100_000.0);
+        let pv_high = build_compact_preview(&high, 1600);
+        assert_eq!(pv_high.pixel_type_code, PIXEL_FLOAT32);
+        assert_eq!(pv_high.bytes_per_sample, 4);
+        let sample = f32::from_ne_bytes(pv_high.planes[0..4].try_into().unwrap());
+        assert!((sample - 100_000.0).abs() < 1e-2);
+
+        // Tiny subnormal values (1e-5) would lose precision in F16 -> must stay FLOAT32
+        let tiny = make_ov(&[1e-5f32; 16], 0.0, 1e-5);
+        let pv_tiny = build_compact_preview(&tiny, 1600);
+        assert_eq!(pv_tiny.pixel_type_code, PIXEL_FLOAT32);
+        assert_eq!(pv_tiny.bytes_per_sample, 4);
+        let sample_t = f32::from_ne_bytes(pv_tiny.planes[0..4].try_into().unwrap());
+        assert!((sample_t - 1e-5).abs() < 1e-7);
     }
 }

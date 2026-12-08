@@ -203,6 +203,12 @@ fn handle_update_check() -> ApiResponse {
 }
 
 fn handle_update_apply(state: &AppState) -> ApiResponse {
+    if state.slides.has_dirty_slides() {
+        return ApiResponse::err_json(
+            "409 Conflict",
+            "Save unsaved slide changes before updating.",
+        );
+    }
     let open_project = state.slides.current_project().map(|p| p.path);
     match crate::updater::apply_update(open_project.as_deref()) {
         Ok(res) => ApiResponse::ok_json(&json!({
@@ -220,8 +226,8 @@ fn handle_project_classifiers(state: &AppState) -> ApiResponse {
     let Some(proj) = state.slides.current_project() else {
         return ApiResponse::ok_json(&json!({ "classifiers": [] }));
     };
-    if !proj.classifiers.is_empty() || proj.is_standalone {
-        return ApiResponse::ok_json(&json!({ "classifiers": proj.classifiers }));
+    if proj.is_standalone {
+        return ApiResponse::ok_json(&json!({ "classifiers": [] }));
     }
     let loaded = load_project_classifiers(Path::new(&proj.dir));
     ApiResponse::ok_json(&json!({ "classifiers": loaded }))
@@ -474,44 +480,28 @@ fn handle_slide_histograms(state: &AppState, slide: &OpenedSlide, query: &str) -
         .collect();
 
     let nc = ov.size_c as usize;
-
-    // Fast path (~0.05 ms instead of 50-258 ms): derive 256-bin histograms and quantiles directly
-    // from the precomputed 1024-bin `ov.stats` already cached in `.qpprev`/`.qpov`!
-    if ov.stats.len() >= nc && ov.stats.iter().take(nc).all(|s| !s.counts.is_empty()) {
-        let channels: Vec<Value> = (0..nc)
-            .map(|c| {
-                let st = &ov.stats[c];
-                let (min, max, p01, p99, p999, mean, bins) =
-                    rebin_stats_to_256(st.min, st.max, &st.counts);
-                let name = ch_names
-                    .get(c)
-                    .cloned()
-                    .unwrap_or_else(|| format!("Channel {}", c + 1));
-                json!({
-                    "index": c,
-                    "name": name,
-                    "min": min,
-                    "max": max,
-                    "p01": p01,
-                    "p99": p99,
-                    "p999": p999,
-                    "mean": mean,
-                    "bins": bins,
-                })
-            })
-            .collect();
-        return ApiResponse::ok_json(&json!({ "channels": channels }));
-    }
-
     let bps = ov.bytes_per_sample as usize;
     let plane_bytes = (ov.width as usize) * (ov.height as usize) * bps;
     let ptype = ov.pixel_type_code;
 
+    // Fast path (~0.05 ms instead of 50-258 ms): derive 256-bin histograms and quantiles directly
+    // from precomputed 1024-bin `ov.stats` whenever a channel has valid non-empty bins and
+    // `min < max`. Constant or empty channels fall back to the exact pixel scan so `min = max = mean = v`.
     let channels: Vec<Value> = (0..nc)
         .into_par_iter()
         .map(|c| {
-            let slice = &ov.planes[c * plane_bytes..(c + 1) * plane_bytes];
-            let (min, max, p01, p99, p999, mean, bins) = compute_256_hist_and_percentiles(slice, ptype);
+            let fast_stats = ov.stats.get(c).filter(|st| {
+                st.min.is_finite()
+                    && st.max.is_finite()
+                    && st.min < st.max
+                    && st.counts.iter().copied().sum::<u64>() > 0
+            });
+            let (min, max, p01, p99, p999, mean, bins) = if let Some(st) = fast_stats {
+                rebin_stats_to_256(st.min, st.max, &st.counts)
+            } else {
+                let slice = &ov.planes[c * plane_bytes..(c + 1) * plane_bytes];
+                compute_256_hist_and_percentiles(slice, ptype)
+            };
             let name = ch_names
                 .get(c)
                 .cloned()
