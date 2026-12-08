@@ -21,18 +21,22 @@ use std::os::raw::c_char;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, OnceLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::tiff::ChannelStatsJson;
 use crate::{cstr_to_str, string_to_c};
 
 const QPOV_MAGIC: &[u8; 8] = b"QPOV0001";
+const QPTL_MAGIC: &[u8; 8] = b"QPTL0001";
 const DEFAULT_DISK_CAP_BYTES: u64 = 16 * 1024 * 1024 * 1024; // 16 GiB
+const DEFAULT_TILE_DISK_CAP_BYTES: u64 = 8 * 1024 * 1024 * 1024; // 8 GiB
 const DEFAULT_RAM_CAP_FALLBACK_BYTES: usize = 768 * 1024 * 1024; // 768 MiB fallback if RAM detection fails
 const BG_DISK_QUEUE_CAP: usize = 2;
+const BG_TILE_DISK_QUEUE_CAP: usize = 128;
 
 static CACHE_DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
 static WRITE_COUNTER: AtomicU64 = AtomicU64::new(0);
+static TILE_WRITE_COUNTER: AtomicU64 = AtomicU64::new(0);
 static IO_POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
 static BG_IO_POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
 static FG_BUSY: AtomicI32 = AtomicI32::new(0);
@@ -43,25 +47,16 @@ pub fn is_foreground_busy() -> bool {
     FG_BUSY.load(Ordering::Relaxed) != 0
 }
 
+/// Rust helper to signal whether foreground interactive pan/zoom/tile fetches are active.
+#[inline]
+pub fn set_foreground_busy(busy: bool) {
+    FG_BUSY.store(if busy { 1 } else { 0 }, Ordering::Relaxed);
+}
+
 /// Signal from Java whether foreground interactive pan/zoom/rendering is currently active.
 #[unsafe(no_mangle)]
 pub extern "C" fn qupath_set_foreground_busy(busy: i32) {
     FG_BUSY.store(busy, Ordering::Relaxed);
-}
-
-/// Yield briefly between background SMB chunks when foreground interaction is active so
-/// foreground pan/zoom reads get immediate SMB priority. Never holds any lock and caps total
-/// wait at `max_yield_ms` so background work cannot starve indefinitely.
-pub(crate) fn yield_if_foreground_busy(max_yield_ms: u64) {
-    if !is_foreground_busy() {
-        return;
-    }
-    const STEP_MS: u64 = 20;
-    let mut waited = 0u64;
-    while is_foreground_busy() && waited < max_yield_ms {
-        std::thread::sleep(Duration::from_millis(STEP_MS));
-        waited += STEP_MS;
-    }
 }
 
 struct DiskWriterState {
@@ -183,6 +178,7 @@ pub fn cache_root() -> Option<&'static Path> {
             };
             let _ = fs::create_dir_all(normalize_os_path(&dir.join("overview")));
             let _ = fs::create_dir_all(normalize_os_path(&dir.join("qpdata")));
+            let _ = fs::create_dir_all(normalize_os_path(&dir.join("tiles")));
             Some(dir)
         })
         .as_deref()
@@ -713,6 +709,381 @@ pub fn evict_handle_ram(handle_id: u64) {
 }
 
 /// Return the local NVMe cache path for a `.qpdata` file's `.qprust` sidecar (keyed by path + size + mtime).
+pub fn qprust_cache_path(qpdata_path: &str, file_size: u64, mtime_ms: i64) -> Option<PathBuf> {
+    let root = cache_root()?;
+    let key = hash128_hex(&[
+        qpdata_path.as_bytes(),
+        &file_size.to_le_bytes(),
+        &mtime_ms.to_le_bytes(),
+    ]);
+    Some(root.join("qpdata").join(format!("qp_{key}.qprust")))
+}
+
+// ============================================================================
+// Local NVMe Compressed-Tile Cache (`cache/tiles/`, zstd level 1, 8 GiB LRU)
+// ============================================================================
+
+/// Decoded tile planes loaded from the local NVMe compressed tile cache (`tiles/*.qptl`).
+pub struct DiskTileData {
+    pub width: u32,
+    pub height: u32,
+    pub pixel_type_code: u32,
+    pub bytes_per_sample: u32,
+    pub size_c: u32,
+    pub channels: HashMap<u32, Vec<u8>>,
+}
+
+struct TileWriteJob {
+    path: PathBuf,
+    width: u32,
+    height: u32,
+    pixel_type_code: u32,
+    bytes_per_sample: u32,
+    size_c: u32,
+    channels: Vec<(u32, Arc<Vec<u8>>)>,
+}
+
+struct TileDiskWriterState {
+    tx: mpsc::SyncSender<TileWriteJob>,
+    pending: Arc<Mutex<HashSet<PathBuf>>>,
+}
+
+static BG_TILE_DISK_WRITER: OnceLock<TileDiskWriterState> = OnceLock::new();
+
+fn tile_disk_cap_bytes() -> u64 {
+    std::env::var("QUPATH_RUST_TILE_CACHE_MAX_GB")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|&gb| gb > 0)
+        .map(|gb| gb * 1024 * 1024 * 1024)
+        .unwrap_or(DEFAULT_TILE_DISK_CAP_BYTES)
+}
+
+/// Deterministic local NVMe tile cache path inside `root/tiles/` keyed by
+/// `(file_identity_hash, level, tx, ty, z, t)`.
+pub fn tile_cache_path_in(
+    root: &Path,
+    file_identity_hash: &str,
+    level: u32,
+    tx: u32,
+    ty: u32,
+    z: u32,
+    t: u32,
+) -> PathBuf {
+    let key = hash128_hex(&[
+        file_identity_hash.as_bytes(),
+        &level.to_le_bytes(),
+        &tx.to_le_bytes(),
+        &ty.to_le_bytes(),
+        &z.to_le_bytes(),
+        &t.to_le_bytes(),
+    ]);
+    root.join("tiles").join(format!("tl_{key}.qptl"))
+}
+
+/// Local NVMe tile cache path under `cache_root()/tiles/`.
+pub fn tile_cache_path(
+    file_identity_hash: &str,
+    level: u32,
+    tx: u32,
+    ty: u32,
+    z: u32,
+    t: u32,
+) -> Option<PathBuf> {
+    let root = cache_root()?;
+    Some(tile_cache_path_in(root, file_identity_hash, level, tx, ty, z, t))
+}
+
+/// Load a compressed tile from local NVMe (`tiles/tl_<hash>.qptl`).
+/// If `requested_channels` is non-empty, only decompresses those channels that are present in the file.
+/// If `requested_channels` is empty, decompresses all channels stored in the file.
+pub fn load_tile_disk(path: &Path, requested_channels: &[u32]) -> Option<DiskTileData> {
+    let os_path = normalize_os_path(path);
+    let data = fs::read(&os_path).ok()?;
+    if data.len() < 32 || &data[0..8] != QPTL_MAGIC {
+        return None;
+    }
+    let u32_at = |off: usize| -> u32 {
+        u32::from_le_bytes([data[off], data[off + 1], data[off + 2], data[off + 3]])
+    };
+    let width = u32_at(8);
+    let height = u32_at(12);
+    let pixel_type_code = u32_at(16);
+    let bytes_per_sample = u32_at(20);
+    let size_c = u32_at(24);
+    let n_present = u32_at(28) as usize;
+
+    let plane_bytes = (width as usize)
+        .checked_mul(height as usize)?
+        .checked_mul(bytes_per_sample as usize)?;
+    if plane_bytes == 0 || size_c == 0 || n_present > size_c as usize {
+        return None;
+    }
+
+    let mut pos = 32usize;
+    let mut to_decode: Vec<(u32, &[u8])> = Vec::with_capacity(n_present);
+    for _ in 0..n_present {
+        if pos + 8 > data.len() {
+            return None;
+        }
+        let ch = u32_at(pos);
+        let clen = u32_at(pos + 4) as usize;
+        pos += 8;
+        if pos + clen > data.len() {
+            return None;
+        }
+        if requested_channels.is_empty() || requested_channels.contains(&ch) {
+            to_decode.push((ch, &data[pos..pos + clen]));
+        }
+        pos += clen;
+    }
+
+    let mut channels = HashMap::with_capacity(to_decode.len());
+    if to_decode.len() >= 4 {
+        let decoded: Result<Vec<(u32, Vec<u8>)>, ()> = to_decode
+            .par_iter()
+            .map(|&(ch, comp)| {
+                let dec = zstd::bulk::decompress(comp, plane_bytes + 64).map_err(|_| ())?;
+                if dec.len() != plane_bytes {
+                    return Err(());
+                }
+                Ok((ch, dec))
+            })
+            .collect();
+        for (ch, buf) in decoded.ok()? {
+            channels.insert(ch, buf);
+        }
+    } else {
+        for (ch, comp) in to_decode {
+            let dec = zstd::bulk::decompress(comp, plane_bytes + 64).ok()?;
+            if dec.len() != plane_bytes {
+                return None;
+            }
+            channels.insert(ch, dec);
+        }
+    }
+
+    Some(DiskTileData {
+        width,
+        height,
+        pixel_type_code,
+        bytes_per_sample,
+        size_c,
+        channels,
+    })
+}
+
+/// Synchronously compress (zstd level 1) and atomically persist a tile to local NVMe.
+/// If a file already exists with additional channels (same dims/type), merges existing compressed
+/// channel blobs so incremental channel fetches never lose previously cached channels.
+pub fn save_tile_disk_sync(
+    path: &Path,
+    width: u32,
+    height: u32,
+    pixel_type_code: u32,
+    bytes_per_sample: u32,
+    size_c: u32,
+    channels: &[(u32, Arc<Vec<u8>>)],
+) -> std::io::Result<()> {
+    let Some(plane_bytes) = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|v| v.checked_mul(bytes_per_sample as usize))
+    else {
+        return Ok(());
+    };
+    if plane_bytes == 0 || size_c == 0 || channels.is_empty() {
+        return Ok(());
+    }
+
+    // Preserve any previously cached channels in an existing tile file without re-compressing them
+    let mut comp_map: HashMap<u32, Vec<u8>> = HashMap::new();
+    let dst_os = normalize_os_path(path);
+    if let Ok(existing) = fs::read(&dst_os) {
+        if existing.len() >= 32 && &existing[0..8] == QPTL_MAGIC {
+            let u32_at = |off: usize| -> u32 {
+                u32::from_le_bytes([
+                    existing[off],
+                    existing[off + 1],
+                    existing[off + 2],
+                    existing[off + 3],
+                ])
+            };
+            if u32_at(8) == width
+                && u32_at(12) == height
+                && u32_at(16) == pixel_type_code
+                && u32_at(20) == bytes_per_sample
+                && u32_at(24) == size_c
+            {
+                let n_present = u32_at(28) as usize;
+                let mut pos = 32usize;
+                for _ in 0..n_present {
+                    if pos + 8 > existing.len() {
+                        break;
+                    }
+                    let ch = u32_at(pos);
+                    let clen = u32_at(pos + 4) as usize;
+                    pos += 8;
+                    if pos + clen > existing.len() {
+                        break;
+                    }
+                    comp_map.insert(ch, existing[pos..pos + clen].to_vec());
+                    pos += clen;
+                }
+            }
+        }
+    }
+
+    let mut any_new = false;
+    for (ch, plane) in channels {
+        if *ch >= size_c || plane.len() != plane_bytes {
+            continue;
+        }
+        if !comp_map.contains_key(ch) {
+            let comp = zstd::bulk::compress(plane, 1).map_err(std::io::Error::other)?;
+            comp_map.insert(*ch, comp);
+            any_new = true;
+        }
+    }
+    if !any_new && dst_os.exists() {
+        return Ok(());
+    }
+
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(normalize_os_path(parent))?;
+    }
+
+    let mut entries: Vec<(u32, Vec<u8>)> = comp_map.into_iter().collect();
+    entries.sort_by_key(|(ch, _)| *ch);
+
+    let pid = std::process::id();
+    let uniq = TILE_WRITE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("qptl.{pid}.{uniq}.tmp"));
+    let tmp_os = normalize_os_path(&tmp);
+    {
+        let mut f = fs::File::create(&tmp_os)?;
+        f.write_all(QPTL_MAGIC)?;
+        f.write_all(&width.to_le_bytes())?;
+        f.write_all(&height.to_le_bytes())?;
+        f.write_all(&pixel_type_code.to_le_bytes())?;
+        f.write_all(&bytes_per_sample.to_le_bytes())?;
+        f.write_all(&size_c.to_le_bytes())?;
+        f.write_all(&(entries.len() as u32).to_le_bytes())?;
+        for (ch, blob) in &entries {
+            f.write_all(&ch.to_le_bytes())?;
+            f.write_all(&(blob.len() as u32).to_le_bytes())?;
+            f.write_all(blob)?;
+        }
+        f.flush()?;
+    }
+    let _ = fs::rename(&tmp_os, &dst_os).or_else(|_| {
+        let _ = fs::remove_file(&tmp_os);
+        Ok::<(), std::io::Error>(())
+    });
+    Ok(())
+}
+
+fn bg_tile_disk_writer() -> &'static TileDiskWriterState {
+    BG_TILE_DISK_WRITER.get_or_init(|| {
+        let (tx, rx) = mpsc::sync_channel::<TileWriteJob>(BG_TILE_DISK_QUEUE_CAP);
+        let pending = Arc::new(Mutex::new(HashSet::<PathBuf>::new()));
+        let pending_worker = Arc::clone(&pending);
+        let _ = std::thread::Builder::new()
+            .name("qupath-tile-cache-writer".into())
+            .spawn(move || {
+                while let Ok(job) = rx.recv() {
+                    let _ = save_tile_disk_sync(
+                        &job.path,
+                        job.width,
+                        job.height,
+                        job.pixel_type_code,
+                        job.bytes_per_sample,
+                        job.size_c,
+                        &job.channels,
+                    );
+                    let n = TILE_WRITE_COUNTER.fetch_add(1, Ordering::Relaxed);
+                    if n % 128 == 127 {
+                        maybe_prune_tile_disk_cache();
+                    }
+                    pending_worker.lock().remove(&job.path);
+                }
+            });
+        TileDiskWriterState { tx, pending }
+    })
+}
+
+/// Asynchronously compress (zstd level 1) and persist decoded tile planes to local NVMe `cache/tiles/`.
+#[allow(clippy::too_many_arguments)]
+pub fn save_tile_disk_async(
+    path: PathBuf,
+    width: u32,
+    height: u32,
+    pixel_type_code: u32,
+    bytes_per_sample: u32,
+    size_c: u32,
+    channels: Vec<(u32, Arc<Vec<u8>>)>,
+) {
+    if channels.is_empty() {
+        return;
+    }
+    let state = bg_tile_disk_writer();
+    {
+        let mut pend = state.pending.lock();
+        if !pend.insert(path.clone()) {
+            return;
+        }
+    }
+    let job = TileWriteJob {
+        path: path.clone(),
+        width,
+        height,
+        pixel_type_code,
+        bytes_per_sample,
+        size_c,
+        channels,
+    };
+    if state.tx.try_send(job).is_err() {
+        state.pending.lock().remove(&path);
+    }
+}
+
+fn maybe_prune_tile_disk_cache() {
+    let Some(root) = cache_root() else { return };
+    prune_tile_disk_cache_in_dir(root, tile_disk_cap_bytes());
+}
+
+/// Prune `root/tiles/` LRU-first (by mtime) down to 80% of `cap` bytes.
+pub fn prune_tile_disk_cache_in_dir(root: &Path, cap: u64) {
+    let target = (cap as f64 * 0.80) as u64;
+    let dir = normalize_os_path(&root.join("tiles"));
+    let Ok(rd) = fs::read_dir(&dir) else { return };
+    let mut entries: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
+    let mut total: u64 = 0;
+    for ent in rd.flatten() {
+        let p = ent.path();
+        let Ok(m) = ent.metadata() else { continue };
+        if !m.is_file() {
+            continue;
+        }
+        let sz = m.len();
+        let mt = m.modified().unwrap_or(UNIX_EPOCH);
+        total = total.saturating_add(sz);
+        entries.push((p, sz, mt));
+    }
+    if total <= cap {
+        return;
+    }
+    entries.sort_by_key(|e| e.2); // oldest first
+    for (p, sz, _) in entries {
+        if total <= target {
+            break;
+        }
+        if fs::remove_file(normalize_os_path(&p)).is_ok() {
+            total = total.saturating_sub(sz);
+        }
+    }
+}
+
+/// Return the local NVMe cache path for a `.qpdata` file's `.qprust` sidecar (keyed by path + size + mtime).
 /// Returns null if local cache is disabled. Caller frees string with `qupath_free_string`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn qupath_cache_qprust_path(
@@ -723,15 +1094,9 @@ pub unsafe extern "C" fn qupath_cache_qprust_path(
     let Some(path_str) = (unsafe { cstr_to_str(qpdata_path) }) else {
         return std::ptr::null_mut();
     };
-    let Some(root) = cache_root() else {
+    let Some(dest) = qprust_cache_path(path_str, file_size, mtime_ms) else {
         return std::ptr::null_mut();
     };
-    let key = hash128_hex(&[
-        path_str.as_bytes(),
-        &file_size.to_le_bytes(),
-        &mtime_ms.to_le_bytes(),
-    ]);
-    let dest = root.join("qpdata").join(format!("qp_{key}.qprust"));
     string_to_c(dest.to_string_lossy().into_owned())
 }
 
@@ -859,6 +1224,30 @@ mod tests {
         assert!(!dead_path.exists(), "unopened .qprust should be pruned when over cap");
 
         crate::qpdata::qupath_store_close(h);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn tile_disk_cache_roundtrip_channel_merge_and_lru_prune() {
+        let root = std::env::temp_dir().join(format!("qupath_tile_cache_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let p = tile_cache_path_in(&root, "deadbeef1234", 1, 4, 3, 0, 0);
+
+        let ch0 = Arc::new(vec![11u8; 64 * 64 * 4]);
+        let ch2 = Arc::new(vec![22u8; 64 * 64 * 4]);
+        save_tile_disk_sync(&p, 64, 64, 6, 4, 10, &[(0, Arc::clone(&ch0))]).unwrap();
+        // Incremental merge of channel 2 must preserve channel 0
+        save_tile_disk_sync(&p, 64, 64, 6, 4, 10, &[(2, Arc::clone(&ch2))]).unwrap();
+
+        let loaded = load_tile_disk(&p, &[0, 2]).expect("disk tile loaded");
+        assert_eq!(loaded.width, 64);
+        assert_eq!(loaded.height, 64);
+        assert_eq!(loaded.channels.get(&0).map(Vec::as_slice), Some(ch0.as_slice()));
+        assert_eq!(loaded.channels.get(&2).map(Vec::as_slice), Some(ch2.as_slice()));
+
+        // Tiny cap prunes tile cache cleanly
+        prune_tile_disk_cache_in_dir(&root, 1);
+        assert!(!p.exists(), "tile file should be pruned when over cap");
         let _ = fs::remove_dir_all(&root);
     }
 }

@@ -67,6 +67,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.Collectors;
@@ -1641,11 +1643,11 @@ public final class PathObjectHierarchy implements Serializable {
 		}
 	}
 
-	private synchronized void resetNeighborsForClass(Class<? extends PathObject> cls) {
+	private void resetNeighborsForClass(Class<? extends PathObject> cls) {
 		subdivisionManager.clear();
 	}
 
-	private synchronized void resetNeighbors() {
+	private void resetNeighbors() {
 		subdivisionManager.clear();
 	}
 
@@ -1659,7 +1661,7 @@ public final class PathObjectHierarchy implements Serializable {
 	 * @return
 	 * @since v0.6.0
 	 */
-	public synchronized List<PathObject> findAllNeighbors(PathObject pathObject) {
+	public List<PathObject> findAllNeighbors(PathObject pathObject) {
 		var subdivision = getSubdivision(pathObject);
 		return subdivision == null ? Collections.emptyList() : subdivision.getNeighbors(pathObject);
 	}
@@ -1674,7 +1676,7 @@ public final class PathObjectHierarchy implements Serializable {
 	 * @return
 	 * @since v0.6.0
 	 */
-	public synchronized PathObject findNearestNeighbor(PathObject pathObject) {
+	public PathObject findNearestNeighbor(PathObject pathObject) {
 		var subdivision = getSubdivision(pathObject);
 		return subdivision == null ? null : subdivision.getNearestNeighbor(pathObject);
 	}
@@ -1690,7 +1692,7 @@ public final class PathObjectHierarchy implements Serializable {
 	 * @return
 	 * @since v0.6.0
 	 */
-	public synchronized DelaunayTools.Subdivision getSubdivision(PathObject pathObject) {
+	public DelaunayTools.Subdivision getSubdivision(PathObject pathObject) {
 		return subdivisionManager.getSubdivision(pathObject);
 	}
 
@@ -1703,8 +1705,18 @@ public final class PathObjectHierarchy implements Serializable {
 	 * @return
 	 * @since v0.6.0
 	 */
-	public synchronized DelaunayTools.Subdivision getDetectionSubdivision(ImagePlane plane) {
+	public DelaunayTools.Subdivision getDetectionSubdivision(ImagePlane plane) {
 		return subdivisionManager.getSubdivision(PathDetectionObject.class, plane);
+	}
+
+	/**
+	 * Get a cached subdivision containing detections if already computed, or {@code null} immediately
+	 * without blocking or triggering computation or lazy materialization.
+	 * @param plane
+	 * @return cached subdivision or {@code null} if not yet available
+	 */
+	public DelaunayTools.Subdivision getCachedDetectionSubdivision(ImagePlane plane) {
+		return subdivisionManager.getCachedSubdivision(PathDetectionObject.class, plane);
 	}
 
 	/**
@@ -1715,8 +1727,18 @@ public final class PathObjectHierarchy implements Serializable {
 	 * @return
 	 * @since v0.6.0
 	 */
-	public synchronized DelaunayTools.Subdivision getCellSubdivision(ImagePlane plane) {
+	public DelaunayTools.Subdivision getCellSubdivision(ImagePlane plane) {
 		return subdivisionManager.getSubdivision(PathCellObject.class, plane);
+	}
+
+	/**
+	 * Get a cached subdivision containing cell objects if already computed, or {@code null} immediately
+	 * without blocking or triggering computation or lazy materialization.
+	 * @param plane
+	 * @return cached subdivision or {@code null} if not yet available
+	 */
+	public DelaunayTools.Subdivision getCachedCellSubdivision(ImagePlane plane) {
+		return subdivisionManager.getCachedSubdivision(PathCellObject.class, plane);
 	}
 
 	/**
@@ -1727,7 +1749,7 @@ public final class PathObjectHierarchy implements Serializable {
 	 * @return
 	 * @since v0.6.0
 	 */
-	public synchronized DelaunayTools.Subdivision getAnnotationSubdivision(ImagePlane plane) {
+	public DelaunayTools.Subdivision getAnnotationSubdivision(ImagePlane plane) {
 		return subdivisionManager.getSubdivision(PathAnnotationObject.class, plane);
 	}
 
@@ -1744,23 +1766,74 @@ public final class PathObjectHierarchy implements Serializable {
 		return "Hierarchy: " + nObjects() + " objects";
 	}
 
+	private record SubdivisionKey(Class<? extends PathObject> cls, ImagePlane plane) {}
+
 	private class SubdivisionManager {
 
 		private static final DelaunayTools.Subdivision EMPTY = DelaunayTools.createFromCentroids(Collections.emptyList(), true);
 
-		private static final Map<Class<? extends PathObject>,
-				Map<ImagePlane, DelaunayTools.Subdivision>> subdivisionMap = new ConcurrentHashMap<>();
+		// Per-hierarchy instance map (never static) using single-flight CompletableFutures so
+		// expensive Delaunay computations never hold PathObjectHierarchy's monitor or a CHM bin lock.
+		private final ConcurrentHashMap<SubdivisionKey, CompletableFuture<DelaunayTools.Subdivision>> subdivisionMap = new ConcurrentHashMap<>();
 
-		synchronized DelaunayTools.Subdivision getSubdivision(PathObject pathObject) {
+		DelaunayTools.Subdivision getSubdivision(PathObject pathObject) {
 			if (pathObject == null || !pathObject.hasROI()) {
 				return EMPTY;
 			}
 			return getSubdivision(pathObject.getClass(), pathObject.getROI().getImagePlane());
 		}
 
-		synchronized DelaunayTools.Subdivision getSubdivision(Class<? extends PathObject> cls, ImagePlane plane) {
-			var map = subdivisionMap.computeIfAbsent(cls, k -> new ConcurrentHashMap<>());
-			return map.computeIfAbsent(plane, k -> computeSubdivision(cls, plane));
+		DelaunayTools.Subdivision getCachedSubdivision(Class<? extends PathObject> cls, ImagePlane plane) {
+			if (cls == null || plane == null) {
+				return null;
+			}
+			CompletableFuture<DelaunayTools.Subdivision> future = subdivisionMap.get(new SubdivisionKey(cls, plane));
+			if (future == null || !future.isDone() || future.isCompletedExceptionally() || future.isCancelled()) {
+				return null;
+			}
+			return future.getNow(null);
+		}
+
+		DelaunayTools.Subdivision getSubdivision(Class<? extends PathObject> cls, ImagePlane plane) {
+			if (cls == null || plane == null) {
+				return EMPTY;
+			}
+			SubdivisionKey key = new SubdivisionKey(cls, plane);
+			CompletableFuture<DelaunayTools.Subdivision> existing = subdivisionMap.get(key);
+			if (existing != null) {
+				return awaitFuture(existing);
+			}
+			CompletableFuture<DelaunayTools.Subdivision> created = new CompletableFuture<>();
+			CompletableFuture<DelaunayTools.Subdivision> prev = subdivisionMap.putIfAbsent(key, created);
+			if (prev != null) {
+				return awaitFuture(prev);
+			}
+			try {
+				DelaunayTools.Subdivision computed = computeSubdivision(cls, plane);
+				created.complete(computed);
+				return computed;
+			} catch (Throwable t) {
+				subdivisionMap.remove(key, created);
+				created.completeExceptionally(t);
+				if (t instanceof RuntimeException re)
+					throw re;
+				if (t instanceof Error err)
+					throw err;
+				throw new RuntimeException(t);
+			}
+		}
+
+		private DelaunayTools.Subdivision awaitFuture(CompletableFuture<DelaunayTools.Subdivision> future) {
+			try {
+				return future.join();
+			} catch (CompletionException e) {
+				Throwable cause = e.getCause();
+				if (cause instanceof RuntimeException re)
+					throw re;
+				if (cause instanceof Error err)
+					throw err;
+				throw e;
+			}
 		}
 
 		private DelaunayTools.Subdivision computeSubdivision(Class<? extends PathObject> cls, ImagePlane plane) {
@@ -1771,12 +1844,14 @@ public final class PathObjectHierarchy implements Serializable {
 			return DelaunayTools.createFromCentroids(pathObjects, true);
 		}
 
-		private synchronized void clear() {
+		private void clear() {
 			subdivisionMap.clear();
 		}
 
-		private synchronized void clearClass(Class<? extends PathObject> cls) {
-			subdivisionMap.getOrDefault(cls, Collections.emptyMap()).clear();
+		private void clearClass(Class<? extends PathObject> cls) {
+			if (cls != null) {
+				subdivisionMap.keySet().removeIf(k -> cls.equals(k.cls()));
+			}
 		}
 
 	}

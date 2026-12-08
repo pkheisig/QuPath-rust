@@ -1851,9 +1851,6 @@ impl TiffHandle {
         };
         pool.install(|| {
             let read_one = |chunk: &CoalescedChunk| -> Result<Vec<u8>, String> {
-                if background {
-                    crate::cache::yield_if_foreground_busy(500);
-                }
                 let mut buf = vec![0u8; (chunk.end_off - chunk.start_off) as usize];
                 self.reader
                     .read_at_exact(chunk.start_off, &mut buf)
@@ -3072,6 +3069,363 @@ impl TiffHandle {
             .collect();
         Ok(stats)
     }
+
+    #[inline]
+    pub fn meta(&self) -> &TiffMetaJson {
+        &self.meta
+    }
+
+    #[inline]
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    #[inline]
+    pub fn file_len(&self) -> u64 {
+        self.file_len
+    }
+
+    #[inline]
+    pub fn mtime_nanos(&self) -> u128 {
+        self.mtime_nanos
+    }
+
+    #[inline]
+    pub fn series(&self) -> usize {
+        self.series
+    }
+
+    /// 128-bit identity hash of `(path, file_len, mtime_nanos, series)` for local NVMe caches.
+    pub fn file_identity_hash(&self) -> String {
+        crate::cache::hash128_hex(&[
+            self.path.as_bytes(),
+            &self.file_len.to_le_bytes(),
+            &self.mtime_nanos.to_le_bytes(),
+            &(self.series as u64).to_le_bytes(),
+        ])
+    }
+
+    #[inline]
+    pub fn level_count(&self) -> usize {
+        self.levels.len()
+    }
+
+    /// Return `(tiles_x, tiles_y)` grid dimensions for pyramid `level`.
+    pub fn tiles_grid(&self, level: usize) -> Option<(u32, u32)> {
+        let lvl = self.levels.get(level)?;
+        let tw = lvl.meta.tile_width.max(1);
+        let th = lvl.meta.tile_height.max(1);
+        Some((lvl.meta.width.div_ceil(tw), lvl.meta.height.div_ceil(th)))
+    }
+
+    /// Read a single pyramid tile `(level, tx, ty, z, t)` for `channels` as contiguous planar native bytes.
+    ///
+    /// Cache hierarchy:
+    /// 1. `OVERVIEW_RAM` (when `level == self.preferred_overview_level()` and overview fits in cache)
+    /// 2. `TILE_RAM` off-heap LRU
+    /// 3. Local NVMe compressed tile cache (`cache/tiles/`, zstd level 1)
+    /// 4. TIFF reader on `io_pool()` (or `bg_io_pool()` when `background == true`), followed by
+    ///    merging into `TILE_RAM` and enqueueing an async zstd level-1 write to `cache/tiles/`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn read_raw_tile(
+        &self,
+        handle_id: u64,
+        level: usize,
+        tx: u32,
+        ty: u32,
+        z: u32,
+        t: u32,
+        channels: &[u32],
+        background: bool,
+    ) -> Result<RawTileResult, String> {
+        crate::init_rayon_once();
+        let lvl = self
+            .levels
+            .get(level)
+            .ok_or_else(|| format!("Invalid pyramid level {level}"))?;
+        if z >= self.meta.size_z || t >= self.meta.size_t {
+            return Err(format!("z={z}/t={t} out of range"));
+        }
+        if channels.is_empty() {
+            return Err("channels list must not be empty".into());
+        }
+        for &c in channels {
+            if c >= self.meta.size_c {
+                return Err(format!("channel index {c} out of bounds ({})", self.meta.size_c));
+            }
+        }
+        let tw = lvl.meta.tile_width.max(1);
+        let th = lvl.meta.tile_height.max(1);
+        let tile_x0 = tx.saturating_mul(tw);
+        let tile_y0 = ty.saturating_mul(th);
+        if tile_x0 >= lvl.meta.width || tile_y0 >= lvl.meta.height {
+            return Err(format!("tile ({tx},{ty}) out of bounds for level {level}"));
+        }
+        let actual_w = lvl.meta.width.saturating_sub(tile_x0).min(tw);
+        let actual_h = lvl.meta.height.saturating_sub(tile_y0).min(th);
+        let bps = self.meta.bytes_per_sample as usize;
+        let plane_bytes = (actual_w as usize) * (actual_h as usize) * bps;
+
+        // 1. Overview RAM fast path when level == preferred_overview_level()
+        let ov_lvl = self.preferred_overview_level();
+        if level == ov_lvl {
+            let ov_res = if background {
+                self.get_or_load_overview_bg(handle_id, z, t)
+            } else {
+                self.get_or_load_overview(handle_id, z, t)
+            };
+            if let Ok(ov) = ov_res {
+                if ov.width == lvl.meta.width && ov.height == lvl.meta.height {
+                    let ov_plane_bytes = (ov.width as usize) * (ov.height as usize) * bps;
+                    let src_stride = (ov.width as usize) * bps;
+                    let dst_stride = (actual_w as usize) * bps;
+                    let mut planes = Vec::with_capacity(channels.len());
+                    for &c in channels {
+                        let src_plane = &ov.planes[(c as usize) * ov_plane_bytes..(c as usize + 1) * ov_plane_bytes];
+                        if tile_x0 == 0 && tile_y0 == 0 && actual_w == ov.width && actual_h == ov.height {
+                            planes.push(src_plane.to_vec());
+                        } else {
+                            let mut dst = vec![0u8; plane_bytes];
+                            for row in 0..actual_h as usize {
+                                let s_off = ((tile_y0 as usize) + row) * src_stride + (tile_x0 as usize) * bps;
+                                let d_off = row * dst_stride;
+                                dst[d_off..d_off + dst_stride].copy_from_slice(&src_plane[s_off..s_off + dst_stride]);
+                            }
+                            planes.push(dst);
+                        }
+                    }
+                    return Ok(RawTileResult {
+                        width: actual_w,
+                        height: actual_h,
+                        pixel_type_code: self.meta.pixel_type_code,
+                        bytes_per_sample: self.meta.bytes_per_sample,
+                        is_rgb: self.meta.is_rgb,
+                        planes,
+                        cache_source: TileCacheSource::OverviewRam,
+                    });
+                }
+            }
+        }
+
+        // Deduplicate requested channels
+        let mut unique_ch: Vec<u32> = Vec::with_capacity(channels.len());
+        for &c in channels {
+            if !unique_ch.contains(&c) {
+                unique_ch.push(c);
+            }
+        }
+
+        let key = TileCacheKey {
+            handle_id,
+            level: level as u32,
+            tx,
+            ty,
+            z,
+            t,
+        };
+
+        // Helper to extract exact (actual_w x actual_h) bytes from a cached plane of dimensions (cw x ch)
+        let crop_plane = |src: &[u8], cw: u32, ch: u32| -> Vec<u8> {
+            if cw == actual_w && ch == actual_h && src.len() == plane_bytes {
+                return src.to_vec();
+            }
+            let src_stride = (cw as usize) * bps;
+            let dst_stride = (actual_w as usize) * bps;
+            let mut dst = vec![0u8; plane_bytes];
+            for row in 0..actual_h as usize {
+                let s_off = row * src_stride;
+                let d_off = row * dst_stride;
+                if s_off + dst_stride <= src.len() {
+                    dst[d_off..d_off + dst_stride].copy_from_slice(&src[s_off..s_off + dst_stride]);
+                }
+            }
+            dst
+        };
+
+        // 2. Check TILE_RAM
+        let mut found: HashMap<u32, Vec<u8>> = HashMap::with_capacity(unique_ch.len());
+        let mut missing: Vec<u32> = Vec::new();
+        if let Some(tile) = get_tile_ram(key) {
+            if tile.width >= actual_w
+                && tile.height >= actual_h
+                && tile.pixel_type_code == self.meta.pixel_type_code
+            {
+                for &c in &unique_ch {
+                    if let Some(ref arc_plane) = tile.channels.get(c as usize).and_then(|o| o.as_ref()) {
+                        found.insert(c, crop_plane(arc_plane, tile.width, tile.height));
+                    } else {
+                        missing.push(c);
+                    }
+                }
+            } else {
+                missing.extend_from_slice(&unique_ch);
+            }
+        } else {
+            missing.extend_from_slice(&unique_ch);
+        }
+
+        if missing.is_empty() {
+            let planes = channels.iter().map(|c| found[c].clone()).collect();
+            return Ok(RawTileResult {
+                width: actual_w,
+                height: actual_h,
+                pixel_type_code: self.meta.pixel_type_code,
+                bytes_per_sample: self.meta.bytes_per_sample,
+                is_rgb: self.meta.is_rgb,
+                planes,
+                cache_source: TileCacheSource::TileRam,
+            });
+        }
+
+        // 3. Check local NVMe compressed tile cache (`cache/tiles/`) BEFORE hitting SMB
+        let file_id = self.file_identity_hash();
+        let disk_path = crate::cache::tile_cache_path(&file_id, level as u32, tx, ty, z, t);
+        let mut still_missing = Vec::new();
+        let mut disk_loaded_for_ram: Vec<(u32, Arc<Vec<u8>>)> = Vec::new();
+        if let Some(ref dp) = disk_path {
+            if let Some(mut disk_tile) = crate::cache::load_tile_disk(dp, &missing) {
+                if disk_tile.width == actual_w
+                    && disk_tile.height == actual_h
+                    && disk_tile.pixel_type_code == self.meta.pixel_type_code
+                {
+                    for &c in &missing {
+                        if let Some(plane) = disk_tile.channels.remove(&c) {
+                            let arc = Arc::new(plane);
+                            found.insert(c, (*arc).clone());
+                            disk_loaded_for_ram.push((c, arc));
+                        } else {
+                            still_missing.push(c);
+                        }
+                    }
+                } else {
+                    still_missing.extend_from_slice(&missing);
+                }
+            } else {
+                still_missing.extend_from_slice(&missing);
+            }
+        } else {
+            still_missing.extend_from_slice(&missing);
+        }
+
+        if !disk_loaded_for_ram.is_empty() {
+            merge_tile_ram(
+                key,
+                actual_w,
+                actual_h,
+                self.meta.pixel_type_code,
+                self.meta.size_c,
+                disk_loaded_for_ram,
+            );
+        }
+
+        if still_missing.is_empty() {
+            let planes = channels.iter().map(|c| found[c].clone()).collect();
+            return Ok(RawTileResult {
+                width: actual_w,
+                height: actual_h,
+                pixel_type_code: self.meta.pixel_type_code,
+                bytes_per_sample: self.meta.bytes_per_sample,
+                is_rgb: self.meta.is_rgb,
+                planes,
+                cache_source: TileCacheSource::DiskTileCache,
+            });
+        }
+
+        // 4. Read remaining missing channels from TIFF / SMB via io_pool (or bg_io_pool)
+        let mut buf = vec![0u8; plane_bytes * still_missing.len()];
+        self.read_level_region_inner(
+            level,
+            tile_x0,
+            tile_y0,
+            actual_w,
+            actual_h,
+            z,
+            t,
+            &still_missing,
+            &mut buf,
+            background,
+        )?;
+
+        let mut new_ram_planes: Vec<(u32, Arc<Vec<u8>>)> = Vec::with_capacity(still_missing.len());
+        for (i, &c) in still_missing.iter().enumerate() {
+            let plane = buf[i * plane_bytes..(i + 1) * plane_bytes].to_vec();
+            let arc = Arc::new(plane);
+            found.insert(c, (*arc).clone());
+            new_ram_planes.push((c, arc));
+        }
+
+        let merged = merge_tile_ram(
+            key,
+            actual_w,
+            actual_h,
+            self.meta.pixel_type_code,
+            self.meta.size_c,
+            new_ram_planes.clone(),
+        );
+
+        // Enqueue async zstd level-1 write to local NVMe `cache/tiles/`
+        if let Some(dp) = disk_path {
+            let to_save: Vec<(u32, Arc<Vec<u8>>)> = if merged.width == actual_w && merged.height == actual_h {
+                merged
+                    .channels
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(ci, opt)| opt.as_ref().map(|a| (ci as u32, Arc::clone(a))))
+                    .collect()
+            } else {
+                new_ram_planes
+            };
+            crate::cache::save_tile_disk_async(
+                dp,
+                actual_w,
+                actual_h,
+                self.meta.pixel_type_code,
+                self.meta.bytes_per_sample,
+                self.meta.size_c,
+                to_save,
+            );
+        }
+
+        let planes = channels.iter().map(|c| found[c].clone()).collect();
+        Ok(RawTileResult {
+            width: actual_w,
+            height: actual_h,
+            pixel_type_code: self.meta.pixel_type_code,
+            bytes_per_sample: self.meta.bytes_per_sample,
+            is_rgb: self.meta.is_rgb,
+            planes,
+            cache_source: TileCacheSource::SmbRead,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TileCacheSource {
+    OverviewRam,
+    TileRam,
+    DiskTileCache,
+    SmbRead,
+}
+
+impl TileCacheSource {
+    pub fn as_header_str(self) -> &'static str {
+        match self {
+            TileCacheSource::OverviewRam => "overview-ram",
+            TileCacheSource::TileRam => "tile-ram",
+            TileCacheSource::DiskTileCache => "disk-nvme",
+            TileCacheSource::SmbRead => "smb",
+        }
+    }
+}
+
+pub struct RawTileResult {
+    pub width: u32,
+    pub height: u32,
+    pub pixel_type_code: u32,
+    pub bytes_per_sample: u32,
+    pub is_rgb: bool,
+    pub planes: Vec<Vec<u8>>,
+    pub cache_source: TileCacheSource,
 }
 
 const TLS_SCRATCH_MAX_RETAIN: usize = 4 * 1024 * 1024; // Retain up to 4 MiB per worker thread
@@ -4423,6 +4777,22 @@ fn evict_handle_tile_ram(handle_id: u64) {
         }
     }
     drop(evicted);
+}
+
+/// Allocate a unique handle ID for Rust callers managing `TiffHandle` instances outside the C registry.
+pub fn next_tiff_handle_id() -> u64 {
+    NEXT_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Evict both `TILE_RAM` and `OVERVIEW_RAM` entries for `handle_id`.
+pub fn evict_handle_caches(handle_id: u64) {
+    evict_handle_tile_ram(handle_id);
+    crate::cache::evict_handle_ram(handle_id);
+}
+
+/// Evict only `TILE_RAM` entries for `handle_id` (leaves `OVERVIEW_RAM` and disk cache intact).
+pub fn evict_handle_tile_ram_only(handle_id: u64) {
+    evict_handle_tile_ram(handle_id);
 }
 
 // ============================================================================

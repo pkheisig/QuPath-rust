@@ -28,10 +28,12 @@ package qupath.lib.gui.viewer.overlays;
 import javafx.application.Platform;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import qupath.lib.analysis.DelaunayTools;
 import qupath.lib.awt.common.AwtTools;
 import qupath.lib.color.ColorToolsAwt;
 import qupath.lib.common.ColorTools;
 import qupath.lib.common.GeneralTools;
+import qupath.lib.common.ThreadTools;
 import qupath.lib.geom.Point2;
 import qupath.lib.gui.images.servers.PathHierarchyImageServer;
 import qupath.lib.gui.images.stores.DefaultImageRegionStore;
@@ -46,6 +48,7 @@ import qupath.lib.objects.PathObject;
 import qupath.lib.objects.PathObjectConnections;
 import qupath.lib.objects.PathObjectTools;
 import qupath.lib.objects.hierarchy.PathObjectHierarchy;
+import qupath.lib.regions.ImagePlane;
 import qupath.lib.regions.ImageRegion;
 import qupath.lib.regions.RegionRequest;
 import qupath.lib.roi.EllipseROI;
@@ -68,6 +71,7 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -76,6 +80,10 @@ import java.util.Set;
 import java.util.TreeSet;
 import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 
 
 /**
@@ -105,6 +113,21 @@ public class HierarchyOverlay extends AbstractOverlay {
 
 	// Map of colors to use for displaying names, to avoid generating new color objects too often
 	private final Map<Integer, Color> nameColorMap = new ConcurrentHashMap<>();
+
+	// Deduplicates in-flight asynchronous subdivision builds per (hierarchy, plane) without retaining closed hierarchies
+	private final Map<PathObjectHierarchy, Set<ImagePlane>> pendingSubdivisions =
+			Collections.synchronizedMap(new WeakHashMap<>());
+
+	private static final ExecutorService SUBDIVISION_EXECUTOR = createSubdivisionExecutor();
+
+	private static ExecutorService createSubdivisionExecutor() {
+		ThreadPoolExecutor executor = new ThreadPoolExecutor(
+				1, 2, 30L, TimeUnit.SECONDS,
+				new LinkedBlockingQueue<>(),
+				ThreadTools.createThreadFactory("subdivision-builder-", true));
+		executor.allowCoreThreadTimeOut(true);
+		return executor;
+	}
 
 	/**
 	 * Comparator to determine the order in which detections should be painted.
@@ -394,18 +417,36 @@ public class HierarchyOverlay extends AbstractOverlay {
 					else {
 						// If we have cells, show them
 						// Otherwise, show any detections we have
-						var subdiv = hierarchy.getCellSubdivision(imageRegion.getImagePlane());
-						if (subdiv.isEmpty())
-							subdiv = hierarchy.getDetectionSubdivision(imageRegion.getImagePlane());
+						ImagePlane plane = imageRegion.getImagePlane();
+						DelaunayTools.Subdivision subdiv;
+						if (Platform.isFxApplicationThread()) {
+							// Never block JavaFX Application Thread computing Delaunay subdivisions;
+							// use cached subdivision if ready, else build off-FX and repaint when done.
+							subdiv = hierarchy.getCachedCellSubdivision(plane);
+							if (subdiv == null) {
+								warmSubdivisionAsync(hierarchy, plane, imageData);
+							} else if (subdiv.isEmpty()) {
+								subdiv = hierarchy.getCachedDetectionSubdivision(plane);
+								if (subdiv == null) {
+									warmSubdivisionAsync(hierarchy, plane, imageData);
+								}
+							}
+						} else {
+							subdiv = hierarchy.getCellSubdivision(plane);
+							if (subdiv.isEmpty())
+								subdiv = hierarchy.getDetectionSubdivision(plane);
+						}
 
-						PathObjectPainter.paintConnections(
-								subdiv,
-								hierarchy,
-								g2d,
-								imageData.isFluorescence() ? ColorToolsAwt.TRANSLUCENT_WHITE : ColorToolsAwt.TRANSLUCENT_BLACK,
-								downsampleFactor,
-								imageRegion.getImagePlane()
-						);
+						if (subdiv != null && !subdiv.isEmpty()) {
+							PathObjectPainter.paintConnections(
+									subdiv,
+									hierarchy,
+									g2d,
+									imageData.isFluorescence() ? ColorToolsAwt.TRANSLUCENT_WHITE : ColorToolsAwt.TRANSLUCENT_BLACK,
+									downsampleFactor,
+									plane
+							);
+						}
 					}
 				}
 			} else {
@@ -667,6 +708,47 @@ public class HierarchyOverlay extends AbstractOverlay {
 					exactList);
 		}
 		return exactList;
+	}
+
+	private void warmSubdivisionAsync(
+			final PathObjectHierarchy hierarchy,
+			final ImagePlane plane,
+			final ImageData<BufferedImage> targetImageData) {
+		synchronized (pendingSubdivisions) {
+			Set<ImagePlane> planes = pendingSubdivisions.computeIfAbsent(hierarchy, h -> new HashSet<>());
+			if (!planes.add(plane)) {
+				return;
+			}
+		}
+		SUBDIVISION_EXECUTOR.submit(() -> {
+			try {
+				var subdiv = hierarchy.getCellSubdivision(plane);
+				if (subdiv.isEmpty()) {
+					hierarchy.getDetectionSubdivision(plane);
+				}
+			} catch (Exception e) {
+				logger.warn("Error computing subdivision asynchronously: {}", e.getLocalizedMessage(), e);
+			} finally {
+				synchronized (pendingSubdivisions) {
+					Set<ImagePlane> planes = pendingSubdivisions.get(hierarchy);
+					if (planes != null) {
+						planes.remove(plane);
+						if (planes.isEmpty()) {
+							pendingSubdivisions.remove(hierarchy);
+						}
+					}
+				}
+				Platform.runLater(() -> {
+					if (this.imageData != targetImageData) {
+						return;
+					}
+					clearCachedOverlay();
+					if (regionStore != null && overlayServer != null) {
+						regionStore.notifyTileListeners(overlayServer.getPath(), null);
+					}
+				});
+			}
+		});
 	}
 
 	/**

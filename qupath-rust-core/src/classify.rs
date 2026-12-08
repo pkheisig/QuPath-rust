@@ -276,6 +276,89 @@ where
     (label, best_votes)
 }
 
+/// Safe Rust wrapper around `qupath_classify_rtrees_flat` for direct evaluation over mmap'd
+/// `.qprust` measurement buffers.
+#[allow(clippy::too_many_arguments)]
+pub fn eval_rtrees_flat(
+    meas: &[f32],
+    row_offsets: &[i32],
+    row_counts: &[i32],
+    row_schema_ids: Option<&[i32]>,
+    n_schemas: usize,
+    n_active: usize,
+    col_maps: &[i32],
+    tree_roots: &[i32],
+    node_feat: &[i32],
+    node_thresh: &[f32],
+    node_left: &[i32],
+    node_right: &[i32],
+    node_missing_child: &[i32],
+    node_class_idx: &[i32],
+    node_missing_subst: Option<&[f32]>,
+    class_labels: &[i32],
+) -> Result<Vec<i32>, i32> {
+    crate::init_rayon_once();
+    let n_rows = row_offsets.len();
+    if row_counts.len() != n_rows {
+        return Err(-1);
+    }
+    if let Some(sids) = row_schema_ids {
+        if sids.len() != n_rows {
+            return Err(-1);
+        }
+    }
+    if col_maps.len() < n_schemas.saturating_mul(n_active) {
+        return Err(-2);
+    }
+    let n_nodes = node_feat.len();
+    if node_thresh.len() != n_nodes
+        || node_left.len() != n_nodes
+        || node_right.len() != n_nodes
+        || node_missing_child.len() != n_nodes
+        || node_class_idx.len() != n_nodes
+    {
+        return Err(-2);
+    }
+    if let Some(ms) = node_missing_subst {
+        if ms.len() != n_nodes {
+            return Err(-2);
+        }
+    }
+    let mut out_labels = vec![-1i32; n_rows];
+    let rc = unsafe {
+        qupath_classify_rtrees_flat(
+            n_rows,
+            if meas.is_empty() { std::ptr::null() } else { meas.as_ptr() },
+            meas.len(),
+            row_offsets.as_ptr(),
+            row_counts.as_ptr(),
+            row_schema_ids.map_or(std::ptr::null(), |s| s.as_ptr()),
+            n_schemas,
+            n_active,
+            if col_maps.is_empty() { std::ptr::null() } else { col_maps.as_ptr() },
+            tree_roots.len(),
+            tree_roots.as_ptr(),
+            n_nodes,
+            node_feat.as_ptr(),
+            node_thresh.as_ptr(),
+            node_left.as_ptr(),
+            node_right.as_ptr(),
+            node_missing_child.as_ptr(),
+            node_class_idx.as_ptr(),
+            node_missing_subst.map_or(std::ptr::null(), |s| s.as_ptr()),
+            class_labels.len(),
+            class_labels.as_ptr(),
+            out_labels.as_mut_ptr(),
+            std::ptr::null_mut(),
+        )
+    };
+    if rc == 0 {
+        Ok(out_labels)
+    } else {
+        Err(rc)
+    }
+}
+
 /// Evaluate a compiled RTrees/DTrees forest directly over a zero-copy mmap'd `f32` measurement buffer.
 ///
 /// Rows with `row_offsets[i] < 0` are skipped (`out_labels[i] = -1`, `out_probs[i] = NaN`).

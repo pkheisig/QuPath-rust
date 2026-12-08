@@ -34,7 +34,6 @@ import java.awt.geom.Path2D;
 import java.awt.geom.PathIterator;
 import java.awt.geom.Rectangle2D;
 import java.io.Serializable;
-import java.util.Collections;
 import java.util.List;
 
 /**
@@ -102,7 +101,17 @@ class ClosedShapeStatistics implements Serializable {
 	 * @param pixelHeight
 	 */
 	public ClosedShapeStatistics(final Vertices vertices, final double pixelWidth, final double pixelHeight) {
-		this(Collections.singletonList(vertices), pixelWidth, pixelHeight);
+		if (vertices != null && tryCalculateSimplePolygon(vertices, pixelWidth, pixelHeight))
+			return;
+		Path2D path = new Path2D.Float();
+		if (vertices != null && !vertices.isEmpty()) {
+			path.moveTo(vertices.getX(0), vertices.getY(0));
+			for (int i = 1; i < vertices.size(); i++) {
+				path.lineTo(vertices.getX(i), vertices.getY(i));
+			}
+			path.closePath();
+		}
+		calculateShapeMeasurements(path, pixelWidth, pixelHeight);
 	}
 	
 	/**
@@ -119,6 +128,11 @@ class ClosedShapeStatistics implements Serializable {
 	public ClosedShapeStatistics(final List<? extends Vertices> verticesList, final double pixelWidth, final double pixelHeight) {
 		if (verticesList.isEmpty())
 			return;
+		if (verticesList.size() == 1) {
+			Vertices single = verticesList.get(0);
+			if (single != null && tryCalculateSimplePolygon(single, pixelWidth, pixelHeight))
+				return;
+		}
 		Path2D path = new Path2D.Float();
 		for (Vertices vertices : verticesList) {
 			if (vertices.isEmpty())
@@ -130,6 +144,233 @@ class ClosedShapeStatistics implements Serializable {
 			path.closePath();			
 		}
 		calculateShapeMeasurements(path, pixelWidth, pixelHeight);
+	}
+
+	private static final int MAX_SIMPLE_POLYGON_FAST_VERTICES = 128;
+
+	/**
+	 * Fast exact Shoelace / Green's theorem path for simple non-self-intersecting single-ring polygons
+	 * (n in [3, 128]), bypassing {@link Path2D.Float} and {@link Area} construction.
+	 * Returns {@code false} for any self-intersecting, >128-vertex, or degenerate ring so the caller
+	 * falls back seamlessly to the {@link Area} path.
+	 */
+	private boolean tryCalculateSimplePolygon(final Vertices vertices, final double pixelWidth, final double pixelHeight) {
+		int rawN = vertices.size();
+		if (rawN < 3 || rawN > MAX_SIMPLE_POLYGON_FAST_VERTICES)
+			return false;
+		if (!Double.isFinite(pixelWidth) || !Double.isFinite(pixelHeight) || pixelWidth <= 0 || pixelHeight <= 0)
+			return false;
+
+		double[] ux = new double[rawN];
+		double[] uy = new double[rawN];
+		int n = 0;
+		for (int i = 0; i < rawN; i++) {
+			double x = vertices.getX(i);
+			double y = vertices.getY(i);
+			if (!Double.isFinite(x) || !Double.isFinite(y))
+				return false;
+			if (n == 0 || x != ux[n - 1] || y != uy[n - 1]) {
+				ux[n] = x;
+				uy[n] = y;
+				n++;
+			}
+		}
+		if (n > 1 && ux[n - 1] == ux[0] && uy[n - 1] == uy[0]) {
+			n--;
+		}
+		if (n < 3)
+			return false;
+
+		if (!isStrictlyConvexSimple(ux, uy, n) && !isSimplePolygon(ux, uy, n)) {
+			return false;
+		}
+
+		double localMinX = Double.POSITIVE_INFINITY;
+		double localMaxX = Double.NEGATIVE_INFINITY;
+		double localMinY = Double.POSITIVE_INFINITY;
+		double localMaxY = Double.NEGATIVE_INFINITY;
+		double refX = ux[0] * pixelWidth;
+		double refY = uy[0] * pixelHeight;
+		double perimeter = 0.0;
+		double areaSigned = 0.0;
+		double cx = 0.0;
+		double cy = 0.0;
+
+		double x0 = refX;
+		double y0 = refY;
+		for (int i = 0; i < n; i++) {
+			if (x0 < localMinX) localMinX = x0;
+			if (x0 > localMaxX) localMaxX = x0;
+			if (y0 < localMinY) localMinY = y0;
+			if (y0 > localMaxY) localMaxY = y0;
+
+			int next = (i + 1 == n) ? 0 : i + 1;
+			double x1 = ux[next] * pixelWidth;
+			double y1 = uy[next] * pixelHeight;
+
+			double segDx = x1 - x0;
+			double segDy = y1 - y0;
+			perimeter += Math.sqrt(segDx * segDx + segDy * segDy);
+
+			double dx0 = x0 - refX;
+			double dy0 = y0 - refY;
+			double dx1 = x1 - refX;
+			double dy1 = y1 - refY;
+			double cross = dx0 * dy1 - dx1 * dy0;
+			cx += (dx0 + dx1) * cross;
+			cy += (dy0 + dy1) * cross;
+			areaSigned += 0.5 * cross;
+
+			x0 = x1;
+			y0 = y1;
+		}
+
+		double area = Math.abs(areaSigned);
+		if (!(area > 0.0) || !Double.isFinite(area) || !Double.isFinite(perimeter))
+			return false;
+		double invSixArea = 1.0 / (6.0 * areaSigned);
+		double centroidX = refX + cx * invSixArea;
+		double centroidY = refY + cy * invSixArea;
+		if (!Double.isFinite(centroidX) || !Double.isFinite(centroidY))
+			return false;
+		float cxf = (float) centroidX;
+		float cyf = (float) centroidY;
+		if (cxf < localMinX || cxf > localMaxX || cyf < localMinY || cyf > localMaxY)
+			return false;
+
+		this.minX = localMinX;
+		this.maxX = localMaxX;
+		this.minY = localMinY;
+		this.maxY = localMaxY;
+		this.areaCached = area;
+		this.perimeterCached = perimeter;
+		this.centroidXCached = cxf;
+		this.centroidYCached = cyf;
+		this.nVertices = n;
+		return true;
+	}
+
+	/**
+	 * O(n) fast-accept check for strictly convex, single-winding (non-star) polygons.
+	 * A closed polygon with all consecutive turns strictly of the same sign has winding number 1
+	 * if and only if its edge half-plane direction flips exactly twice around the ring.
+	 */
+	private static boolean isStrictlyConvexSimple(final double[] x, final double[] y, final int n) {
+		int turnSign = 0;
+		boolean firstUp = false;
+		boolean prevUp = false;
+		int upTransitions = 0;
+
+		for (int i = 0; i < n; i++) {
+			int i1 = (i + 1 == n) ? 0 : i + 1;
+			int i2 = (i1 + 1 == n) ? 0 : i1 + 1;
+
+			double dx1 = x[i1] - x[i];
+			double dy1 = y[i1] - y[i];
+			double dx2 = x[i2] - x[i1];
+			double dy2 = y[i2] - y[i1];
+
+			double cross = dx1 * dy2 - dy1 * dx2;
+			if (cross == 0.0)
+				return false;
+			int s = cross > 0.0 ? 1 : -1;
+			if (turnSign == 0) {
+				turnSign = s;
+			} else if (s != turnSign) {
+				return false;
+			}
+
+			boolean up = (dy1 > 0.0) || (dy1 == 0.0 && dx1 > 0.0);
+			if (i == 0) {
+				firstUp = up;
+			} else if (up != prevUp) {
+				upTransitions++;
+				if (upTransitions > 2)
+					return false;
+			}
+			prevUp = up;
+		}
+		if (prevUp != firstUp) {
+			upTransitions++;
+		}
+		return upTransitions == 2;
+	}
+
+	/**
+	 * General simple-polygon check (bounding-box rejected pairwise non-adjacent edge intersection test)
+	 * for small concave polygons (n <= 128).
+	 */
+	private static boolean isSimplePolygon(final double[] x, final double[] y, final int n) {
+		// Reject 180-degree spikes / fold-backs between adjacent edges
+		for (int i = 0; i < n; i++) {
+			int prev = (i == 0) ? n - 1 : i - 1;
+			int next = (i + 1 == n) ? 0 : i + 1;
+			double dx1 = x[i] - x[prev];
+			double dy1 = y[i] - y[prev];
+			double dx2 = x[next] - x[i];
+			double dy2 = y[next] - y[i];
+			double cross = dx1 * dy2 - dy1 * dx2;
+			if (cross == 0.0 && (dx1 * dx2 + dy1 * dy2) <= 0.0)
+				return false;
+		}
+
+		double[] eMinX = new double[n];
+		double[] eMaxX = new double[n];
+		double[] eMinY = new double[n];
+		double[] eMaxY = new double[n];
+		for (int i = 0; i < n; i++) {
+			int i1 = (i + 1 == n) ? 0 : i + 1;
+			double ax = x[i], bx = x[i1];
+			double ay = y[i], by = y[i1];
+			if (ax <= bx) {
+				eMinX[i] = ax;
+				eMaxX[i] = bx;
+			} else {
+				eMinX[i] = bx;
+				eMaxX[i] = ax;
+			}
+			if (ay <= by) {
+				eMinY[i] = ay;
+				eMaxY[i] = by;
+			} else {
+				eMinY[i] = by;
+				eMaxY[i] = ay;
+			}
+		}
+
+		for (int i = 0; i < n - 2; i++) {
+			int i1 = i + 1;
+			double ax = x[i], ay = y[i];
+			double bx = x[i1], by = y[i1];
+			double minXi = eMinX[i], maxXi = eMaxX[i];
+			double minYi = eMinY[i], maxYi = eMaxY[i];
+			int jLimit = (i == 0) ? n - 1 : n;
+			for (int j = i + 2; j < jLimit; j++) {
+				if (maxXi < eMinX[j] || eMaxX[j] < minXi || maxYi < eMinY[j] || eMaxY[j] < minYi)
+					continue;
+				int j1 = (j + 1 == n) ? 0 : j + 1;
+				if (segmentsIntersectOrTouch(ax, ay, bx, by, x[j], y[j], x[j1], y[j1]))
+					return false;
+			}
+		}
+		return true;
+	}
+
+	private static boolean segmentsIntersectOrTouch(
+			double ax, double ay, double bx, double by,
+			double cx, double cy, double dx, double dy) {
+		double abx = bx - ax, aby = by - ay;
+		double o1 = abx * (cy - ay) - aby * (cx - ax);
+		double o2 = abx * (dy - ay) - aby * (dx - ax);
+		if ((o1 > 0.0 && o2 > 0.0) || (o1 < 0.0 && o2 < 0.0))
+			return false;
+		double cdx = dx - cx, cdy = dy - cy;
+		double o3 = cdx * (ay - cy) - cdy * (ax - cx);
+		double o4 = cdx * (by - cy) - cdy * (bx - cx);
+		if ((o3 > 0.0 && o4 > 0.0) || (o3 < 0.0 && o4 < 0.0))
+			return false;
+		// Bounding boxes already overlap; non-strict opposite orientations imply crossing, touch, or collinear overlap
+		return true;
 	}
 	
 	

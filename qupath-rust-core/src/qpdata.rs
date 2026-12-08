@@ -444,6 +444,213 @@ impl QpRustStore {
     }
 
     #[inline]
+    pub fn header(&self) -> &FileHeader {
+        &self.header
+    }
+
+    #[inline]
+    pub fn is_rtree_ready(&self) -> bool {
+        self.rtree.get().is_some()
+    }
+
+    pub fn warm_rtree(&self) {
+        crate::init_rayon_once();
+        let _ = self.rtree();
+    }
+
+    /// Query objects intersecting `[min_x, min_y, max_x, max_y]` matching `z`/`t`/`kind_mask`,
+    /// capped at `max_hits`. Returns `(indices, truncated)`.
+    pub fn query_rect(
+        &self,
+        min_x: f32,
+        min_y: f32,
+        max_x: f32,
+        max_y: f32,
+        z: i32,
+        t: i32,
+        kind_mask: u32,
+        max_hits: usize,
+    ) -> (Vec<u32>, bool) {
+        if !min_x.is_finite() || !min_y.is_finite() || !max_x.is_finite() || !max_y.is_finite() {
+            return (Vec::new(), false);
+        }
+        let tree = self.rtree();
+        let mut out = Vec::with_capacity(max_hits.min(1024));
+        let completed = tree.try_for_each_intersecting(min_x, min_y, max_x, max_y, |item| {
+            if z >= 0 && item.z != z {
+                return true;
+            }
+            if t >= 0 && item.t != t {
+                return true;
+            }
+            if kind_mask != 0 && (item.kind >= 32 || (kind_mask & (1u32 << item.kind)) == 0) {
+                return true;
+            }
+            if out.len() >= max_hits {
+                return false;
+            }
+            out.push(item.idx);
+            true
+        });
+        (out, !completed)
+    }
+
+    /// Rust helper mirroring `qupath_store_rasterize_tile`, with optional live in-memory
+    /// `class_overrides` slice (`class_overrides[obj_idx]` overrides `o.class_idx`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn rasterize_tile_into(
+        &self,
+        tile_w: u32,
+        tile_h: u32,
+        origin_x: f32,
+        origin_y: f32,
+        downsample: f32,
+        z: i32,
+        t: i32,
+        flags: u32,
+        fill_alpha: u8,
+        default_color: u32,
+        tile_color: u32,
+        class_colors: &[u32],
+        class_hidden: &[u8],
+        class_overrides: Option<&[i32]>,
+        out_argb: &mut [u32],
+    ) -> i32 {
+        crate::init_rayon_once();
+        if tile_w == 0
+            || tile_h == 0
+            || !origin_x.is_finite()
+            || !origin_y.is_finite()
+            || !downsample.is_finite()
+            || downsample <= 0.0
+        {
+            return -1;
+        }
+        let tw = tile_w as usize;
+        let th = tile_h as usize;
+        let Some(n_out) = tw.checked_mul(th) else {
+            return -1;
+        };
+        if out_argb.len() < n_out {
+            return -1;
+        }
+        let out = &mut out_argb[..n_out];
+        let inv_ds = 1.0f32 / downsample;
+        let max_x_img = origin_x + (tile_w as f32) * downsample;
+        let max_y_img = origin_y + (tile_h as f32) * downsample;
+        if !inv_ds.is_finite() || !max_x_img.is_finite() || !max_y_img.is_finite() {
+            return -1;
+        }
+
+        let objs = self.objects();
+        let params = RasterParams {
+            tw,
+            th,
+            origin_x,
+            origin_y,
+            downsample,
+            inv_ds,
+            z,
+            t,
+            do_fill: (flags & 1) != 0 && fill_alpha > 0,
+            do_stroke: (flags & 2) != 0,
+            show_boundaries: (flags & 4) != 0,
+            show_nuclei: (flags & 8) != 0,
+            hide_unclassified: (flags & 16) != 0,
+            centroids_only: (flags & 32) != 0,
+            fill_alpha,
+            default_color,
+            tile_color,
+            class_colors,
+            class_hidden,
+            class_overrides,
+            verts: self.verts(),
+            wkb_all: self.wkb(),
+        };
+
+        let det_mask: u32 = (1u32 << KIND_DETECTION) | (1u32 << KIND_CELL) | (1u32 << KIND_TILE);
+        let gb = self.global_bounds();
+        let slide_area = (gb[2] - gb[0]).max(0.0) * (gb[3] - gb[1]).max(0.0);
+        let covers_half_slide = objs.len() >= 4096 && slide_area > 0.0 && {
+            let ox = (max_x_img.min(gb[2]) - origin_x.max(gb[0])).max(0.0);
+            let oy = (max_y_img.min(gb[3]) - origin_y.max(gb[1])).max(0.0);
+            (ox * oy) >= 0.5 * slide_area
+        };
+
+        if covers_half_slide && th >= 32 {
+            let n_strips = (rayon::current_num_threads() * 2).min(th / 16).max(1);
+            let strip_rows = th.div_ceil(n_strips);
+            let actual_strips = th.div_ceil(strip_rows);
+            let cap_hint = (objs.len() / actual_strips).max(64);
+            let mut buckets: Vec<Vec<u32>> = (0..actual_strips)
+                .map(|_| Vec::with_capacity(cap_hint))
+                .collect();
+
+            for (idx, o) in objs.iter().enumerate() {
+                if o.roi_kind == ROI_NONE || o.kind >= 32 || (det_mask & (1u32 << o.kind)) == 0 {
+                    continue;
+                }
+                if params.z >= 0 && o.z != params.z {
+                    continue;
+                }
+                if params.t >= 0 && o.t != params.t {
+                    continue;
+                }
+                if !o.min_x.is_finite() || !o.max_x.is_finite() || o.max_x < origin_x || o.min_x > max_x_img {
+                    continue;
+                }
+                bin_object_into_strips(idx as u32, o, &params, strip_rows, actual_strips, &mut buckets);
+            }
+
+            return rasterize_binned_strips(out, objs, &params, strip_rows, &buckets);
+        }
+
+        let tree = self.rtree();
+        let mut hits: Vec<u32> = Vec::with_capacity(1024);
+        tree.for_each_intersecting(origin_x, origin_y, max_x_img, max_y_img, |item| {
+            if z >= 0 && item.z != z {
+                return;
+            }
+            if t >= 0 && item.t != t {
+                return;
+            }
+            if item.kind >= 32 || (det_mask & (1u32 << item.kind)) == 0 {
+                return;
+            }
+            hits.push(item.idx);
+        });
+
+        if hits.len() > 32_768 && th >= 32 {
+            let n_strips = (rayon::current_num_threads() * 2).min(th / 16).max(1);
+            let strip_rows = th.div_ceil(n_strips);
+            let actual_strips = th.div_ceil(strip_rows);
+            let cap_hint = (hits.len() / actual_strips).max(64);
+            let mut buckets: Vec<Vec<u32>> = (0..actual_strips)
+                .map(|_| Vec::with_capacity(cap_hint))
+                .collect();
+
+            for &idx in &hits {
+                let o = &objs[idx as usize];
+                bin_object_into_strips(idx, o, &params, strip_rows, actual_strips, &mut buckets);
+            }
+
+            return rasterize_binned_strips(out, objs, &params, strip_rows, &buckets);
+        }
+
+        let mut scratch = RasterScratch::new();
+        let mut drawn: i32 = 0;
+        for idx in hits {
+            let o = &objs[idx as usize];
+            match rasterize_one_object_strip(idx as usize, o, &params, out, 0, th, &mut scratch) {
+                Ok(true) => drawn += 1,
+                Ok(false) => {}
+                Err(()) => return -9,
+            }
+        }
+        drawn
+    }
+
+    #[inline]
     pub fn meta_json(&self) -> &[u8] {
         let off = self.header.meta_json_off as usize;
         let len = self.header.meta_json_len as usize;
@@ -576,6 +783,38 @@ pub(crate) fn open_store_paths() -> HashSet<PathBuf> {
 pub(crate) fn get_store(handle_id: u64) -> Option<Arc<QpRustStore>> {
     let reg = store_reg().read();
     reg.get(&handle_id).cloned()
+}
+
+/// Public Rust wrapper around `write_store_file` for writing a `.qprust` store atomically.
+#[allow(clippy::too_many_arguments)]
+pub fn write_store_file_rust(
+    dst_path: &Path,
+    src_size: u64,
+    src_mtime_ms: u64,
+    meta_bytes: &[u8],
+    objects: &[CompactObject],
+    verts: &[f32],
+    wkb: &[u8],
+    meas: &[f32],
+) -> Result<(), String> {
+    let dst_str = dst_path
+        .to_str()
+        .ok_or_else(|| "non-UTF-8 .qprust path".to_string())?;
+    let rc = write_store_file(
+        dst_str,
+        src_size,
+        src_mtime_ms,
+        meta_bytes,
+        objects,
+        verts,
+        wkb,
+        meas,
+    );
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(format!("write_store_file failed with code {rc}"))
+    }
 }
 
 /// Write a `.qprust` binary columnar file atomically (via `.tmp` + rename).
@@ -1584,6 +1823,7 @@ struct RasterParams<'a> {
     tile_color: u32,
     class_colors: &'a [u32],
     class_hidden: &'a [u8],
+    class_overrides: Option<&'a [i32]>,
     verts: &'a [f32],
     wkb_all: &'a [u8],
 }
@@ -1592,6 +1832,7 @@ struct RasterParams<'a> {
 /// Returns `Ok(true)` if drawn/considered visible, `Ok(false)` if filtered out, `Err(())` if unsupported ROI requires Java fallback.
 #[inline]
 fn rasterize_one_object_strip(
+    obj_idx: usize,
     o: &CompactObject,
     p: &RasterParams<'_>,
     strip_buf: &mut [u32],
@@ -1599,7 +1840,10 @@ fn rasterize_one_object_strip(
     strip_y1: usize,
     scratch: &mut RasterScratch,
 ) -> Result<bool, ()> {
-    let cidx = o.class_idx;
+    let cidx = match p.class_overrides {
+        Some(ov) if obj_idx < ov.len() => ov[obj_idx],
+        _ => o.class_idx,
+    };
     if cidx < 0 {
         if p.hide_unclassified {
             return Ok(false);
@@ -1832,7 +2076,7 @@ fn rasterize_binned_strips(
                     return 0;
                 }
                 let o = &objs[idx as usize];
-                match rasterize_one_object_strip(o, params, strip_buf, strip_y0, strip_y1, &mut scratch) {
+                match rasterize_one_object_strip(idx as usize, o, params, strip_buf, strip_y0, strip_y1, &mut scratch) {
                     Ok(true) => {
                         let ref_y = if params.centroids_only { o.centroid_y } else { o.min_y };
                         if (strip_y0 == 0 && ref_y < strip_img_y1)
@@ -1980,6 +2224,7 @@ pub unsafe extern "C" fn qupath_store_rasterize_tile(
         tile_color,
         class_colors,
         class_hidden,
+        class_overrides: None,
         verts: s.verts(),
         wkb_all: s.wkb(),
     };
@@ -2062,7 +2307,7 @@ pub unsafe extern "C" fn qupath_store_rasterize_tile(
     let mut drawn: i32 = 0;
     for idx in hits {
         let o = &objs[idx as usize];
-        match rasterize_one_object_strip(o, &params, out, 0, th, &mut scratch) {
+        match rasterize_one_object_strip(idx as usize, o, &params, out, 0, th, &mut scratch) {
             Ok(true) => drawn += 1,
             Ok(false) => {}
             Err(()) => return -9,
@@ -2569,13 +2814,14 @@ mod tests {
             tile_color: 0x0000FF00,
             class_colors: &[],
             class_hidden: &[],
+            class_overrides: None,
             verts: store.verts(),
             wkb_all: store.wkb(),
         };
         let mut scratch = RasterScratch::new();
         let mut seq_drawn = 0i32;
-        for o in store.objects() {
-            if rasterize_one_object_strip(o, &params, &mut seq_buf, 0, th, &mut scratch).unwrap() {
+        for (i, o) in store.objects().iter().enumerate() {
+            if rasterize_one_object_strip(i, o, &params, &mut seq_buf, 0, th, &mut scratch).unwrap() {
                 seq_drawn += 1;
             }
         }

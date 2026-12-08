@@ -3028,7 +3028,6 @@ fn read_file_buffered_smb_safe(path: &Path) -> Result<Vec<u8>, ()> {
     let mut data = Vec::with_capacity(meta_len);
     let mut chunk = vec![0u8; 4 * 1024 * 1024];
     loop {
-        crate::cache::yield_if_foreground_busy(500);
         let n = file.read(&mut chunk).map_err(|_| ())?;
         if n == 0 {
             break;
@@ -3363,6 +3362,43 @@ pub(crate) fn transcode_bytes_to_qprust(
         &payload.meas,
     );
     if rc == 0 { Ok(()) } else { Err(()) }
+}
+
+/// Public Rust helper to transcode a `.qpdata` file into a `.qprust` columnar store atomically.
+pub fn transcode_qpdata_to_qprust(
+    src_qpdata_path: &Path,
+    dst_qprust_path: &Path,
+    src_size: u64,
+    src_mtime_ms: u64,
+) -> Result<(), String> {
+    crate::init_rayon_once();
+    let dst_str = dst_qprust_path
+        .to_str()
+        .ok_or_else(|| "non-UTF-8 .qprust destination path".to_string())?;
+    let _serial_guard = TRANSCODE_SERIAL_LOCK
+        .get_or_init(|| parking_lot::Mutex::new(()))
+        .lock();
+    let payload = {
+        let data = read_file_buffered_smb_safe(src_qpdata_path)
+            .map_err(|_| format!("failed to read {}", src_qpdata_path.display()))?;
+        transcode_bytes_extract(&data)
+            .map_err(|_| format!("failed to transcode {}", src_qpdata_path.display()))?
+    };
+    let rc = write_store_file(
+        dst_str,
+        src_size,
+        src_mtime_ms,
+        &payload.meta_bytes,
+        &payload.objects,
+        &payload.verts,
+        &payload.wkb_blobs,
+        &payload.meas,
+    );
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(format!("write_store_file failed with code {rc}"))
+    }
 }
 
 /// Directly transcode a QuPath `.qpdata` file into a `.qprust` columnar sidecar using SMB-safe

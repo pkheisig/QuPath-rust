@@ -2021,6 +2021,24 @@ fn write_store_to_qpdata_inner(
     0
 }
 
+/// Public Rust helper to write a `QpRustStore` losslessly to a stock-QuPath-compatible `.qpdata` file.
+pub fn write_store_to_qpdata(
+    store: &QpRustStore,
+    dst_qpdata_path: &Path,
+    header_meta_json: Option<&str>,
+    use_v4_uuid: bool,
+) -> Result<(), String> {
+    let dst_str = dst_qpdata_path
+        .to_str()
+        .ok_or_else(|| "non-UTF-8 .qpdata path".to_string())?;
+    let rc = write_store_to_qpdata_inner(store, dst_str, header_meta_json, use_v4_uuid);
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(format!("write_store_to_qpdata failed with code {rc}"))
+    }
+}
+
 /// Serialize a memory-mapped `.qprust` store into a 100% stock-QuPath-compatible `.qpdata` file
 /// using Rayon parallel chunk encoding and atomic temp-file + rename.
 ///

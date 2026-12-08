@@ -207,12 +207,14 @@ public class PathHierarchyImageServer extends AbstractTileableImageServer implem
 		// We have legacy connections to paint - these may overlap the region
 		if (imageData.getProperty(DefaultPathObjectConnectionGroup.KEY_OBJECT_CONNECTIONS) != null)
 			return false;
-		// Check if we have a subdivision that overlaps the region
-		if (hierarchy.getCellSubdivision(request.getImagePlane()).getObjectsForRegion(request).isEmpty() &&
-				hierarchy.getDetectionSubdivision(request.getImagePlane()).getObjectsForRegion(request).isEmpty())
-			return true;
-		else
+		// Check if we have a cached subdivision that overlaps the region; never compute synchronously here
+		ImagePlane plane = request.getImagePlane();
+		var cellSubdivision = hierarchy.getCachedCellSubdivision(plane);
+		var detectionSubdivision = hierarchy.getCachedDetectionSubdivision(plane);
+		if (cellSubdivision == null || detectionSubdivision == null)
 			return false;
+		return cellSubdivision.getObjectsForRegion(request).isEmpty()
+				&& detectionSubdivision.getObjectsForRegion(request).isEmpty();
 	}
 
 	@Override
@@ -251,9 +253,9 @@ public class PathHierarchyImageServer extends AbstractTileableImageServer implem
 		PathObjectConnections connections = (o instanceof PathObjectConnections) ? (PathObjectConnections)o : null;
 
 		// If we have cells, show them
-		// Otherwise, show any detections we have
+		// Otherwise, show any detections we have (only when no legacy connections are present)
 		DelaunayTools.Subdivision subdivision = null;
-		if (options.getShowConnections()) {
+		if (options.getShowConnections() && connections == null) {
 			subdivision = hierarchy.getCellSubdivision(tileRequest.getImagePlane());
 			if (subdivision.isEmpty())
 				subdivision = hierarchy.getDetectionSubdivision(tileRequest.getImagePlane());

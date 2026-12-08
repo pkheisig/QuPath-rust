@@ -34,6 +34,7 @@ import org.slf4j.LoggerFactory;
 import qupath.lib.common.ThreadTools;
 import qupath.lib.images.servers.GeneratingImageServer;
 import qupath.lib.images.servers.ImageServer;
+import qupath.lib.regions.ImageRegion;
 import qupath.lib.regions.RegionRequest;
 
 import java.awt.Shape;
@@ -220,6 +221,25 @@ abstract class AbstractImageRegionStore<T> implements ImageRegionStore<T> {
 	@Override
 	public void removeTileListener(TileListener<T> listener) {
 		tileListeners.remove(listener);
+	}
+
+	/**
+	 * Notify registered {@link TileListener}s that an asynchronous overlay/region update is ready
+	 * so viewers repaint without invalidating cached base-image tiles.
+	 * @param serverPath server path (typically an overlay server path)
+	 * @param region optional region, or {@code null} for any visible region
+	 */
+	public void notifyTileListeners(final String serverPath, final ImageRegion region) {
+		List<TileListener<T>> myTileListeners;
+		synchronized (tileListeners) {
+			if (tileListeners.isEmpty())
+				return;
+			myTileListeners = new ArrayList<>(tileListeners);
+		}
+		for (TileListener<T> listener : myTileListeners) {
+			if (listener != null)
+				listener.tileAvailable(serverPath, region, null);
+		}
 	}
 	
 
