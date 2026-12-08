@@ -283,7 +283,8 @@ impl SlideManager {
     /// neighbor preloading.
     pub fn get_or_open_slide(self: &Arc<Self>, idx: usize) -> Result<Arc<OpenedSlide>, String> {
         let tick = self.lru_tick.fetch_add(1, Ordering::Relaxed);
-        if let Some(existing) = self.slides.lock().get(&idx).cloned() {
+        let existing = self.slides.lock().get(&idx).cloned();
+        if let Some(existing) = existing {
             existing.last_used.store(tick, Ordering::Relaxed);
             if !existing.stats_applied.load(Ordering::Acquire) {
                 if !self.has_persisted_display(&existing.tiff.file_identity_hash()) {
@@ -729,7 +730,8 @@ impl SlideManager {
         }
 
         // 2. If slide is already open in RAM, render from its overview directly (no LRU eviction).
-        if let Some(open) = self.slides.lock().get(&idx).cloned() {
+        let open = self.slides.lock().get(&idx).cloned();
+        if let Some(open) = open {
             let ov = open.tiff.get_or_load_overview(open.handle_id, z, t)?;
             let channels = open.live.read().channels.clone();
             let png = render_thumbnail_png(&ov, &channels)?;

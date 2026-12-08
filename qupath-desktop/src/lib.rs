@@ -1630,8 +1630,10 @@ mod tests {
 
         let tiff0 = proj_dir.join("slide0.ome.tif");
         let tiff1 = proj_dir.join("slide1.ome.tif");
+        let tiff2 = proj_dir.join("slide2.ome.tif");
         write_synthetic_10ch_f32_bigtiff(&tiff0);
         write_synthetic_10ch_f32_bigtiff(&tiff1);
+        write_synthetic_10ch_f32_bigtiff(&tiff2);
 
         let qpproj = json!({
             "version": "0.7.0",
@@ -1645,6 +1647,11 @@ mod tests {
                     "entryID": 2,
                     "imageName": "slide1.ome.tif",
                     "serverBuilder": { "builderType": "uri", "uri": "slide1.ome.tif" }
+                },
+                {
+                    "entryID": 3,
+                    "imageName": "slide2.ome.tif",
+                    "serverBuilder": { "builderType": "uri", "uri": "slide2.ome.tif" }
                 }
             ]
         });
@@ -1662,12 +1669,17 @@ mod tests {
         // Open Slide 0 (which triggers background neighbor preload of Slide 1 after 500ms)
         let r_info0 = http_call(port, "GET", "/api/slide/0/info", &auth_hdr, &[]);
         assert_eq!(r_info0.status, 200);
+        // Second call on Slide 0 (cache hit!) must never deadlock `self.slides`
+        let r_ov0 = http_call(port, "GET", "/api/slide/0/overview-raw?z=0&t=0&channels=0&f16=1", &auth_hdr, &[]);
+        assert_eq!(r_ov0.status, 200);
         // Wait for background neighbor preload to populate Slide 1
         std::thread::sleep(std::time::Duration::from_millis(800));
 
-        // Fetch Slide 1 info and verify channels were auto-ranged from overview stats (not fallback 0..1)
+        // Fetch Slide 1 info (preloaded cache hit -> triggers preload of Slide 2!) and verify no deadlock + auto-ranged stats
         let r_info1 = http_call(port, "GET", "/api/slide/1/info", &auth_hdr, &[]);
         assert_eq!(r_info1.status, 200);
+        let r_ov1 = http_call(port, "GET", "/api/slide/1/overview-raw?z=0&t=0&channels=0&f16=1", &auth_hdr, &[]);
+        assert_eq!(r_ov1.status, 200);
         let info1: Value = serde_json::from_slice(&r_info1.body).unwrap();
         let ch0 = &info1["channels"][0];
         let max0 = ch0["max"].as_f64().unwrap();
@@ -1675,6 +1687,10 @@ mod tests {
             max0 > 5.0,
             "preloaded Slide 1 ch0 max should reflect overview stats (> 5.0), got {max0}"
         );
+
+        // Step to Slide 2 as well
+        let r_info2 = http_call(port, "GET", "/api/slide/2/info", &auth_hdr, &[]);
+        assert_eq!(r_info2.status, 200);
 
         request_shutdown(&state);
         let _ = server_thread.join();
