@@ -251,6 +251,7 @@ pub struct OpenedSlide {
     pub fast_meta: SlideFastMeta,
     tiff_slot: RwLock<Option<Arc<TiffHandle>>>,
     tiff_load_lock: Mutex<()>,
+    // Canonical lock hierarchy (never invert): `store` -> `store_meta` -> `qprust_path` -> `live` -> `counts_cache`.
     pub store: RwLock<Option<Arc<QpRustStore>>>,
     pub store_meta: RwLock<StoreMetaParsed>,
     pub qprust_path: RwLock<Option<PathBuf>>,

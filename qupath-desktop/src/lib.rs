@@ -2320,4 +2320,141 @@ mod tests {
         let _ = server_thread.join();
         let _ = fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn concurrent_annotations_post_during_save_never_deadlocks() {
+        let base = std::env::temp_dir().join(format!(
+            "qp_save_ann_lock_{}_{}",
+            std::process::id(),
+            &random_token_hex()[..8]
+        ));
+        let proj_dir = base.join("proj");
+        let data_dir = base.join("appdata");
+        fs::create_dir_all(proj_dir.join("data").join("1")).unwrap();
+        fs::create_dir_all(&data_dir).unwrap();
+
+        let tiff_path = proj_dir.join("slide.ome.tif");
+        write_synthetic_10ch_f32_bigtiff(&tiff_path);
+        let qprust_path = proj_dir.join("data").join("1").join("data.qprust");
+        write_synthetic_qprust(&qprust_path);
+        let qpdata_path = proj_dir.join("data").join("1").join("data.qpdata");
+        {
+            let st = qupath_rust_core::qpdata::QpRustStore::open(&qprust_path, 0, 0).unwrap();
+            qupath_rust_core::qpdata_write::write_store_to_qpdata(&st, &qpdata_path, None, false)
+                .unwrap();
+        }
+        let _ = fs::remove_file(&qprust_path);
+
+        let qpproj = json!({
+            "version": "0.7.0",
+            "images": [{
+                "entryID": 1,
+                "imageName": "slide.ome.tif",
+                "serverBuilder": { "builderType": "uri", "uri": "slide.ome.tif" }
+            }]
+        });
+        fs::write(
+            proj_dir.join("project.qpproj"),
+            serde_json::to_vec_pretty(&qpproj).unwrap(),
+        )
+        .unwrap();
+
+        let (port, state, server_thread) =
+            start_headless_server(0, data_dir.clone(), None, Some(&proj_dir)).unwrap();
+        let origin = format!("http://127.0.0.1:{port}");
+        let token = state.token.clone();
+
+        // Warm slide 0 so store is loaded
+        let hdr = [
+            ("Origin", origin.as_str()),
+            ("Sec-Fetch-Site", "same-origin"),
+            ("X-QuPath-Token", token.as_str()),
+        ];
+        assert_eq!(http_call(port, "GET", "/api/slide/0/info", &hdr, &[]).status, 200);
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<Result<(), String>>();
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+
+        let b_save = Arc::clone(&barrier);
+        let o_save = origin.clone();
+        let t_save_tok = token.clone();
+        let tx_save = done_tx.clone();
+        let save_thr = std::thread::spawn(move || {
+            let h = [
+                ("Origin", o_save.as_str()),
+                ("Sec-Fetch-Site", "same-origin"),
+                ("X-QuPath-Token", t_save_tok.as_str()),
+            ];
+            b_save.wait();
+            for i in 0..8 {
+                let r = http_call(port, "POST", "/api/slide/0/save", &h, b"{}");
+                if r.status != 200 {
+                    let _ = tx_save.send(Err(format!("save {i} failed: {}", r.status)));
+                    return;
+                }
+            }
+            let _ = tx_save.send(Ok(()));
+        });
+
+        let b_ann = Arc::clone(&barrier);
+        let o_ann = origin.clone();
+        let t_ann_tok = token.clone();
+        let tx_ann = done_tx;
+        let ann_thr = std::thread::spawn(move || {
+            let h = [
+                ("Origin", o_ann.as_str()),
+                ("Sec-Fetch-Site", "same-origin"),
+                ("X-QuPath-Token", t_ann_tok.as_str()),
+            ];
+            b_ann.wait();
+            for i in 0..16 {
+                let add_body = json!({
+                    "action": "add",
+                    "name": format!("Concurrent {i}"),
+                    "class_name": "Tumor",
+                    "rings": [[[10.0, 10.0], [20.0, 10.0], [20.0, 20.0], [10.0, 20.0]]]
+                })
+                .to_string();
+                let r_add = http_call(port, "POST", "/api/slide/0/annotations", &h, add_body.as_bytes());
+                if r_add.status != 200 {
+                    let _ = tx_ann.send(Err(format!("add {i} failed: {}", r_add.status)));
+                    return;
+                }
+                let v: Value = serde_json::from_slice(&r_add.body).unwrap();
+                let id = v["annotation"]["id"].as_str().unwrap().to_string();
+                let upd_body = json!({
+                    "action": "update",
+                    "id": id,
+                    "name": format!("Concurrent {i} updated")
+                })
+                .to_string();
+                let r_upd = http_call(port, "POST", "/api/slide/0/annotations", &h, upd_body.as_bytes());
+                if r_upd.status != 200 {
+                    let _ = tx_ann.send(Err(format!("update {i} failed: {}", r_upd.status)));
+                    return;
+                }
+            }
+            let _ = tx_ann.send(Ok(()));
+        });
+
+        // Strict timeout: an AB/BA lock-order deadlock would hang forever and fail here.
+        for _ in 0..2 {
+            let res = done_rx
+                .recv_timeout(std::time::Duration::from_secs(15))
+                .expect("deadlock detected: concurrent POST /annotations and POST /save timed out");
+            res.unwrap();
+        }
+        save_thr.join().unwrap();
+        ann_thr.join().unwrap();
+
+        // Final save and verify all 1 original + 16 added annotations survived intact.
+        assert_eq!(http_call(port, "POST", "/api/slide/0/save", &hdr, b"{}").status, 200);
+        let r_info = http_call(port, "GET", "/api/slide/0/info", &hdr, &[]);
+        let info: Value = serde_json::from_slice(&r_info.body).unwrap();
+        assert_eq!(info["object_counts"]["annotations"].as_u64().unwrap(), 17);
+
+        request_shutdown(&state);
+        let _ = server_thread.join();
+        let _ = fs::remove_dir_all(&base);
+    }
 }

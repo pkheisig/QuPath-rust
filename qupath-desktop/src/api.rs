@@ -1480,6 +1480,10 @@ fn handle_slide_annotations_post(slide: &OpenedSlide, body: &[u8]) -> ApiRespons
         return ApiResponse::err_json("400 Bad Request", "Missing `action` field");
     };
 
+    // Canonical lock order (`store` -> `live` -> `counts_cache`) matches `save_slide`
+    // so concurrent annotation edits during a save can never deadlock or observe a torn
+    // `(store, object_class_overrides)` pair.
+    let store_guard = slide.store.read();
     let mut live = slide.live.write();
     match action {
         "add" => {
@@ -1532,8 +1536,7 @@ fn handle_slide_annotations_post(slide: &OpenedSlide, body: &[u8]) -> ApiRespons
             live.annotations.push(ann);
             live.dirty = true;
             live.edit_gen = live.edit_gen.wrapping_add(1);
-            let store_opt = slide.store.read().clone();
-            let (object_counts, class_counts) = slide.cached_counts(store_opt.as_ref(), &live);
+            let (object_counts, class_counts) = slide.cached_counts(store_guard.as_ref(), &live);
             #[derive(serde::Serialize)]
             struct AddResp<'a> {
                 ok: bool,
@@ -1593,8 +1596,7 @@ fn handle_slide_annotations_post(slide: &OpenedSlide, body: &[u8]) -> ApiRespons
             }
             live.dirty = true;
             live.edit_gen = live.edit_gen.wrapping_add(1);
-            let store_opt = slide.store.read().clone();
-            let (object_counts, class_counts) = slide.cached_counts(store_opt.as_ref(), &live);
+            let (object_counts, class_counts) = slide.cached_counts(store_guard.as_ref(), &live);
             #[derive(serde::Serialize)]
             struct UpdResp<'a> {
                 ok: bool,
@@ -1630,8 +1632,7 @@ fn handle_slide_annotations_post(slide: &OpenedSlide, body: &[u8]) -> ApiRespons
             }
             live.dirty = true;
             live.edit_gen = live.edit_gen.wrapping_add(1);
-            let store_opt = slide.store.read().clone();
-            let (object_counts, class_counts) = slide.cached_counts(store_opt.as_ref(), &live);
+            let (object_counts, class_counts) = slide.cached_counts(store_guard.as_ref(), &live);
             ApiResponse::ok_json(&json!({
                 "ok": true,
                 "deleted_id": id,
@@ -1667,8 +1668,7 @@ fn handle_slide_annotations_post(slide: &OpenedSlide, body: &[u8]) -> ApiRespons
                 live.dirty = true;
                 live.edit_gen = live.edit_gen.wrapping_add(1);
             }
-            let store_opt = slide.store.read().clone();
-            let (object_counts, class_counts) = slide.cached_counts(store_opt.as_ref(), &live);
+            let (object_counts, class_counts) = slide.cached_counts(store_guard.as_ref(), &live);
             #[derive(serde::Serialize)]
             struct SubResp<'a> {
                 ok: bool,
