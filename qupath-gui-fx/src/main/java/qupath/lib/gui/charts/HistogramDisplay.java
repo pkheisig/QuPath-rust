@@ -73,8 +73,47 @@ public class HistogramDisplay implements ParameterChangeListener {
 	private final StringProperty selectedColumn = new SimpleStringProperty();
 
 	private int currentBins;
-	private double[] currentValues;
+	private ValuesSignature currentSignature;
 	private String currentColumn = null;
+
+	private record ValuesSignature(
+			int length, int nanCount, long minBits, long maxBits, long sumBits, long bitXor, long bitAdd) {}
+
+	private static ValuesSignature computeSignature(double[] values) {
+		int len = values.length;
+		int nanCount = 0;
+		double min = Double.POSITIVE_INFINITY;
+		double max = Double.NEGATIVE_INFINITY;
+		double sum = 0.0;
+		long bitXor = 0L;
+		long bitAdd = 0L;
+		for (int i = 0; i < len; i++) {
+			double v = values[i];
+			if (Double.isNaN(v)) {
+				nanCount++;
+				continue;
+			}
+			if (v < min) min = v;
+			if (v > max) max = v;
+			sum += v;
+			long h = Double.doubleToLongBits(v == 0.0 ? 0.0 : v);
+			h ^= (h >>> 30);
+			h *= 0xbf58476d1ce4e5b9L;
+			h ^= (h >>> 27);
+			h *= 0x94d049bb133111ebL;
+			h ^= (h >>> 31);
+			bitXor ^= h;
+			bitAdd += h;
+		}
+		return new ValuesSignature(
+				len,
+				nanCount,
+				Double.doubleToLongBits(min),
+				Double.doubleToLongBits(max),
+				Double.doubleToLongBits(sum),
+				bitXor,
+				bitAdd);
+	}
 
 	private final ParameterList paramsHistogram = new ParameterList()
 			.addChoiceParameter("countsTransform", "Counts",
@@ -231,11 +270,11 @@ public class HistogramDisplay implements ParameterChangeListener {
 			else if (nBins > 1000)
 				nBins = 1000;
 
-			// We can have values in the 'wrong' order to facilitate comparison...
-			Arrays.sort(values);
+			// Fast O(N) order-independent signature avoids O(N log N) Arrays.sort(values) & retaining a full array copy
+			ValuesSignature sig = computeSignature(values);
 
 			// Check if we've actually changed anything - if not, then abort
-			if (nBins == currentBins && currentValues != null && Arrays.equals(currentValues, values))
+			if (nBins == currentBins && currentSignature != null && currentSignature.equals(sig))
 				return;
 
 			Histogram histogram = new Histogram(values, nBins);
@@ -263,11 +302,11 @@ public class HistogramDisplay implements ParameterChangeListener {
 
 			currentColumn = columnName;
 			currentBins = nBins;
-			currentValues = values;
+			currentSignature = sig;
 			this.model = model;
 		} else {
 			histogramChart.getHistogramData().clear();
-			currentValues = null;
+			currentSignature = null;
 		}
 	}
 

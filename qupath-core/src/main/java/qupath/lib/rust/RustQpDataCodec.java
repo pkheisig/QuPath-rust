@@ -48,7 +48,11 @@ import qupath.lib.roi.interfaces.ROI;
 import java.io.IOException;
 import java.lang.foreign.MemorySegment;
 import java.lang.foreign.ValueLayout;
+import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandles;
 import java.lang.ref.Cleaner;
+import java.lang.ref.Reference;
+import java.lang.reflect.Field;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.channels.FileChannel;
@@ -60,9 +64,12 @@ import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
@@ -195,6 +202,48 @@ public final class RustQpDataCodec {
     private static final boolean SIBLING_SIDECAR = Boolean.getBoolean("qupath.rust.siblingSidecar");
     private static final boolean LAZY_HIERARCHY = !"false".equalsIgnoreCase(System.getProperty("qupath.rust.lazyHierarchy", "true"));
     private static final int LAZY_DETECTION_THRESHOLD = Integer.getInteger("qupath.rust.lazyThreshold", 2000);
+    private static final int FAST_SAVE_THRESHOLD = Integer.getInteger("qupath.rust.fastSaveThreshold", 500);
+    private static final boolean DIRECT_TRANSCODE_ENABLED =
+            !"false".equalsIgnoreCase(System.getProperty("qupath.rust.directTranscode", "true"));
+    private static final boolean FAST_SAVE_ENABLED =
+            !"false".equalsIgnoreCase(System.getProperty("qupath.rust.fastSave", "true"));
+
+    private static final ValueLayout.OfFloat LE_FLOAT_UNALIGNED =
+            ValueLayout.JAVA_FLOAT_UNALIGNED.withOrder(ByteOrder.LITTLE_ENDIAN);
+
+    // Cached zero-allocation getter for NumericMeasurementList$FloatList.values (falls back to ml.values() if unavailable)
+    private static final Class<?> FLOAT_LIST_CLASS;
+    private static final MethodHandle MH_FLOAT_LIST_VALUES;
+
+    static {
+        Class<?> flc = null;
+        MethodHandle mh = null;
+        try {
+            flc = Class.forName("qupath.lib.measurements.NumericMeasurementList$FloatList");
+            Field f = flc.getDeclaredField("values");
+            f.setAccessible(true);
+            mh = MethodHandles.lookup().unreflectGetter(f);
+        } catch (Throwable ignored) {
+            flc = null;
+            mh = null;
+        }
+        FLOAT_LIST_CLASS = flc;
+        MH_FLOAT_LIST_VALUES = mh;
+    }
+
+    private static final class WriteHeaderMetaJson {
+        int dataFileVersion;
+        String serverWrapperJson;
+        String localeLanguage;
+        String localeCountry;
+        String localeVariant;
+        String localeScript;
+        String localeExtensions;
+        String imageType;
+        String stainsArg;
+        String workflowBase64;
+        String propertiesBase64;
+    }
 
     /**
      * Resolve the local NVMe cache path for a {@code .qpdata} file's {@code .qprust} sidecar.
@@ -224,6 +273,115 @@ public final class RustQpDataCodec {
             return localCacheSidecarPath(qpdataPath, srcSize, srcMtime);
         }
         return sidecarPath(qpdataPath);
+    }
+
+    /**
+     * Try loading an {@link ImageData} from an existing {@code .qprust} sidecar; on cache miss, attempt
+     * direct parallel Rust transcoding ({@code .qpdata -> .qprust}) before falling back to Java {@code ObjectInputStream}.
+     */
+    public static <T> ImageData<T> tryTranscodeAndReadSidecar(
+            Path qpdataPath, ImageServer<T> server, ServerBuilder<T> builder) {
+        ImageData<T> warm = tryReadSidecar(qpdataPath, server, builder);
+        if (warm != null) {
+            return warm;
+        }
+        if (!DIRECT_TRANSCODE_ENABLED || !RustQpDataBridge.isTranscodeAvailable() || qpdataPath == null) {
+            return null;
+        }
+        if (!transcodeIfMissing(qpdataPath)) {
+            return null;
+        }
+        return tryReadSidecar(qpdataPath, server, builder);
+    }
+
+    /**
+     * Try loading only a {@link PathObjectHierarchy} via {@code .qprust} sidecar (transcoding on cache miss).
+     * Returns {@code null} if unavailable or unsupported so {@code PathIO.readHierarchy} falls back cleanly to Java.
+     */
+    public static PathObjectHierarchy tryReadHierarchySidecar(Path qpdataPath) {
+        if (!RustCore.isAvailable() || qpdataPath == null) {
+            return null;
+        }
+        try {
+            if (!Files.isRegularFile(qpdataPath)) {
+                return null;
+            }
+            long srcSize = Files.size(qpdataPath);
+            long srcMtime = Files.getLastModifiedTime(qpdataPath).toMillis();
+            Path sidecar = resolveSidecarForRead(qpdataPath, srcSize, srcMtime);
+            if (sidecar == null && DIRECT_TRANSCODE_ENABLED && RustQpDataBridge.isTranscodeAvailable()) {
+                if (transcodeIfMissing(qpdataPath)) {
+                    sidecar = resolveSidecarForRead(qpdataPath, srcSize, srcMtime);
+                }
+            }
+            if (sidecar == null) {
+                return null;
+            }
+            long handle = RustCore.storeOpen(sidecar.toAbsolutePath().toString(), srcSize, srcMtime);
+            if (handle == 0L) {
+                return null;
+            }
+            RustCore.StoreView view = RustCore.storeView(handle);
+            String metaStr = RustCore.storeMetaJson(handle);
+            if (view == null || metaStr == null) {
+                RustCore.storeClose(handle);
+                return null;
+            }
+            StoreSession session = new StoreSession(handle, view);
+            Gson gson = GsonTools.getInstance();
+            MetaJson meta = gson.fromJson(metaStr, MetaJson.class);
+            if (meta == null) {
+                return null;
+            }
+            return reconstructHierarchyFromStore(session, meta, gson);
+        } catch (Exception e) {
+            logger.debug("Fast hierarchy sidecar load declined for {}: {}", qpdataPath, e.toString());
+            return null;
+        }
+    }
+
+    private static boolean transcodeIfMissing(Path qpdataPath) {
+        Path norm = qpdataPath.toAbsolutePath().normalize();
+        if (!WRITING_IN_FLIGHT.add(norm)) {
+            return false;
+        }
+        try {
+            if (!Files.isRegularFile(qpdataPath)) {
+                return false;
+            }
+            long srcSize = Files.size(qpdataPath);
+            long srcMtime = Files.getLastModifiedTime(qpdataPath).toMillis();
+            Path existing = resolveSidecarForRead(qpdataPath, srcSize, srcMtime);
+            if (existing != null) {
+                return true;
+            }
+            Path dstSidecar = resolveSidecarForWrite(qpdataPath, srcSize, srcMtime);
+            if (dstSidecar == null) {
+                return false;
+            }
+            if (dstSidecar.getParent() != null) {
+                Files.createDirectories(dstSidecar.getParent());
+            }
+            long t0 = System.nanoTime();
+            int rc = RustQpDataBridge.transcodeQpDataToQpRust(qpdataPath, dstSidecar, srcSize, srcMtime);
+            if (rc == 0) {
+                double ms = (System.nanoTime() - t0) / 1e6;
+                logger.info("Rust transcoded {} ({} MB) -> {} in {} ms",
+                        qpdataPath.getFileName(),
+                        String.format("%.1f", srcSize / (1024.0 * 1024.0)),
+                        dstSidecar.getFileName(),
+                        String.format("%.1f", ms));
+                return true;
+            }
+            logger.debug("Rust transcoder declined {} (rc={}), falling back to Java ObjectInputStream",
+                    qpdataPath.getFileName(), rc);
+            return false;
+        } catch (Throwable t) {
+            logger.debug("Rust transcoder exception for {}: {}", qpdataPath, t.toString());
+            return false;
+        } finally {
+            WRITING_IN_FLIGHT.remove(norm);
+        }
     }
 
     /**
@@ -262,156 +420,8 @@ public final class RustQpDataCodec {
                 return null;
             }
 
-            // Reconstruct PathClasses
-            PathClass[] classTable = new PathClass[meta.classes == null ? 0 : meta.classes.size()];
-            for (int i = 0; i < classTable.length; i++) {
-                ClassEntry ce = meta.classes.get(i);
-                if (ce != null && ce.name != null) {
-                    PathClass pc = PathClass.fromString(ce.name);
-                    if (ce.color != null)
-                        pc.setColor(ce.color);
-                    classTable[i] = pc;
-                }
-            }
-
-            // Reconstruct shared MeasurementList schemas
-            RustMeasurementList.Schema[] schemas = new RustMeasurementList.Schema[
-                    meta.measSchemas == null ? 0 : meta.measSchemas.size()];
-            for (int i = 0; i < schemas.length; i++) {
-                schemas[i] = new RustMeasurementList.Schema(meta.measSchemas.get(i));
-            }
-
             int nObj = (int) view.nObjects();
-            MemorySegment objsSeg = view.objects();
-            MemorySegment vertsSeg = view.verts();
-            MemorySegment wkbSeg = view.wkb();
-            MemorySegment measSeg = view.meas();
-
-            ThreadLocal<WKBReader> tlWkb = ThreadLocal.withInitial(() -> new WKBReader(GeometryTools.getDefaultFactory()));
-            final PathClass[] finalClassTable = classTable;
-            final RustMeasurementList.Schema[] finalSchemas = schemas;
-            final List<String> finalNames = meta.names;
-            final List<Map<String, String>> finalMetadatas = meta.metadatas;
-
-            // Fast native Rust summary scan (~2 ms for 1.4M objects, zero large Java array allocations!)
-            LazySummaryDto lazySum = null;
-            if (LAZY_HIERARCHY && nObj > LAZY_DETECTION_THRESHOLD) {
-                String sumJson = RustCore.storeLazySummaryJson(session.handle);
-                if (sumJson != null) {
-                    lazySum = gson.fromJson(sumJson, LazySummaryDto.class);
-                }
-            }
-
-            PathObjectHierarchy hierarchy = new PathObjectHierarchy();
-            boolean useLazy = lazySum != null
-                    && lazySum.n_detections >= LAZY_DETECTION_THRESHOLD
-                    && !lazySum.has_nested_det
-                    && lazySum.non_det != null;
-
-            if (useLazy) {
-                // Warm Rust R*-tree on dedicated low-priority thread (never saturate ForkJoinPool.commonPool())
-                scheduleWarmRtree(session);
-
-                Map<Integer, PathObject> nonDetMap = new HashMap<>(Math.max(16, lazySum.non_det.size() * 2));
-                for (LazyNonDetDto nd : lazySum.non_det) {
-                    PathObject po = reconstructOneObject(
-                            nd.idx, objsSeg, vertsSeg, wkbSeg, measSeg, session,
-                            finalClassTable, finalSchemas, finalNames, finalMetadatas, tlWkb);
-                    nonDetMap.put(nd.idx, po);
-                }
-
-                PathObject rootCandidate = nonDetMap.get(0);
-                if (rootCandidate instanceof PathRootObject) {
-                    long rHi = objsSeg.get(ValueLayout.JAVA_LONG, 0);
-                    long rLo = objsSeg.get(ValueLayout.JAVA_LONG, 8);
-                    if (rHi != 0L || rLo != 0L) {
-                        hierarchy.getRootObject().setIDBits(rHi, rLo);
-                    }
-                    nonDetMap.put(0, hierarchy.getRootObject());
-                }
-
-                Map<Integer, List<PathObject>> nonDetChildren = new HashMap<>();
-                for (LazyNonDetDto nd : lazySum.non_det) {
-                    if (nd.idx == 0) continue;
-                    PathObject parent = nonDetMap.get(nd.parent);
-                    PathObject child = nonDetMap.get(nd.idx);
-                    if (parent != null && child != null) {
-                        nonDetChildren.computeIfAbsent(nd.parent, k -> new ArrayList<>()).add(child);
-                    }
-                }
-                for (var entry : nonDetChildren.entrySet()) {
-                    nonDetMap.get(entry.getKey()).attachChildrenFast(entry.getValue().toArray(PathObject[]::new));
-                }
-
-                RustLazyHierarchyBacking backing = new RustLazyHierarchyBacking(
-                        session, nObj, lazySum.n_detections, lazySum.has_named_det,
-                        finalClassTable, finalSchemas, finalNames, finalMetadatas,
-                        nonDetMap);
-                Runnable materializer = () -> backing.materializeInto(hierarchy);
-                for (LazyNonDetDto nd : lazySum.non_det) {
-                    if (nd.lazy_det_children > 0) {
-                        PathObject parent = nonDetMap.get(nd.idx);
-                        if (parent != null) {
-                            parent.setLazyDetectionChildren(nd.lazy_det_children, materializer);
-                        }
-                    }
-                }
-                hierarchy.attachLazyRustBacking(backing);
-                hierarchy.attachRustStoreSparse(session, session.handle, nonDetMap);
-            } else {
-                PathObject[] objs = new PathObject[nObj];
-                int[] parentIdx = new int[nObj];
-                // Parallel eager reconstruction across CPU cores from read-only mmap'd CompactObject records
-                int chunk = 4096;
-                int nChunks = (nObj + chunk - 1) / chunk;
-                java.util.stream.IntStream.range(0, nChunks).parallel().forEach(ci -> {
-                    int start = ci * chunk;
-                    int end = Math.min(nObj, start + chunk);
-                    for (int i = start; i < end; i++) {
-                        long base = (long) i * RustCore.COMPACT_OBJECT_SIZE;
-                        parentIdx[i] = objsSeg.get(ValueLayout.JAVA_INT, base + 16);
-                        objs[i] = reconstructOneObject(
-                                i, objsSeg, vertsSeg, wkbSeg, measSeg, session,
-                                finalClassTable, finalSchemas, finalNames, finalMetadatas, tlWkb);
-                    }
-                });
-
-                scheduleWarmRtree(session);
-
-                if (nObj > 0 && objs[0] instanceof PathRootObject) {
-                    long rHi = objsSeg.get(ValueLayout.JAVA_LONG, 0);
-                    long rLo = objsSeg.get(ValueLayout.JAVA_LONG, 8);
-                    if (rHi != 0L || rLo != 0L) {
-                        hierarchy.getRootObject().setIDBits(rHi, rLo);
-                    }
-                    objs[0] = hierarchy.getRootObject();
-                }
-
-                int[] childCounts = new int[nObj];
-                for (int i = 1; i < nObj; i++) {
-                    int p = parentIdx[i];
-                    if (p >= 0 && p < nObj) childCounts[p]++;
-                }
-                PathObject[][] childrenByParent = new PathObject[nObj][];
-                int[] writeCursor = new int[nObj];
-                List<Integer> parentIndices = new ArrayList<>();
-                for (int i = 0; i < nObj; i++) {
-                    if (childCounts[i] > 0) {
-                        childrenByParent[i] = new PathObject[childCounts[i]];
-                        parentIndices.add(i);
-                    }
-                }
-                for (int i = 1; i < nObj; i++) {
-                    int p = parentIdx[i];
-                    if (p >= 0 && p < nObj && childrenByParent[p] != null) {
-                        childrenByParent[p][writeCursor[p]++] = objs[i];
-                    }
-                }
-                for (int p : parentIndices) {
-                    objs[p].attachChildrenFast(childrenByParent[p]);
-                }
-                hierarchy.attachRustStore(session, session.handle, objs);
-            }
+            PathObjectHierarchy hierarchy = reconstructHierarchyFromStore(session, meta, gson);
 
             ImageData.ImageType imgType = ImageData.ImageType.UNSET;
             if (meta.imageType != null) {
@@ -432,7 +442,7 @@ public final class RustQpDataCodec {
                     ? new ImageData<>(server, hierarchy, imgType)
                     : new ImageData<>(effectiveBuilder, hierarchy, imgType);
 
-            if (meta.stainsJson != null && !meta.stainsJson.isEmpty()) {
+            if (meta.stainsJson != null && !meta.stainsJson.isEmpty() && imageData.isBrightfield()) {
                 var stains = gson.fromJson(meta.stainsJson, ColorDeconvolutionStains.class);
                 if (stains != null)
                     imageData.setColorDeconvolutionStains(stains);
@@ -478,6 +488,161 @@ public final class RustQpDataCodec {
             logger.warn("Failed reading .qprust sidecar {}, falling back to .qpdata: {}", sidecar, e.toString());
             return null;
         }
+    }
+
+    private static PathObjectHierarchy reconstructHierarchyFromStore(
+            StoreSession session, MetaJson meta, Gson gson) {
+        RustCore.StoreView view = session.view;
+
+        // Reconstruct PathClasses (Bug #5 fix: never clobber existing PathClass colors!)
+        PathClass[] classTable = new PathClass[meta.classes == null ? 0 : meta.classes.size()];
+        for (int i = 0; i < classTable.length; i++) {
+            ClassEntry ce = meta.classes.get(i);
+            if (ce != null && ce.name != null) {
+                classTable[i] = PathClass.fromString(ce.name, ce.color);
+            }
+        }
+
+        // Reconstruct shared MeasurementList schemas
+        RustMeasurementList.Schema[] schemas = new RustMeasurementList.Schema[
+                meta.measSchemas == null ? 0 : meta.measSchemas.size()];
+        for (int i = 0; i < schemas.length; i++) {
+            schemas[i] = new RustMeasurementList.Schema(meta.measSchemas.get(i));
+        }
+
+        int nObj = (int) view.nObjects();
+        MemorySegment objsSeg = view.objects();
+        MemorySegment vertsSeg = view.verts();
+        MemorySegment wkbSeg = view.wkb();
+        MemorySegment measSeg = view.meas();
+
+        ThreadLocal<WKBReader> tlWkb = ThreadLocal.withInitial(() -> new WKBReader(GeometryTools.getDefaultFactory()));
+        final PathClass[] finalClassTable = classTable;
+        final RustMeasurementList.Schema[] finalSchemas = schemas;
+        final List<String> finalNames = meta.names;
+        final List<Map<String, String>> finalMetadatas = meta.metadatas;
+
+        // Fast native Rust summary scan (~1 ms for 1.4M objects, zero large Java array allocations!)
+        LazySummaryDto lazySum = null;
+        if (LAZY_HIERARCHY && nObj > LAZY_DETECTION_THRESHOLD) {
+            String sumJson = RustCore.storeLazySummaryJson(session.handle);
+            if (sumJson != null) {
+                lazySum = gson.fromJson(sumJson, LazySummaryDto.class);
+            }
+        }
+
+        PathObjectHierarchy hierarchy = new PathObjectHierarchy();
+        boolean useLazy = lazySum != null
+                && lazySum.n_detections >= LAZY_DETECTION_THRESHOLD
+                && !lazySum.has_nested_det
+                && lazySum.non_det != null;
+
+        if (useLazy) {
+            // Warm Rust 16-shard R*-tree on dedicated low-priority thread (never saturate ForkJoinPool.commonPool())
+            scheduleWarmRtree(session);
+
+            Map<Integer, PathObject> nonDetMap = new HashMap<>(Math.max(16, lazySum.non_det.size() * 2));
+            for (LazyNonDetDto nd : lazySum.non_det) {
+                PathObject po = reconstructOneObject(
+                        nd.idx, objsSeg, vertsSeg, wkbSeg, measSeg, session,
+                        finalClassTable, finalSchemas, finalNames, finalMetadatas, tlWkb);
+                nonDetMap.put(nd.idx, po);
+            }
+
+            PathObject rootCandidate = nonDetMap.get(0);
+            if (rootCandidate instanceof PathRootObject) {
+                long rHi = objsSeg.get(ValueLayout.JAVA_LONG, 0);
+                long rLo = objsSeg.get(ValueLayout.JAVA_LONG, 8);
+                if (rHi != 0L || rLo != 0L) {
+                    hierarchy.getRootObject().setIDBits(rHi, rLo);
+                }
+                nonDetMap.put(0, hierarchy.getRootObject());
+            }
+
+            Map<Integer, List<PathObject>> nonDetChildren = new HashMap<>();
+            for (LazyNonDetDto nd : lazySum.non_det) {
+                if (nd.idx == 0) continue;
+                PathObject parent = nonDetMap.get(nd.parent);
+                PathObject child = nonDetMap.get(nd.idx);
+                if (parent != null && child != null) {
+                    nonDetChildren.computeIfAbsent(nd.parent, k -> new ArrayList<>()).add(child);
+                }
+            }
+            for (var entry : nonDetChildren.entrySet()) {
+                nonDetMap.get(entry.getKey()).attachChildrenFast(entry.getValue().toArray(PathObject[]::new));
+            }
+
+            RustLazyHierarchyBacking backing = new RustLazyHierarchyBacking(
+                    session, nObj, lazySum.n_detections, lazySum.has_named_det,
+                    finalClassTable, finalSchemas, finalNames, finalMetadatas,
+                    nonDetMap);
+            Runnable materializer = () -> backing.materializeInto(hierarchy);
+            for (LazyNonDetDto nd : lazySum.non_det) {
+                if (nd.lazy_det_children > 0) {
+                    PathObject parent = nonDetMap.get(nd.idx);
+                    if (parent != null) {
+                        parent.setLazyDetectionChildren(nd.lazy_det_children, materializer);
+                    }
+                }
+            }
+            hierarchy.attachLazyRustBacking(backing);
+            hierarchy.attachRustStoreSparse(session, session.handle, nonDetMap);
+        } else {
+            PathObject[] objs = new PathObject[nObj];
+            int[] parentIdx = new int[nObj];
+            // Parallel eager reconstruction across CPU cores from read-only mmap'd CompactObject records
+            int chunk = 4096;
+            int nChunks = (nObj + chunk - 1) / chunk;
+            java.util.stream.IntStream.range(0, nChunks).parallel().forEach(ci -> {
+                int start = ci * chunk;
+                int end = Math.min(nObj, start + chunk);
+                for (int i = start; i < end; i++) {
+                    long base = (long) i * RustCore.COMPACT_OBJECT_SIZE;
+                    parentIdx[i] = objsSeg.get(ValueLayout.JAVA_INT, base + 16);
+                    objs[i] = reconstructOneObject(
+                            i, objsSeg, vertsSeg, wkbSeg, measSeg, session,
+                            finalClassTable, finalSchemas, finalNames, finalMetadatas, tlWkb);
+                }
+            });
+
+            scheduleWarmRtree(session);
+
+            if (nObj > 0 && objs[0] instanceof PathRootObject) {
+                long rHi = objsSeg.get(ValueLayout.JAVA_LONG, 0);
+                long rLo = objsSeg.get(ValueLayout.JAVA_LONG, 8);
+                if (rHi != 0L || rLo != 0L) {
+                    hierarchy.getRootObject().setIDBits(rHi, rLo);
+                }
+                objs[0] = hierarchy.getRootObject();
+            }
+
+            int[] childCounts = new int[nObj];
+            for (int i = 1; i < nObj; i++) {
+                int p = parentIdx[i];
+                if (p >= 0 && p < nObj) childCounts[p]++;
+            }
+            PathObject[][] childrenByParent = new PathObject[nObj][];
+            int[] writeCursor = new int[nObj];
+            List<Integer> parentIndices = new ArrayList<>();
+            for (int i = 0; i < nObj; i++) {
+                if (childCounts[i] > 0) {
+                    childrenByParent[i] = new PathObject[childCounts[i]];
+                    parentIndices.add(i);
+                }
+            }
+            for (int i = 1; i < nObj; i++) {
+                int p = parentIdx[i];
+                if (p >= 0 && p < nObj && childrenByParent[p] != null) {
+                    childrenByParent[p][writeCursor[p]++] = objs[i];
+                }
+            }
+            for (int p : parentIndices) {
+                objs[p].attachChildrenFast(childrenByParent[p]);
+            }
+            hierarchy.attachRustStore(session, session.handle, objs);
+        }
+
+        return hierarchy;
     }
 
     private static PathObject reconstructOneObject(
@@ -563,16 +728,24 @@ public final class RustQpDataCodec {
                     }
                 }
                 obj = PathObjects.createCellObject(roi, nucRoi, pc, ml);
+                if ((objFlags & 1) != 0) obj.setLocked(true);
             }
-            case KIND_TILE -> obj = PathObjects.createTileObject(roi, pc, ml);
-            case KIND_DETECTION -> obj = PathObjects.createDetectionObject(roi, pc, ml);
+            case KIND_TILE -> {
+                obj = PathObjects.createTileObject(roi, pc, ml);
+                if ((objFlags & 1) != 0) obj.setLocked(true);
+            }
+            case KIND_DETECTION -> {
+                obj = PathObjects.createDetectionObject(roi, pc, ml);
+                if ((objFlags & 1) != 0) obj.setLocked(true);
+            }
             default -> obj = roi != null ? PathObjects.createDetectionObject(roi, pc, ml) : new PathRootObject();
         }
 
         if (uuidHi != 0L || uuidLo != 0L) {
             obj.setIDBits(uuidHi, uuidLo);
         }
-        if ((objFlags & 2) != 0 && pc == null) {
+        // Bug #6b fix: always restore custom per-object color whenever bit 1 is set, even if pc != null
+        if ((objFlags & 2) != 0) {
             obj.setColor(color);
         }
         if (nameIdx >= 0 && finalNames != null && nameIdx < finalNames.size()) {
@@ -770,6 +943,223 @@ public final class RustQpDataCodec {
     }
 
     /**
+     * Try writing an {@link ImageData} to a stock-compatible {@code .qpdata} file via the parallel Rust saver.
+     * <p>
+     * Uses the live mmap'd store directly when the hierarchy is lazy &amp; unmodified (zero materialization!),
+     * or flushes a fast streaming {@code .qprust} store and encodes {@code .qpdata} in parallel with Rayon,
+     * warming the local NVMe sidecar cache in the same step.
+     * Returns {@code false} if any object/property requires standard Java {@code ObjectOutputStream} fallback.
+     */
+    public static boolean tryWriteQpDataFast(
+            Path qpdataPath,
+            ImageData<?> imageData,
+            String serverWrapperJson,
+            int dataFileVersion,
+            Map<String, Object> serializableProperties) {
+        return tryWriteQpDataFast(qpdataPath, imageData, serverWrapperJson, dataFileVersion, serializableProperties, false);
+    }
+
+    /**
+     * Overload allowing tests to force fast Rust save regardless of object count threshold.
+     */
+    public static boolean tryWriteQpDataFast(
+            Path qpdataPath,
+            ImageData<?> imageData,
+            String serverWrapperJson,
+            int dataFileVersion,
+            Map<String, Object> serializableProperties,
+            boolean forceEvenIfSmall) {
+        if (!FAST_SAVE_ENABLED || !RustQpDataBridge.isStoreWriteQpDataAvailable()
+                || qpdataPath == null || imageData == null) {
+            return false;
+        }
+        PathObjectHierarchy hierarchy = imageData.getHierarchy();
+        if (hierarchy == null || hierarchy.getTMAGrid() != null) {
+            return false;
+        }
+        if (serializableProperties != null) {
+            for (Object val : serializableProperties.values()) {
+                if (!isSimpleStandaloneProperty(val, 0)) {
+                    logger.debug("Skipping parallel Rust .qpdata save due to complex property type {}",
+                            val.getClass().getName());
+                    return false;
+                }
+            }
+        }
+
+        long t0 = System.nanoTime();
+        boolean useV4 = qupath.lib.io.PathIO.getRequestedDataFileVersion() >= 4;
+        String headerJson = buildWriteHeaderJson(imageData, serverWrapperJson, dataFileVersion, serializableProperties);
+        if (headerJson == null) {
+            return false;
+        }
+
+        // Fast path A: clean, unmodified lazy Rust-backed hierarchy — save straight from existing mmap'd store!
+        RustLazyHierarchyBacking lazy = hierarchy.getLazyRustBacking();
+        if (!imageData.isChanged() && lazy != null && !lazy.isMaterialized()) {
+            try {
+                int rc = RustQpDataBridge.storeWriteQpData(lazy.getStoreHandle(), qpdataPath, headerJson, useV4);
+                if (rc == 0) {
+                    double ms = (System.nanoTime() - t0) / 1e6;
+                    logger.info("Rust saved clean lazy hierarchy to {} in {} ms",
+                            qpdataPath.getFileName(), String.format("%.1f", ms));
+                    return true;
+                }
+            } finally {
+                Reference.reachabilityFence(lazy.session);
+            }
+        }
+
+        // Fast path B: modified or freshly constructed hierarchy above threshold
+        if (!forceEvenIfSmall && hierarchy.nObjects() < FAST_SAVE_THRESHOLD) {
+            return false;
+        }
+
+        Path tmpStore = null;
+        long handle = 0L;
+        try {
+            Path cacheHint = localCacheSidecarPath(qpdataPath, 0L, 0L);
+            Path tmpDir = (cacheHint != null && cacheHint.getParent() != null)
+                    ? cacheHint.getParent()
+                    : qpdataPath.toAbsolutePath().normalize().getParent();
+            if (tmpDir != null) {
+                Files.createDirectories(tmpDir);
+            }
+            tmpStore = (tmpDir != null ? tmpDir : Path.of("."))
+                    .resolve("qpsave_" + ProcessHandle.current().pid() + "_" + System.nanoTime() + ".qprust.tmp");
+
+            if (!writeSidecarToPath(tmpStore, 0L, 0L, imageData, true)) {
+                return false;
+            }
+            handle = RustCore.storeOpen(tmpStore.toAbsolutePath().toString(), 0L, 0L);
+            if (handle == 0L) {
+                return false;
+            }
+            int rc = RustQpDataBridge.storeWriteQpData(handle, qpdataPath, headerJson, useV4);
+            RustCore.storeClose(handle);
+            handle = 0L;
+            if (rc != 0) {
+                return false;
+            }
+
+            // Warm the local NVMe sidecar cache for the newly written .qpdata by patching (srcSize, srcMtime) in place!
+            try {
+                long newSize = Files.size(qpdataPath);
+                long newMtime = Files.getLastModifiedTime(qpdataPath).toMillis();
+                Path sidecar = resolveSidecarForWrite(qpdataPath, newSize, newMtime);
+                if (sidecar != null) {
+                    if (sidecar.getParent() != null) {
+                        Files.createDirectories(sidecar.getParent());
+                    }
+                    try (FileChannel fc = FileChannel.open(tmpStore, StandardOpenOption.WRITE)) {
+                        ByteBuffer hdrPatch = ByteBuffer.allocate(16).order(ByteOrder.LITTLE_ENDIAN);
+                        hdrPatch.putLong(newSize);
+                        hdrPatch.putLong(newMtime);
+                        hdrPatch.flip();
+                        fc.write(hdrPatch, 16L);
+                    }
+                    try {
+                        Files.move(tmpStore, sidecar, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+                    } catch (AtomicMoveNotSupportedException e) {
+                        Files.move(tmpStore, sidecar, StandardCopyOption.REPLACE_EXISTING);
+                    }
+                    tmpStore = null;
+                }
+            } catch (Exception ignored) {
+                // Non-fatal: .qpdata is already saved cleanly
+            }
+
+            double ms = (System.nanoTime() - t0) / 1e6;
+            logger.info("Rust saved {} ({} objects) in {} ms",
+                    qpdataPath.getFileName(), hierarchy.nObjects(), String.format("%.1f", ms));
+            return true;
+        } catch (Throwable t) {
+            logger.debug("Parallel Rust .qpdata save declined for {}, falling back to Java: {}",
+                    qpdataPath, t.toString());
+            return false;
+        } finally {
+            if (handle != 0L) {
+                RustCore.storeClose(handle);
+            }
+            if (tmpStore != null) {
+                try {
+                    Files.deleteIfExists(tmpStore);
+                } catch (IOException ignored) {}
+            }
+        }
+    }
+
+    private static boolean isSimpleStandaloneProperty(Object v, int depth) {
+        if (v == null || v instanceof String || v instanceof Number || v instanceof Boolean || v instanceof Enum<?>) {
+            return true;
+        }
+        if (depth > 8) {
+            return false;
+        }
+        if (v instanceof Map<?, ?> map) {
+            for (var e : map.entrySet()) {
+                if (!isSimpleStandaloneProperty(e.getKey(), depth + 1)
+                        || !isSimpleStandaloneProperty(e.getValue(), depth + 1)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        if (v instanceof Collection<?> col) {
+            for (Object item : col) {
+                if (!isSimpleStandaloneProperty(item, depth + 1)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        return false;
+    }
+
+    private static String buildWriteHeaderJson(
+            ImageData<?> imageData,
+            String serverWrapperJson,
+            int dataFileVersion,
+            Map<String, Object> serializableProperties) {
+        try {
+            WriteHeaderMetaJson hdr = new WriteHeaderMetaJson();
+            hdr.dataFileVersion = dataFileVersion;
+            hdr.serverWrapperJson = serverWrapperJson;
+            Locale loc = Locale.getDefault(Locale.Category.FORMAT);
+            hdr.localeLanguage = loc.getLanguage();
+            hdr.localeCountry = loc.getCountry();
+            hdr.localeVariant = loc.getVariant();
+            hdr.localeScript = loc.getScript();
+            hdr.localeExtensions = "";
+            hdr.imageType = imageData.getImageType() == null ? "UNSET" : imageData.getImageType().name();
+            ColorDeconvolutionStains stains = imageData.getColorDeconvolutionStains();
+            if (stains != null) {
+                hdr.stainsArg = ColorDeconvolutionStains.getColorDeconvolutionStainsAsString(stains, 32);
+            }
+            Workflow wf = imageData.getHistoryWorkflow();
+            if (wf != null && !wf.isEmpty()) {
+                try (var baos = new java.io.ByteArrayOutputStream();
+                     var oos = new java.io.ObjectOutputStream(baos)) {
+                    oos.writeObject(wf);
+                    oos.flush();
+                    hdr.workflowBase64 = java.util.Base64.getEncoder().encodeToString(baos.toByteArray());
+                }
+            }
+            Map<String, Object> propMap = serializableProperties != null ? new HashMap<>(serializableProperties) : new HashMap<>();
+            try (var baos = new java.io.ByteArrayOutputStream();
+                 var oos = new java.io.ObjectOutputStream(baos)) {
+                oos.writeObject(propMap);
+                oos.flush();
+                hdr.propertiesBase64 = java.util.Base64.getEncoder().encodeToString(baos.toByteArray());
+            }
+            return GsonTools.getInstance().toJson(hdr);
+        } catch (Exception e) {
+            logger.debug("Failed building header metadata JSON for Rust .qpdata save: {}", e.toString());
+            return null;
+        }
+    }
+
+    /**
      * Write {@code .qprust} sidecar synchronously using a streaming 2-pass {@link FileChannel} writer.
      * <p>
      * Uses only a single 4 MB reusable direct {@link ByteBuffer} instead of materializing gigabyte vertex
@@ -784,6 +1174,23 @@ public final class RustQpDataCodec {
         if (!WRITING_IN_FLIGHT.add(norm))
             return false;
 
+        try {
+            long srcSize = Files.size(qpdataPath);
+            long srcMtime = Files.getLastModifiedTime(qpdataPath).toMillis();
+            Path sidecar = resolveSidecarForWrite(qpdataPath, srcSize, srcMtime);
+            if (sidecar == null)
+                return false;
+            return writeSidecarToPath(sidecar, srcSize, srcMtime, imageData, false);
+        } catch (Throwable t) {
+            logger.warn("Failed writing .qprust sidecar for {}: {}", qpdataPath, t.toString());
+            return false;
+        } finally {
+            WRITING_IN_FLIGHT.remove(norm);
+        }
+    }
+
+    private static boolean writeSidecarToPath(
+            Path sidecar, long srcSize, long srcMtime, ImageData<?> imageData, boolean strictForQpDataSave) {
         long t0 = System.nanoTime();
         Path tmp = null;
         try {
@@ -801,14 +1208,11 @@ public final class RustQpDataCodec {
                     safeProps.put(e.getKey(), v);
                 } else if (v instanceof java.io.Serializable) {
                     serializableProps.put(e.getKey(), v);
-                } else {
+                } else if (!strictForQpDataSave) {
                     logger.debug("Skipping .qprust sidecar due to non-Serializable property {} ({})", e.getKey(), v.getClass().getName());
                     return false;
                 }
             }
-
-            long srcSize = Files.size(qpdataPath);
-            long srcMtime = Files.getLastModifiedTime(qpdataPath).toMillis();
 
             // Flatten hierarchy in pre-order (parent always before child)
             List<PathObject> flatObjs = new ArrayList<>(4096);
@@ -819,6 +1223,9 @@ public final class RustQpDataCodec {
             Map<PathClass, Integer> classIdxMap = new HashMap<>();
             List<ClassEntry> classList = new ArrayList<>();
             Map<List<String>, Integer> schemaIdxMap = new HashMap<>();
+            IdentityHashMap<List<String>, Integer> schemaIdentityMap = new IdentityHashMap<>();
+            List<String> lastNamesRef = null;
+            int lastSchemaIdx = -1;
             List<List<String>> schemaList = new ArrayList<>();
             List<String> namesList = new ArrayList<>();
             List<Map<String, String>> metasList = new ArrayList<>();
@@ -836,6 +1243,14 @@ public final class RustQpDataCodec {
             // Pass 1: build metadata tables and compute exact section sizes without allocating vertex/measurement buffers
             for (int i = 0; i < nObj; i++) {
                 PathObject o = flatObjs.get(i);
+                if (strictForQpDataSave) {
+                    if (o instanceof TMACoreObject) {
+                        return false;
+                    }
+                    if (!Double.isNaN(o.getClassProbability())) {
+                        return false;
+                    }
+                }
                 PathClass pc = o.getPathClass();
                 if (pc != null) {
                     classIdxMap.computeIfAbsent(pc, k -> {
@@ -849,6 +1264,9 @@ public final class RustQpDataCodec {
 
                 ROI roi = o.getROI();
                 if (roi != null) {
+                    if (strictForQpDataSave && roi.getC() != -1) {
+                        return false;
+                    }
                     long packed = measureRoiStorage(roi, ((long) i) << 1, wkbCache, wkbWriter);
                     byte kind = (byte) (packed >>> 56);
                     long len = packed & 0x00FF_FFFF_FFFF_FFFFL;
@@ -858,6 +1276,9 @@ public final class RustQpDataCodec {
                 if (o instanceof PathCellObject cell && cell.hasNucleus()) {
                     ROI nRoi = cell.getNucleusROI();
                     if (nRoi != null) {
+                        if (strictForQpDataSave && nRoi.getC() != -1) {
+                            return false;
+                        }
                         long packed = measureRoiStorage(nRoi, (((long) i) << 1) | 1L, wkbCache, wkbWriter);
                         byte kind = (byte) (packed >>> 56);
                         long len = packed & 0x00FF_FFFF_FFFF_FFFFL;
@@ -873,10 +1294,22 @@ public final class RustQpDataCodec {
                     int sz = ml.size();
                     if (sz > 0) {
                         List<String> names = ml.getNames();
-                        sIdx = schemaIdxMap.computeIfAbsent(names, k -> {
-                            schemaList.add(List.copyOf(k));
-                            return schemaList.size() - 1;
-                        });
+                        if (names == lastNamesRef) {
+                            sIdx = lastSchemaIdx;
+                        } else {
+                            Integer idHit = schemaIdentityMap.get(names);
+                            if (idHit != null) {
+                                sIdx = idHit;
+                            } else {
+                                sIdx = schemaIdxMap.computeIfAbsent(names, k -> {
+                                    schemaList.add(List.copyOf(k));
+                                    return schemaList.size() - 1;
+                                });
+                                schemaIdentityMap.put(names, sIdx);
+                            }
+                            lastNamesRef = names;
+                            lastSchemaIdx = sIdx;
+                        }
                         mLen = sz;
                         totalMeasF32 += sz;
                     }
@@ -901,7 +1334,7 @@ public final class RustQpDataCodec {
 
             if (totalVertsF32 > MAX_U32 || totalWkbBytes > MAX_U32 || totalMeasF32 > MAX_U32) {
                 logger.warn("Skipping .qprust sidecar for {}: section exceeds u32 offset limit (verts={}, wkb={}, meas={})",
-                        qpdataPath, totalVertsF32, totalWkbBytes, totalMeasF32);
+                        sidecar, totalVertsF32, totalWkbBytes, totalMeasF32);
                 return false;
             }
 
@@ -948,16 +1381,14 @@ public final class RustQpDataCodec {
             long wkbOff = align8(vertsOff + totalVertsF32 * 4L);
             long measOff = align8(wkbOff + totalWkbBytes);
 
-            Path sidecar = resolveSidecarForWrite(qpdataPath, srcSize, srcMtime);
-            if (sidecar == null)
-                return false;
             if (sidecar.getParent() != null) {
                 Files.createDirectories(sidecar.getParent());
             }
-            tmp = sidecar.resolveSibling(sidecar.getFileName().toString() + ".tmp." + ProcessHandle.current().pid());
+            tmp = sidecar.resolveSibling(sidecar.getFileName().toString() + ".tmp." + ProcessHandle.current().pid() + "." + System.nanoTime());
 
             // Pass 2: stream header, metadata, CompactObjects, vertices, WKB blobs, and measurements sequentially
             ByteBuffer buf = ByteBuffer.allocateDirect(STREAM_BUF_BYTES).order(ByteOrder.LITTLE_ENDIAN);
+            MemorySegment bufSeg = MemorySegment.ofBuffer(buf);
             try (FileChannel ch = FileChannel.open(tmp,
                     StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.WRITE)) {
                 long pos = 0L;
@@ -1100,18 +1531,18 @@ public final class RustQpDataCodec {
                 pos += objBytesLen;
                 pos = writePadding(ch, buf, pos, vertsOff);
 
-                // 4. Vertices (f32 little-endian, streamed directly)
+                // 4. Vertices (f32 little-endian, bulk-copied into direct buffer)
                 float[] polyScratch = new float[256];
                 for (int i = 0; i < nObj; i++) {
                     PathObject o = flatObjs.get(i);
                     ROI roi = o.getROI();
                     if (roi != null) {
-                        polyScratch = streamRoiVerts(ch, buf, roi, polyScratch);
+                        polyScratch = streamRoiVerts(ch, buf, bufSeg, roi, polyScratch);
                     }
                     if (o instanceof PathCellObject cell && cell.hasNucleus()) {
                         ROI nRoi = cell.getNucleusROI();
                         if (nRoi != null) {
-                            polyScratch = streamRoiVerts(ch, buf, nRoi, polyScratch);
+                            polyScratch = streamRoiVerts(ch, buf, bufSeg, nRoi, polyScratch);
                         }
                     }
                 }
@@ -1130,16 +1561,40 @@ public final class RustQpDataCodec {
                 pos += totalWkbBytes;
                 pos = writePadding(ch, buf, pos, measOff);
 
-                // 6. Measurements (f32 little-endian, streamed directly without holding all floats in heap)
+                // 6. Measurements (f32 little-endian, direct bulk float[] copies for FloatList & RustMeasurementList)
+                float[] measScratch = new float[64];
                 for (int i = 0; i < nObj; i++) {
                     int mLen = measLens[i];
                     if (mLen <= 0) continue;
                     MeasurementList ml = flatObjs.get(i).getMeasurementList();
-                    double[] vals = ml.values();
-                    int nAvail = vals.length;
-                    for (int m = 0; m < mLen; m++) {
-                        ensureSpace(ch, buf, 4);
-                        buf.putFloat(m < nAvail ? (float) vals[m] : Float.NaN);
+                    if (ml instanceof RustMeasurementList rml && rml.getSharedSchemaIfUnmodified() != null) {
+                        if (mLen > measScratch.length) {
+                            measScratch = new float[Math.max(mLen, measScratch.length * 2)];
+                        }
+                        for (int m = 0; m < mLen; m++) {
+                            measScratch[m] = (float) rml.getDirectByIndex(m);
+                        }
+                        writeFloats(ch, buf, bufSeg, measScratch, 0, mLen);
+                    } else if (FLOAT_LIST_CLASS != null && MH_FLOAT_LIST_VALUES != null && FLOAT_LIST_CLASS.isInstance(ml)) {
+                        float[] raw = (float[]) MH_FLOAT_LIST_VALUES.invoke(ml);
+                        int nAvail = raw == null ? 0 : Math.min(raw.length, mLen);
+                        if (nAvail > 0) {
+                            writeFloats(ch, buf, bufSeg, raw, 0, nAvail);
+                        }
+                        for (int m = nAvail; m < mLen; m++) {
+                            ensureSpace(ch, buf, 4);
+                            buf.putFloat(Float.NaN);
+                        }
+                    } else {
+                        if (mLen > measScratch.length) {
+                            measScratch = new float[Math.max(mLen, measScratch.length * 2)];
+                        }
+                        double[] vals = ml.values();
+                        int nAvail = vals.length;
+                        for (int m = 0; m < mLen; m++) {
+                            measScratch[m] = m < nAvail ? (float) vals[m] : Float.NaN;
+                        }
+                        writeFloats(ch, buf, bufSeg, measScratch, 0, mLen);
                     }
                 }
                 flushBuffer(ch, buf);
@@ -1159,14 +1614,12 @@ public final class RustQpDataCodec {
                     String.format("%.1f", ms));
             return true;
         } catch (Throwable t) {
-            logger.warn("Failed writing .qprust sidecar for {}: {}", qpdataPath, t.toString());
+            logger.warn("Failed writing .qprust sidecar {}: {}", sidecar, t.toString());
             if (tmp != null) {
                 try {
                     Files.deleteIfExists(tmp);
                 } catch (IOException ignored) {}
             }
-        } finally {
-            WRITING_IN_FLIGHT.remove(norm);
         }
         return false;
     }
@@ -1198,6 +1651,26 @@ public final class RustQpDataCodec {
             int chunk = Math.min(buf.remaining(), data.length - off);
             buf.put(data, off, chunk);
             off += chunk;
+        }
+    }
+
+    private static void writeFloats(
+            FileChannel ch, ByteBuffer buf, MemorySegment bufSeg,
+            float[] src, int srcOff, int len) throws IOException {
+        int off = srcOff;
+        int rem = len;
+        while (rem > 0) {
+            int availFloats = buf.remaining() >>> 2;
+            if (availFloats == 0) {
+                flushBuffer(ch, buf);
+                availFloats = buf.remaining() >>> 2;
+            }
+            int chunk = Math.min(availFloats, rem);
+            int bytePos = buf.position();
+            MemorySegment.copy(src, off, bufSeg, LE_FLOAT_UNALIGNED, bytePos, chunk);
+            buf.position(bytePos + (chunk << 2));
+            off += chunk;
+            rem -= chunk;
         }
     }
 
@@ -1265,17 +1738,15 @@ public final class RustQpDataCodec {
         return ((long) (kind & 0xFF) << 56) | (len & 0x00FF_FFFF_FFFF_FFFFL);
     }
 
-    private static float[] streamRoiVerts(FileChannel ch, ByteBuffer buf, ROI roi, float[] polyScratch) throws IOException {
+    private static float[] streamRoiVerts(
+            FileChannel ch, ByteBuffer buf, MemorySegment bufSeg, ROI roi, float[] polyScratch) throws IOException {
         if (roi instanceof PolygonROI poly) {
             int nFloats = poly.getNumPoints() * 2;
             if (nFloats > polyScratch.length) {
                 polyScratch = new float[Math.max(nFloats, polyScratch.length * 2)];
             }
             poly.copyCoordinatesInterleaved(polyScratch, 0);
-            for (int i = 0; i < nFloats; i++) {
-                ensureSpace(ch, buf, 4);
-                buf.putFloat(polyScratch[i]);
-            }
+            writeFloats(ch, buf, bufSeg, polyScratch, 0, nFloats);
         } else if (roi instanceof RectangleROI || roi instanceof EllipseROI) {
             ensureSpace(ch, buf, 16);
             buf.putFloat((float) roi.getBoundsX());
@@ -1290,11 +1761,16 @@ public final class RustQpDataCodec {
             buf.putFloat((float) line.getY2());
         } else if (roi instanceof PointsROI || roi instanceof PolylineROI) {
             List<Point2> pts = roi.getAllPoints();
-            for (Point2 p : pts) {
-                ensureSpace(ch, buf, 8);
-                buf.putFloat((float) p.getX());
-                buf.putFloat((float) p.getY());
+            int nFloats = pts.size() * 2;
+            if (nFloats > polyScratch.length) {
+                polyScratch = new float[Math.max(nFloats, polyScratch.length * 2)];
             }
+            for (int i = 0; i < pts.size(); i++) {
+                Point2 p = pts.get(i);
+                polyScratch[i * 2] = (float) p.getX();
+                polyScratch[i * 2 + 1] = (float) p.getY();
+            }
+            writeFloats(ch, buf, bufSeg, polyScratch, 0, nFloats);
         }
         return polyScratch;
     }

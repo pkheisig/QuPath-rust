@@ -63,11 +63,13 @@ import java.awt.Shape;
 import java.awt.geom.Line2D;
 import java.awt.geom.Rectangle2D;
 import java.awt.image.BufferedImage;
-import java.lang.ref.WeakReference;
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
@@ -109,19 +111,26 @@ public class HierarchyOverlay extends AbstractOverlay {
 	 */
 	private final transient DetectionComparator comparator = new DetectionComparator();
 
+	private static final int MAX_LAZY_VECTOR_DETECTIONS = 25_000;
+	private static final int MAX_OVERLAY_SERVER_CACHE_SIZE = 2;
+
+	private long lastPaintedHierarchyEventCount = -1L;
+
 	private static final class CachedOverlayEntry {
-		// WeakReference avoids pinning the ImageData key via PathHierarchyImageServer.imageData inside WeakHashMap
-		final WeakReference<PathHierarchyImageServer> serverRef;
+		final PathHierarchyImageServer server;
 		long hierarchyEventCount;
 
 		CachedOverlayEntry(PathHierarchyImageServer server, long hierarchyEventCount) {
-			this.serverRef = new WeakReference<>(server);
+			this.server = server;
 			this.hierarchyEventCount = hierarchyEventCount;
 		}
 	}
 
-	private final Map<ImageData<BufferedImage>, CachedOverlayEntry> overlayServerCache =
-			Collections.synchronizedMap(new WeakHashMap<>());
+	// Bounded LRU (max 2 entries) with strong server references so tiles in regionStore are never
+	// orphaned by premature GC; evicted entries explicitly clear their regionStore tiles, and
+	// resetImageData() clears everything to prevent strong leaks.
+	private final LinkedHashMap<ImageData<BufferedImage>, CachedOverlayEntry> overlayServerCache =
+			new LinkedHashMap<>(4, 0.75f, true);
 
 	/**
 	 * Constructor. Note that a {@link HierarchyOverlay} cannot adapt very efficient to changes in {@link ImageData}, and therefore 
@@ -141,25 +150,44 @@ public class HierarchyOverlay extends AbstractOverlay {
 	private void updateOverlayServer() {
 		if (imageData == null) {
 			overlayServer = null;
+			lastPaintedHierarchyEventCount = -1L;
 			return;
 		}
 		long eventCount = imageData.getHierarchy() != null ? imageData.getHierarchy().getEventCount() : -1L;
+		PathHierarchyImageServer toClearStale = null;
+		PathHierarchyImageServer toClearEvicted = null;
 		synchronized (overlayServerCache) {
 			CachedOverlayEntry entry = overlayServerCache.get(imageData);
-			PathHierarchyImageServer cachedServer = entry != null ? entry.serverRef.get() : null;
-			if (entry != null && cachedServer != null) {
+			if (entry != null && entry.server != null) {
 				if (entry.hierarchyEventCount != eventCount) {
-					if (regionStore != null)
-						regionStore.clearCacheForServer(cachedServer);
+					toClearStale = entry.server;
 					entry.hierarchyEventCount = eventCount;
 				}
-				overlayServer = cachedServer;
+				overlayServer = entry.server;
 			} else {
 				PathHierarchyImageServer created = new PathHierarchyImageServer(imageData, getOverlayOptions());
 				overlayServerCache.put(imageData, new CachedOverlayEntry(created, eventCount));
+				if (overlayServerCache.size() > MAX_OVERLAY_SERVER_CACHE_SIZE) {
+					var iter = overlayServerCache.entrySet().iterator();
+					if (iter.hasNext()) {
+						var eldest = iter.next();
+						if (eldest.getKey() != imageData) {
+							iter.remove();
+							if (eldest.getValue() != null)
+								toClearEvicted = eldest.getValue().server;
+						}
+					}
+				}
 				overlayServer = created;
 			}
 		}
+		if (regionStore != null) {
+			if (toClearStale != null)
+				regionStore.clearCacheForServer(toClearStale);
+			if (toClearEvicted != null)
+				regionStore.clearCacheForServer(toClearEvicted);
+		}
+		lastPaintedHierarchyEventCount = eventCount;
 	}
 
 
@@ -175,6 +203,7 @@ public class HierarchyOverlay extends AbstractOverlay {
 		}
 		this.imageData = null;
 		this.overlayServer = null;
+		this.lastPaintedHierarchyEventCount = -1L;
 	}
 	
 
@@ -190,6 +219,21 @@ public class HierarchyOverlay extends AbstractOverlay {
 		PathObjectHierarchy hierarchy = imageData == null ? null : imageData.getHierarchy();
 		if (hierarchy == null)
 			return;
+
+		// Never paint stale overlay tiles if hierarchy changed (e.g. background classifier) before FX listener ran
+		long currentEventCount = hierarchy.getEventCount();
+		if (lastPaintedHierarchyEventCount != currentEventCount) {
+			if (lastPaintedHierarchyEventCount != -1L && regionStore != null && overlayServer != null) {
+				regionStore.clearCacheForServer(overlayServer);
+			}
+			lastPaintedHierarchyEventCount = currentEventCount;
+			synchronized (overlayServerCache) {
+				CachedOverlayEntry entry = overlayServerCache.get(imageData);
+				if (entry != null) {
+					entry.hierarchyEventCount = currentEventCount;
+				}
+			}
+		}
 		
 		if (!isVisible() && hierarchy.getSelectionModel().noSelection())
 			return;
@@ -252,9 +296,21 @@ public class HierarchyOverlay extends AbstractOverlay {
 				&& overlayOptions.getDetectionDisplayMode() != OverlayOptions.DetectionDisplayMode.CENTROIDS
 				&& (!overlayOptions.getShowNames() || !lazyBacking.hasNamedDetections());
 
-		Collection<PathObject> paintableDetections = (showDetections && downsampleFactor <= 1.0 && !useLazyRustOverlay) ?
-				hierarchy.getAllDetectionsForRegion(region) :
-				Collections.emptyList();
+		Collection<PathObject> paintableDetections = Collections.emptyList();
+		boolean paintedLazyVectorsDirectly = false;
+		if (showDetections && downsampleFactor <= 1.0) {
+			if (useLazyRustOverlay) {
+				// Reconstruct ONLY visible viewport detections from mmap'd .qprust without full materialization
+				List<PathObject> lazyViewport = PathHierarchyImageServer.readLazyDetectionsForRegion(
+						lazyBacking, region, MAX_LAZY_VECTOR_DETECTIONS, overlayOptions);
+				if (lazyViewport != null) {
+					paintableDetections = lazyViewport;
+					paintedLazyVectorsDirectly = true;
+				}
+			} else {
+				paintableDetections = hierarchy.getAllDetectionsForRegion(region);
+			}
+		}
 
 		Collection<PathObject> paintableAnnotations = showAnnotations ?
 				hierarchy.getAnnotationsForRegion(region) :
@@ -267,8 +323,12 @@ public class HierarchyOverlay extends AbstractOverlay {
 		// Paint detection objects, if required
 		long startTime = System.currentTimeMillis();
 		if (overlayOptions.getShowDetections()) {
-			// If we aren't downsampling by much, or we're upsampling, paint directly - making sure to paint the right number of times, and in the right order
-			if (overlayServer == null || regionStore == null || !paintableDetections.isEmpty()) {
+			if (paintedLazyVectorsDirectly) {
+				if (!paintableDetections.isEmpty()) {
+					g2d.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_OFF);
+					PathObjectPainter.paintSpecifiedObjects(g2d, paintableDetections, overlayOptions, hierarchy.getSelectionModel(), downsampleFactor);
+				}
+			} else if (overlayServer == null || regionStore == null || !paintableDetections.isEmpty()) {
 				Collection<PathObject> detectionsToPaint;
 				try {
 					detectionsToPaint = new TreeSet<>(comparator);
@@ -540,28 +600,36 @@ public class HierarchyOverlay extends AbstractOverlay {
 	}
 
 	private void clearAllCachedOverlays() {
-		if (regionStore != null) {
-			synchronized (overlayServerCache) {
-				for (CachedOverlayEntry entry : overlayServerCache.values()) {
-					PathHierarchyImageServer s = entry != null ? entry.serverRef.get() : null;
-					if (s != null)
-						regionStore.clearCacheForServer(s);
-				}
+		List<PathHierarchyImageServer> serversToClear = new ArrayList<>();
+		synchronized (overlayServerCache) {
+			for (CachedOverlayEntry entry : overlayServerCache.values()) {
+				if (entry != null && entry.server != null)
+					serversToClear.add(entry.server);
 			}
 		}
-		if (regionStore != null && overlayServer != null)
-			regionStore.clearCacheForServer(overlayServer);
+		PathHierarchyImageServer currentServer = this.overlayServer;
+		if (regionStore != null) {
+			for (PathHierarchyImageServer s : serversToClear) {
+				regionStore.clearCacheForServer(s);
+			}
+			if (currentServer != null && !serversToClear.contains(currentServer))
+				regionStore.clearCacheForServer(currentServer);
+		}
 		syncCurrentEventCount();
 	}
 
 	private void syncCurrentEventCount() {
 		ImageData<BufferedImage> current = this.imageData;
-		if (current == null || current.getHierarchy() == null)
+		if (current == null || current.getHierarchy() == null) {
+			this.lastPaintedHierarchyEventCount = -1L;
 			return;
+		}
+		long eventCount = current.getHierarchy().getEventCount();
+		this.lastPaintedHierarchyEventCount = eventCount;
 		synchronized (overlayServerCache) {
 			CachedOverlayEntry entry = overlayServerCache.get(current);
 			if (entry != null) {
-				entry.hierarchyEventCount = current.getHierarchy().getEventCount();
+				entry.hierarchyEventCount = eventCount;
 			}
 		}
 	}

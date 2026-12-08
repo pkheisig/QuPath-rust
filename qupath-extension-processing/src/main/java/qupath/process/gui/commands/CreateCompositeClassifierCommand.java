@@ -21,7 +21,12 @@
 
 package qupath.process.gui.commands;
 
+import javafx.application.Platform;
+import javafx.event.ActionEvent;
 import javafx.geometry.Pos;
+import javafx.scene.Cursor;
+import javafx.scene.Node;
+import javafx.scene.Scene;
 import javafx.scene.control.Button;
 import javafx.scene.control.ButtonType;
 import javafx.scene.control.Dialog;
@@ -31,6 +36,7 @@ import javafx.scene.control.Tooltip;
 import javafx.scene.layout.BorderPane;
 import javafx.scene.layout.GridPane;
 import javafx.scene.layout.Priority;
+import javafx.stage.Stage;
 import org.controlsfx.control.ListSelectionView;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -42,6 +48,7 @@ import qupath.lib.classifiers.object.ObjectClassifiers;
 import qupath.lib.common.GeneralTools;
 import qupath.lib.gui.QuPathGUI;
 import qupath.lib.gui.tools.GuiTools;
+import qupath.lib.images.ImageData;
 import qupath.lib.plugins.workflow.DefaultScriptableWorkflowStep;
 import qupath.lib.plugins.workflow.WorkflowStep;
 import qupath.lib.projects.Project;
@@ -50,12 +57,17 @@ import qupath.process.gui.commands.ml.ProjectClassifierBindings;
 import java.awt.image.BufferedImage;
 import java.io.File;
 import java.io.IOException;
-import java.util.AbstractMap;
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
-import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
 /**
@@ -83,12 +95,8 @@ public class CreateCompositeClassifierCommand implements Runnable {
 	public void run() {
 		
 		ListSelectionView<ClassifierWrapper<BufferedImage>> view = GuiTools.createListSelectionView();
-		try {
-			updateAvailableClassifiers(view);
-		} catch (IOException e) {
-			Dialogs.showErrorNotification(title, e);
-			logger.error(e.getMessage(), e);
-		}
+		AtomicLong refreshSeq = new AtomicLong();
+		refreshAvailableClassifiersAsync(view, refreshSeq);
 		
 		String instructions = 
 				"Move individual classifiers to the column on the right to be included in the composite classifier.\n" +
@@ -111,11 +119,6 @@ public class CreateCompositeClassifierCommand implements Runnable {
 		
 		Button btnSave = new Button("Save");
 		btnSave.setTooltip(new Tooltip("Save the composite classifier without applying it"));
-		btnSave.setOnAction(e -> {
-			tryToSave(qupath.getProject(), view.getTargetItems(), tfName.getText());
-			tfName.requestFocus();
-			btnSave.requestFocus();
-		});
 		
 		GridPaneUtils.addGridRow(paneName, 0, 0, "Enter a name for the composite classifier", labelName, tfName, btnSave);
 		paneName.setHgap(5.0);
@@ -124,33 +127,108 @@ public class CreateCompositeClassifierCommand implements Runnable {
 		pane.setTop(labelInstructions);
 		pane.setBottom(paneName);
 		
-//		var scene = new Scene(pane);
 		var dialog = new Dialog<ButtonType>();
 		dialog.initOwner(qupath.getStage());
 		dialog.setTitle(title);
 		dialog.getDialogPane().setContent(pane);
 		dialog.getDialogPane().getButtonTypes().setAll(ButtonType.APPLY, ButtonType.CANCEL);
-		var btnApply = dialog.getDialogPane().lookupButton(ButtonType.APPLY);
-		if (btnApply instanceof Button)
-			((Button)btnApply).setText("Save & apply");
-		var option = dialog.showAndWait();
-		
-		// Apply to the current image
-		if (option.orElse(ButtonType.CANCEL).equals(ButtonType.APPLY)) {
+		Node btnApply = dialog.getDialogPane().lookupButton(ButtonType.APPLY);
+		if (btnApply instanceof Button button)
+			button.setText("Save & apply");
+
+		btnSave.setOnAction(e -> runSaveAsync(dialog, btnSave, btnApply, view, tfName, false));
+		if (btnApply != null) {
+			btnApply.addEventFilter(ActionEvent.ACTION, e -> {
+				e.consume();
+				runSaveAsync(dialog, btnSave, btnApply, view, tfName, true);
+			});
+		}
+
+		dialog.setOnShown(e -> {
+			Scene scene = dialog.getDialogPane().getScene();
+			var window = scene == null ? null : scene.getWindow();
+			if (window != null) {
+				window.focusedProperty().addListener((v, o, n) -> {
+					if (n)
+						refreshAvailableClassifiersAsync(view, refreshSeq);
+				});
+			}
+		});
+
+		dialog.showAndWait();
+	}
+
+	private void runSaveAsync(Dialog<ButtonType> dialog, Button btnSave, Node btnApply,
+			ListSelectionView<ClassifierWrapper<BufferedImage>> view, TextField tfName, boolean applyToImage) {
+		Project<BufferedImage> project = qupath.getProject();
+		ImageData<BufferedImage> imageData = applyToImage ? qupath.getImageData() : null;
+		List<ClassifierWrapper<BufferedImage>> wrappers = new ArrayList<>(view.getTargetItems());
+		String rawName = tfName.getText();
+
+		if (wrappers.size() < 2) {
+			Dialogs.showErrorMessage(title, "At least two different classifiers must be selected to create a composite!");
+			return;
+		}
+
+		btnSave.setDisable(true);
+		if (btnApply != null)
+			btnApply.setDisable(true);
+		Scene dialogScene = dialog.getDialogPane().getScene();
+		Stage mainStage = qupath.getStage();
+		Scene mainScene = mainStage == null ? null : mainStage.getScene();
+		if (dialogScene != null)
+			dialogScene.setCursor(Cursor.WAIT);
+		if (mainScene != null)
+			mainScene.setCursor(Cursor.WAIT);
+
+		ObjectClassifierLoadCommand.CLASSIFIER_RUN_POOL.execute(() -> {
+			boolean succeeded = false;
 			try {
-				var entry = tryToSave(qupath.getProject(), view.getTargetItems(), tfName.getText());
-				var classifier = entry == null ? null : entry.getValue();
-				var name = entry == null ? null : entry.getKey();
-//				var classifier = tryToBuild(view.getTargetItems());
-				if (classifier == null)
+				var composite = buildCompositeOffFx(wrappers);
+				if (composite == null) {
+					Platform.runLater(() -> Dialogs.showErrorMessage(title,
+							"At least two different classifiers must be selected to create a composite!"));
 					return;
-				var imageData = qupath.getImageData();
-				if (imageData != null) {
-					var pathObjects = classifier.getCompatibleObjects(imageData);
-					if (pathObjects.isEmpty()) {
-						Dialogs.showWarningNotification(title, "No compatible objects found for " + name);
-					} else {
-						var missingCounts = classifier.getMissingFeatures(imageData, pathObjects);
+				}
+
+				String name = rawName == null ? null : GeneralTools.stripInvalidFilenameChars(rawName);
+				if (project != null && name != null && !name.isBlank()) {
+					if (project.getObjectClassifiers().contains(name)) {
+						String existingName = name;
+						Boolean overwrite = callOnFxThread(() -> Dialogs.showConfirmDialog(
+								title, "Overwrite existing classifier called '" + existingName + "'?"));
+						if (!Boolean.TRUE.equals(overwrite))
+							return;
+					}
+					logger.info("Saving classifier to project as {}", name);
+					project.getObjectClassifiers().put(name, composite);
+					ObjectClassifierLoadCommand.invalidateCachedClassifier(project, name);
+					String savedProjectName = name;
+					Platform.runLater(() -> Dialogs.showInfoNotification(title,
+							"Classifier written to project as " + savedProjectName));
+				} else {
+					String defaultName = name;
+					File file = callOnFxThread(() -> FileChoosers.promptToSaveFile(
+							title,
+							defaultName == null ? null : new File(defaultName),
+							FileChoosers.createExtensionFilter("JSON", ".json")));
+					if (file == null)
+						return;
+					logger.info("Writing classifier to {}", file.getAbsolutePath());
+					name = file.getAbsolutePath().replaceAll("\\\\", "/");
+					ObjectClassifiers.writeClassifier(composite, file.toPath());
+					String writtenPath = file.getAbsolutePath();
+					Platform.runLater(() -> Dialogs.showInfoNotification(title,
+							"Classifier written to " + writtenPath));
+				}
+
+				if (applyToImage && imageData != null) {
+					final String savedName = name;
+					var pathObjects = composite.getCompatibleObjects(imageData);
+					String missingWarningText = null;
+					boolean noCompatible = pathObjects.isEmpty();
+					if (!noCompatible) {
+						var missingCounts = composite.getMissingFeatures(imageData, pathObjects);
 						if (!missingCounts.isEmpty()) {
 							var sb = new StringBuilder("There are missing features!\n");
 							int n = pathObjects.size();
@@ -162,27 +240,80 @@ public class CreateCompositeClassifierCommand implements Runnable {
 									.append("\n");
 							}
 							if (missingCounts.size() == 1)
-								Dialogs.showWarningNotification("Missing features", "Missing feature: " + missingCounts.keySet().iterator().next() + "\n\nSee the log for more details.");
+								missingWarningText = "Missing feature: " + missingCounts.keySet().iterator().next() + "\n\nSee the log for more details.";
 							else
-								Dialogs.showWarningNotification("Missing features", missingCounts.size() + " missing features!\n\nSee the log for more details.");
+								missingWarningText = missingCounts.size() + " missing features!\n\nSee the log for more details.";
 							logger.warn(sb.toString());
 						} else {
 							logger.debug("No missing features found");
 						}
 					}
-					if (classifier.classifyObjects(imageData, pathObjects, true) > 0)
-						imageData.getHierarchy().fireObjectClassificationsChangedEvent(classifier, pathObjects);
-					if (name != null && !name.isBlank()) {
-						logger.debug("Adding object classifier '{}' to the workflow", name);
-						imageData.getHistoryWorkflow().addStep(
-								createObjectClassifierStep(Collections.singletonList(name)));
-					} else
-						logger.warn("Object classifier has no name, so cannot be written to the workflow - sorry...");
+					int nClassified = composite.classifyObjects(imageData, pathObjects, true);
+					final String finalMissingWarning = missingWarningText;
+					Platform.runLater(() -> {
+						if (noCompatible) {
+							Dialogs.showWarningNotification(title, "No compatible objects found for " + savedName);
+						} else if (finalMissingWarning != null) {
+							Dialogs.showWarningNotification("Missing features", finalMissingWarning);
+						}
+						if (nClassified > 0)
+							imageData.getHierarchy().fireObjectClassificationsChangedEvent(composite, pathObjects);
+						if (savedName != null && !savedName.isBlank()) {
+							logger.debug("Adding object classifier '{}' to the workflow", savedName);
+							imageData.getHistoryWorkflow().addStep(
+									createObjectClassifierStep(Collections.singletonList(savedName)));
+						} else {
+							logger.warn("Object classifier has no name, so cannot be written to the workflow - sorry...");
+						}
+					});
 				}
+				succeeded = true;
 			} catch (Exception e) {
-				Dialogs.showErrorMessage(title, e);
 				logger.error(e.getMessage(), e);
+				Platform.runLater(() -> Dialogs.showErrorMessage(title, e));
+			} finally {
+				final boolean closeDialog = applyToImage && succeeded;
+				Platform.runLater(() -> {
+					if (dialogScene != null)
+						dialogScene.setCursor(Cursor.DEFAULT);
+					if (mainScene != null)
+						mainScene.setCursor(Cursor.DEFAULT);
+					btnSave.setDisable(false);
+					if (btnApply != null)
+						btnApply.setDisable(false);
+					if (closeDialog && dialog.isShowing()) {
+						dialog.setResult(ButtonType.APPLY);
+						dialog.close();
+					} else if (!applyToImage && dialog.isShowing()) {
+						tfName.requestFocus();
+						btnSave.requestFocus();
+					}
+				});
 			}
+		});
+	}
+
+	private static <T> T callOnFxThread(Supplier<T> supplier) {
+		if (Platform.isFxApplicationThread())
+			return supplier.get();
+		CompletableFuture<T> future = new CompletableFuture<>();
+		Platform.runLater(() -> {
+			try {
+				future.complete(supplier.get());
+			} catch (Throwable t) {
+				future.completeExceptionally(t);
+			}
+		});
+		try {
+			return future.get();
+		} catch (InterruptedException e) {
+			Thread.currentThread().interrupt();
+			return null;
+		} catch (ExecutionException e) {
+			Throwable cause = e.getCause();
+			if (cause instanceof RuntimeException re)
+				throw re;
+			throw new RuntimeException(cause);
 		}
 	}
 	
@@ -193,84 +324,57 @@ public class CreateCompositeClassifierCommand implements Runnable {
 						);
 	}
 
-	
-	
-	private static ObjectClassifier<BufferedImage> tryToBuild(Collection<ClassifierWrapper<BufferedImage>> wrappers) throws IOException {
+	private static ObjectClassifier<BufferedImage> buildCompositeOffFx(Collection<ClassifierWrapper<BufferedImage>> wrappers) throws IOException {
 		var classifiers = new LinkedHashSet<ObjectClassifier<BufferedImage>>();
 		for (var wrapper : wrappers) {
-			classifiers.add(wrapper.getClassifier());
+			var classifier = wrapper.getClassifier();
+			if (classifier != null)
+				classifiers.add(classifier);
 		}
-		if (classifiers.size() < 2) {
-			Dialogs.showErrorMessage(title, "At least two different classifiers must be selected to create a composite!");
+		if (classifiers.size() < 2)
 			return null;
-		}
 		return ObjectClassifiers.createCompositeClassifier(classifiers);
 	}
 	
-	
 	/**
-	 * Try to save a composite classifier to a project or file.
-	 * @param project
-	 * @param wrappers
-	 * @param name 
-	 * @return an entry containing the classifier and the name used to save it, or null if the classifier was not saved.
-	 *         If the name is a file path, it should be properly escaped so that it may be used in a script.
-	 */
-	private static Map.Entry<String, ObjectClassifier<BufferedImage>> tryToSave(Project<BufferedImage> project, Collection<ClassifierWrapper<BufferedImage>> wrappers, String name) {
-		try {
-			var composite = tryToBuild(wrappers);
-			if (composite == null)
-				return null;
-			
-			name = name == null ? null : GeneralTools.stripInvalidFilenameChars(name);
-			if (project != null && name != null && !name.isBlank()) {
-				if (project.getObjectClassifiers().contains(name)) {
-					if (!Dialogs.showConfirmDialog(title, "Overwrite existing classifier called '" + name + "'?"))
-						return null;
-				}
-				logger.info("Saving classifier to project as {}", name);
-				project.getObjectClassifiers().put(name, composite);
-				Dialogs.showInfoNotification(title, "Classifier written to project as " + name);
-			} else {
-				var file = FileChoosers.promptToSaveFile(title, name == null ? null : new File(name),
-						FileChoosers.createExtensionFilter("JSON", ".json"));
-				if (file != null) {
-					logger.info("Writing classifier to {}", file.getAbsolutePath());
-					name = file.getAbsolutePath().replaceAll("\\\\", "/");
-					ObjectClassifiers.writeClassifier(composite, file.toPath());
-					Dialogs.showInfoNotification(title, "Classifier written to " + file.getAbsolutePath());
-				} else
-					return null;
-			}
-			return new AbstractMap.SimpleImmutableEntry<>(name, composite);
-//			return composite;
-		} catch (Exception e) {
-			Dialogs.showErrorMessage(title, e);
-			logger.error(e.getMessage(), e);
-			return null;
-		}
-		
-	}
-	
-		
-	
-	/**
-	 * Ensure we have all classifiers for the current project represented.
+	 * Ensure we have all classifiers for the current project represented asynchronously without blocking the FX thread,
+	 * preserving existing target/source selection.
 	 * @param view
-	 * @throws IOException
+	 * @param refreshSeq
 	 */
-	private void updateAvailableClassifiers(ListSelectionView<ClassifierWrapper<BufferedImage>> view) throws IOException {
+	private void refreshAvailableClassifiersAsync(ListSelectionView<ClassifierWrapper<BufferedImage>> view, AtomicLong refreshSeq) {
 		var project = qupath.getProject();
+		long seq = refreshSeq.incrementAndGet();
 		if (project == null)
 			return;
-		var manager = project.getObjectClassifiers();
-		var source = view.getSourceItems();
-		var target = view.getTargetItems();
-		for (String name : manager.getNames()) {
-			var wrapper = new ProjectClassifierWrapper<>(project, name);
-			if (!source.contains(wrapper) && !target.contains(wrapper))
-				source.add(wrapper);
-		}
+		ObjectClassifierLoadCommand.CLASSIFIER_IO_POOL.execute(() -> {
+			if (seq != refreshSeq.get())
+				return;
+			try {
+				var names = new ArrayList<>(project.getObjectClassifiers().getNames());
+				Set<String> nameSet = new HashSet<>(names);
+				Platform.runLater(() -> {
+					if (seq != refreshSeq.get())
+						return;
+					var source = view.getSourceItems();
+					var target = view.getTargetItems();
+					source.removeIf(w -> w instanceof ProjectClassifierWrapper<?> pw
+							&& project.equals(pw.project)
+							&& !nameSet.contains(pw.name));
+					for (String name : names) {
+						var wrapper = new ProjectClassifierWrapper<>(project, name);
+						if (!source.contains(wrapper) && !target.contains(wrapper))
+							source.add(wrapper);
+					}
+				});
+			} catch (IOException e) {
+				logger.error(e.getMessage(), e);
+				Platform.runLater(() -> {
+					if (seq == refreshSeq.get())
+						Dialogs.showErrorNotification(title, e);
+				});
+			}
+		});
 	}
 	
 	
@@ -292,6 +396,11 @@ public class CreateCompositeClassifierCommand implements Runnable {
 		
 		@Override
 		public ObjectClassifier<T> getClassifier() throws IOException {
+			if (project != null) {
+				var cached = ObjectClassifierLoadCommand.loadProjectClassifierCached(project, name);
+				if (cached != null)
+					return cached;
+			}
 			return project.getObjectClassifiers().get(name);
 		}
 		

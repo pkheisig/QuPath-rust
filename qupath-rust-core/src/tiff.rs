@@ -6,7 +6,7 @@
 //! Eliminates Bio-Formats' synchronized reader pool and Java byte-copying overhead
 //! by using OS positional I/O (`pread` / `seek_read`) + Rayon parallel tile decoding.
 
-use flate2::read::ZlibDecoder;
+use flate2::{Decompress, FlushDecompress, Status};
 use parking_lot::{Mutex, RwLock};
 use quick_xml::events::Event;
 use quick_xml::Reader;
@@ -14,7 +14,6 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::Read;
 use std::os::raw::c_char;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -1272,7 +1271,7 @@ impl TiffHandle {
         }
     }
 
-    fn decompress_block(
+    fn decompress_block_into(
         &self,
         ifd: &Ifd,
         block_idx: usize,
@@ -1280,150 +1279,155 @@ impl TiffHandle {
         block_w: usize,
         block_h: usize,
         samples: usize,
-    ) -> Result<Vec<u8>, String> {
-        let bps = (ifd.bits_per_sample / 8) as usize;
-        let expected_len = block_w * block_h * samples * bps;
-
-        let mut decoded = match ifd.compression {
-            1 => compressed.to_vec(),
-            8 | 32946 => {
-                let mut dec = ZlibDecoder::new(compressed);
-                let mut out = Vec::with_capacity(expected_len);
-                dec.read_to_end(&mut out).map_err(|e| format!("deflate: {e}"))?;
-                out
-            }
-            5 => {
-                // Use libtiff-compatible LZW decoding (yield_on_full stops as soon as expected_len
-                // bytes are decoded instead of choking on trailing padding or missing EOI codes).
-                let mut dec = weezl::decode::Configuration::with_tiff_size_switch(weezl::BitOrder::Msb, 8)
-                    .with_yield_on_full_buffer(true)
-                    .build();
-                let mut out = vec![0u8; expected_len];
-                let mut in_pos = 0usize;
-                let mut out_pos = 0usize;
-                while out_pos < expected_len && in_pos < compressed.len() {
-                    let res = dec.decode_bytes(&compressed[in_pos..], &mut out[out_pos..]);
-                    in_pos += res.consumed_in;
-                    out_pos += res.consumed_out;
-                    match res.status {
-                        Ok(weezl::LzwStatus::Done) | Ok(weezl::LzwStatus::NoProgress) => break,
-                        Ok(weezl::LzwStatus::Ok) => {
-                            if res.consumed_in == 0 && res.consumed_out == 0 {
-                                break;
-                            }
-                        }
-                        Err(e) => {
-                            if out_pos >= expected_len {
-                                break;
-                            }
-                            return Err(format!(
-                                "lzw: {e} (block={block_idx}, in={in_pos}/{}, out={out_pos}/{expected_len})",
-                                compressed.len()
-                            ));
-                        }
-                    }
-                }
-                out
-            }
-            50000 => zstd::bulk::decompress(compressed, expected_len.max(1024 * 1024))
-                .map_err(|e| format!("zstd: {e}"))?,
-            32773 => decode_packbits(compressed, expected_len),
-            7 => {
-                // JPEG (prepend JPEGTables if present)
-                if let Some(ref tables) = ifd.jpeg_tables {
-                    if tables.len() >= 4 && compressed.len() >= 2 {
-                        let mut merged = Vec::with_capacity(tables.len() + compressed.len());
-                        merged.extend_from_slice(&tables[..tables.len() - 2]); // strip EOI
-                        merged.extend_from_slice(&compressed[2..]); // strip SOI
-                        let mut decoder = zune_jpeg::JpegDecoder::new(merged);
-                        decoder.decode().map_err(|e| format!("jpeg: {e:?}"))?
-                    } else {
-                        let mut decoder = zune_jpeg::JpegDecoder::new(compressed);
-                        decoder.decode().map_err(|e| format!("jpeg: {e:?}"))?
-                    }
-                } else {
-                    let mut decoder = zune_jpeg::JpegDecoder::new(compressed);
-                    decoder.decode().map_err(|e| format!("jpeg: {e:?}"))?
-                }
-            }
-            c => return Err(format!("Unsupported compression {c}")),
-        };
-
-        if decoded.len() < expected_len {
-            decoded.resize(expected_len, 0);
-        }
-
-        // Apply TIFF predictor reversal (and convert endianness to native)
-        match ifd.predictor {
-            2 => {
-                // Horizontal differencing predictor (integer samples)
-                reverse_predictor_2(&mut decoded, block_w, block_h, samples, bps, self.endian);
-            }
-            3 => {
-                // Floating-point horizontal differencing predictor (IEEE 754)
-                // Predictor 3 stores bytes in MSB-to-LSB order per row across samples, then converts to native endianness!
-                reverse_predictor_3(&mut decoded, block_w, block_h, samples, bps);
-                return Ok(decoded);
-            }
-            _ => {
-                // No predictor: fix endianness if file endian != native endian
-                fix_endianness(&mut decoded, bps, self.endian);
-            }
-        }
-
-        Ok(decoded)
-    }
-
-    fn decode_block(
-        &self,
-        ifd: &Ifd,
-        block_idx: usize,
-        block_w: usize,
-        block_h: usize,
-        samples: usize,
-    ) -> Result<Vec<u8>, String> {
-        let bps = (ifd.bits_per_sample / 8) as usize;
-        let expected_len = block_w * block_h * samples * bps;
-        if block_idx >= ifd.offsets.len() || block_idx >= ifd.byte_counts.len() {
-            return Ok(vec![0u8; expected_len]);
-        }
-        let off = ifd.offsets[block_idx];
-        let count = ifd.byte_counts[block_idx];
-        if count == 0 || off == 0 {
-            return Ok(vec![0u8; expected_len]);
-        }
-        if off.saturating_add(count) > self.file_len {
-            return Err(format!("TIFF tile out of bounds: off={off} count={count}"));
-        }
-
-        let mut compressed = vec![0u8; count as usize];
-        self.reader.read_at_exact(off, &mut compressed).map_err(|e| e.to_string())?;
-        self.decompress_block(ifd, block_idx, &compressed, block_w, block_h, samples)
-    }
-
-    /// Read a tile region `(x, y, w, h)` at pyramid `level` (in level pixel coordinates!)
-    /// for all channels (`channel_idx < 0`) or a single channel (`channel_idx >= 0`).
-    /// Output is planar native-endian bytes: channel `k` occupies `[k * w * h * bps .. (k+1) * w * h * bps]`.
-    /// Executes all SMB/TIFF reads inside the dedicated `IO_POOL` so foreground compute (`compositor.rs`)
-    /// is never starved by slow network reads and never work-steals SMB I/O onto the JavaFX thread.
-    pub fn read_level_region(
-        &self,
-        level: usize,
-        x: u32,
-        y: u32,
-        w: u32,
-        h: u32,
-        z: u32,
-        t: u32,
-        channels: &[u32],
-        out: &mut [u8],
+        dst: &mut [u8],
     ) -> Result<(), String> {
-        crate::cache::io_pool().install(|| {
-            self.read_level_region_inner(level, x, y, w, h, z, t, channels, out)
+        let bps = (ifd.bits_per_sample / 8) as usize;
+        let expected_len = block_w * block_h * samples * bps;
+        if dst.len() < expected_len {
+            return Err(format!(
+                "decompress dst too small: {} < {}",
+                dst.len(),
+                expected_len
+            ));
+        }
+        let out = &mut dst[..expected_len];
+
+        DECODE_TLS.with(|cell| {
+            let mut tls = cell.borrow_mut();
+            if ifd.predictor == 3 {
+                if tls.raw_buf.len() < expected_len {
+                    tls.raw_buf.resize(expected_len, 0);
+                }
+                let DecodeTls {
+                    ref mut deflate,
+                    ref mut raw_buf,
+                    ..
+                } = *tls;
+                let res = decompress_raw_into(
+                    deflate,
+                    ifd,
+                    block_idx,
+                    compressed,
+                    &mut raw_buf[..expected_len],
+                );
+                if res.is_ok() {
+                    reverse_predictor_3_into(
+                        &mut raw_buf[..expected_len],
+                        out,
+                        block_w,
+                        block_h,
+                        samples,
+                        bps,
+                    );
+                }
+                trim_tls_buf(raw_buf);
+                res
+            } else {
+                decompress_raw_into(&mut tls.deflate, ifd, block_idx, compressed, out)?;
+                match ifd.predictor {
+                    2 => reverse_predictor_2(out, block_w, block_h, samples, bps, self.endian),
+                    _ => fix_endianness(out, bps, self.endian),
+                }
+                Ok(())
+            }
         })
     }
 
-    fn read_level_region_inner(
+    fn decompress_block_tls_with<F>(
+        &self,
+        ifd: &Ifd,
+        block_idx: usize,
+        compressed: &[u8],
+        block_w: usize,
+        block_h: usize,
+        samples: usize,
+        f: F,
+    ) -> Result<(), String>
+    where
+        F: FnOnce(&[u8]),
+    {
+        let bps = (ifd.bits_per_sample / 8) as usize;
+        let expected_len = block_w * block_h * samples * bps;
+
+        DECODE_TLS.with(|cell| {
+            let mut tls = cell.borrow_mut();
+            if tls.tile_buf.len() < expected_len {
+                tls.tile_buf.resize(expected_len, 0);
+            }
+            let res = if ifd.predictor == 3 {
+                if tls.raw_buf.len() < expected_len {
+                    tls.raw_buf.resize(expected_len, 0);
+                }
+                let DecodeTls {
+                    ref mut deflate,
+                    ref mut raw_buf,
+                    ref mut tile_buf,
+                } = *tls;
+                let r = decompress_raw_into(
+                    deflate,
+                    ifd,
+                    block_idx,
+                    compressed,
+                    &mut raw_buf[..expected_len],
+                );
+                if r.is_ok() {
+                    reverse_predictor_3_into(
+                        &mut raw_buf[..expected_len],
+                        &mut tile_buf[..expected_len],
+                        block_w,
+                        block_h,
+                        samples,
+                        bps,
+                    );
+                }
+                trim_tls_buf(raw_buf);
+                r
+            } else {
+                let DecodeTls {
+                    ref mut deflate,
+                    ref mut tile_buf,
+                    ..
+                } = *tls;
+                let r = decompress_raw_into(
+                    deflate,
+                    ifd,
+                    block_idx,
+                    compressed,
+                    &mut tile_buf[..expected_len],
+                );
+                if r.is_ok() {
+                    match ifd.predictor {
+                        2 => reverse_predictor_2(
+                            &mut tile_buf[..expected_len],
+                            block_w,
+                            block_h,
+                            samples,
+                            bps,
+                            self.endian,
+                        ),
+                        _ => fix_endianness(&mut tile_buf[..expected_len], bps, self.endian),
+                    }
+                }
+                r
+            };
+            if res.is_ok() {
+                f(&tls.tile_buf[..expected_len]);
+            }
+            trim_tls_buf(&mut tls.tile_buf);
+            res
+        })
+    }
+
+    /// Read a tile region `(x, y, w, h)` at pyramid `level` (in level pixel coordinates!)
+    /// for the requested `channels`.
+    /// Output is planar native-endian bytes: channel `k` occupies `[k * w * h * bps .. (k+1) * w * h * bps]`.
+    ///
+    /// Decouples SMB/file I/O from CPU decompression:
+    /// 1. Phase 1 issues coalesced `read_at_exact` reads inside `crate::cache::io_pool()` (6–8 threads).
+    /// 2. Phase 2 hands raw compressed buffers to the global Rayon pool (`rayon::prelude::*`) for
+    ///    parallel decompression + SIMD predictor reversal across all CPU cores, decoding exact full
+    ///    tiles directly into `out` with zero intermediate allocation or memcpy.
+    pub fn read_level_region(
         &self,
         level: usize,
         x: u32,
@@ -1448,13 +1452,16 @@ impl TiffHandle {
                 plane_bytes * channels.len()
             ));
         }
+        if channels.is_empty() || w == 0 || h == 0 {
+            return Ok(());
+        }
 
         if lvl.channels_per_ifd > 1 {
             // Interleaved multi-sample IFD (e.g., RGB)
             let p_idx = self.plane_index(z, 0, t);
             let ifd = &lvl.planes[p_idx];
             let spp = ifd.samples_per_pixel as usize;
-            let raw = self.read_single_ifd_region(ifd, x, y, w, h, spp)?;
+            let raw = self.read_single_ifd_region_decoupled(ifd, x, y, w, h, spp)?;
             let npix = (w as usize) * (h as usize);
             if ifd.planar_config == 1 {
                 let ch_planes: Vec<(usize, &mut [u8])> = channels
@@ -1505,27 +1512,297 @@ impl TiffHandle {
             return Ok(());
         }
 
-        // Separate IFD per channel (standard OME-TIFF / multiplex IF!)
-        // Decode ALL requested channels in parallel with Rayon!
-        let chunks: Vec<(u32, &mut [u8])> = channels
-            .iter()
-            .copied()
-            .zip(out.chunks_exact_mut(plane_bytes))
-            .collect();
+        // Separate IFD per channel (standard OME-TIFF / multiplex IF):
+        // Plan all block reads across ALL requested channels so SMB reads coalesce optimally,
+        // execute I/O on `io_pool()`, then decompress on the global Rayon pool across all CPU cores!
+        let dst_stride = (w as usize) * bps;
+        let mut reqs: Vec<ChannelBlockReq> = Vec::with_capacity(channels.len() * 4);
 
-        chunks
-            .into_par_iter()
-            .try_for_each(|(c, dst)| -> Result<(), String> {
-                let p_idx = self.plane_index(z, c, t);
-                let ifd = lvl
-                    .planes
-                    .get(p_idx)
-                    .ok_or_else(|| format!("Plane index {p_idx} out of range"))?;
-                self.read_single_ifd_region_into(ifd, x, y, w, h, 1, dst)
-            })
+        for (chan_slot, &c) in channels.iter().enumerate() {
+            let p_idx = self.plane_index(z, c, t);
+            let ifd = lvl
+                .planes
+                .get(p_idx)
+                .ok_or_else(|| format!("Plane index {p_idx} out of range"))?;
+            let dst_base = chan_slot * plane_bytes;
+            let dst_plane = &mut out[dst_base..dst_base + plane_bytes];
+
+            if ifd.is_tiled {
+                let tw = ifd.tile_width;
+                let th = ifd.tile_height;
+                let tiles_x = ifd.width.div_ceil(tw);
+                let tx0 = x / tw;
+                let ty0 = y / th;
+                let tx1 = (x + w - 1) / tw;
+                let ty1 = (y + h - 1) / th;
+                let exact_full_tile = tx0 == tx1
+                    && ty0 == ty1
+                    && x == tx0 * tw
+                    && y == ty0 * th
+                    && w == tw
+                    && h == th;
+
+                for ty in ty0..=ty1 {
+                    for tx in tx0..=tx1 {
+                        let tile_x0 = tx * tw;
+                        let tile_y0 = ty * th;
+                        let copy_x0 = x.max(tile_x0);
+                        let copy_y0 = y.max(tile_y0);
+                        let copy_x1 = (x + w).min(tile_x0 + tw).min(ifd.width);
+                        let copy_y1 = (y + h).min(tile_y0 + th).min(ifd.height);
+                        if !exact_full_tile && (copy_x1 <= copy_x0 || copy_y1 <= copy_y0) {
+                            continue;
+                        }
+                        let idx = (ty * tiles_x + tx) as usize;
+                        let (off, count) = if idx < ifd.offsets.len() && idx < ifd.byte_counts.len() {
+                            (ifd.offsets[idx], ifd.byte_counts[idx])
+                        } else {
+                            (0, 0)
+                        };
+                        if off == 0 || count == 0 {
+                            if exact_full_tile {
+                                dst_plane.fill(0);
+                            } else {
+                                let cw_bytes = ((copy_x1 - copy_x0) as usize) * bps;
+                                let dst_x = ((copy_x0 - x) as usize) * bps;
+                                for ry in copy_y0..copy_y1 {
+                                    let d_off = ((ry - y) as usize) * dst_stride + dst_x;
+                                    dst_plane[d_off..d_off + cw_bytes].fill(0);
+                                }
+                            }
+                            continue;
+                        }
+                        if off.saturating_add(count) > self.file_len {
+                            return Err(format!("TIFF tile out of bounds: off={off} count={count}"));
+                        }
+                        reqs.push(ChannelBlockReq {
+                            chan_slot,
+                            plane_idx: p_idx,
+                            block_idx: idx,
+                            off,
+                            count,
+                            bx: tx,
+                            by: ty,
+                            block_w: tw as usize,
+                            block_h: th as usize,
+                            is_tiled: true,
+                            exact_full_tile,
+                        });
+                    }
+                }
+            } else {
+                let rps = ifd.rows_per_strip.max(1);
+                let s0 = y / rps;
+                let s1 = (y + h - 1) / rps;
+                let copy_x0 = x;
+                let copy_x1 = (x + w).min(ifd.width);
+                if copy_x1 <= copy_x0 {
+                    continue;
+                }
+                let cw_bytes = ((copy_x1 - copy_x0) as usize) * bps;
+                for s in s0..=s1 {
+                    let sy0 = s * rps;
+                    let sh = rps.min(ifd.height.saturating_sub(sy0));
+                    if sh == 0 {
+                        continue;
+                    }
+                    let copy_y0 = y.max(sy0);
+                    let copy_y1 = (y + h).min(sy0 + sh);
+                    if copy_y1 <= copy_y0 {
+                        continue;
+                    }
+                    let idx = s as usize;
+                    let (off, count) = if idx < ifd.offsets.len() && idx < ifd.byte_counts.len() {
+                        (ifd.offsets[idx], ifd.byte_counts[idx])
+                    } else {
+                        (0, 0)
+                    };
+                    if off == 0 || count == 0 {
+                        for ry in copy_y0..copy_y1 {
+                            let d_off = ((ry - y) as usize) * dst_stride;
+                            dst_plane[d_off..d_off + cw_bytes].fill(0);
+                        }
+                        continue;
+                    }
+                    if off.saturating_add(count) > self.file_len {
+                        return Err(format!("TIFF strip out of bounds: off={off} count={count}"));
+                    }
+                    reqs.push(ChannelBlockReq {
+                        chan_slot,
+                        plane_idx: p_idx,
+                        block_idx: idx,
+                        off,
+                        count,
+                        bx: 0,
+                        by: s,
+                        block_w: ifd.width as usize,
+                        block_h: sh as usize,
+                        is_tiled: false,
+                        exact_full_tile: false,
+                    });
+                }
+            }
+        }
+
+        if reqs.is_empty() {
+            return Ok(());
+        }
+
+        // Phase 1: Coalesced SMB/file I/O exclusively on `io_pool()`
+        let chunks = coalesce_channel_blocks(&mut reqs);
+        let chunk_bufs = self.read_coalesced_chunks_on_io_pool(&chunks)?;
+
+        // Build flat (chunk_idx, req_idx) task list for global Rayon decompression across all CPU cores
+        let mut tasks: Vec<(usize, usize)> = Vec::with_capacity(reqs.len());
+        for (ci, chunk) in chunks.iter().enumerate() {
+            for ri in chunk.block_range.clone() {
+                tasks.push((ci, ri));
+            }
+        }
+
+        // Phase 2: Parallel CPU decompression + SIMD predictor reversal on the GLOBAL Rayon pool
+        let sync_out = SyncMutBytes::new(out);
+        let needs_swap = self.needs_endian_swap(bps);
+        let decode_task = |&(ci, ri): &(usize, usize)| -> Result<(), String> {
+            let chunk = &chunks[ci];
+            let req = &reqs[ri];
+            let ifd = &lvl.planes[req.plane_idx];
+            let rel = (req.off - chunk.start_off) as usize;
+            let comp = &chunk_bufs[ci][rel..rel + req.count as usize];
+            let dst_base = req.chan_slot * plane_bytes;
+            let zero_copy_raw = ifd.compression == 1 && ifd.predictor <= 1 && !needs_swap;
+
+            if req.exact_full_tile {
+                // Zero-copy exact single-tile fast path: decompress directly into `out`!
+                // Safety: each `(chan_slot)` with `exact_full_tile` owns a strictly disjoint
+                // `[dst_base..dst_base + plane_bytes]` slice in `out`.
+                let dst_slice = unsafe { sync_out.slice_disjoint_mut(dst_base, plane_bytes) };
+                return self.decompress_block_into(
+                    ifd,
+                    req.block_idx,
+                    comp,
+                    req.block_w,
+                    req.block_h,
+                    1,
+                    dst_slice,
+                );
+            }
+
+            if req.is_tiled {
+                let tw = ifd.tile_width;
+                let th = ifd.tile_height;
+                let tile_stride = (tw as usize) * bps;
+                let tile_x0 = req.bx * tw;
+                let tile_y0 = req.by * th;
+                let copy_x0 = x.max(tile_x0);
+                let copy_y0 = y.max(tile_y0);
+                let copy_x1 = (x + w).min(tile_x0 + tw).min(ifd.width);
+                let copy_y1 = (y + h).min(tile_y0 + th).min(ifd.height);
+                let cw_bytes = ((copy_x1 - copy_x0) as usize) * bps;
+                let src_x = ((copy_x0 - tile_x0) as usize) * bps;
+                let dst_x = ((copy_x0 - x) as usize) * bps;
+                let expected_tile_bytes = (tw as usize) * (th as usize) * bps;
+
+                if zero_copy_raw && comp.len() >= expected_tile_bytes {
+                    for ry in copy_y0..copy_y1 {
+                        let s_off = ((ry - tile_y0) as usize) * tile_stride + src_x;
+                        let d_off = dst_base + ((ry - y) as usize) * dst_stride + dst_x;
+                        // Safety: distinct (chan_slot, tx, ty) cover strictly disjoint rects in `out`.
+                        unsafe {
+                            sync_out.write_disjoint(d_off, &comp[s_off..s_off + cw_bytes]);
+                        }
+                    }
+                } else {
+                    self.decompress_block_tls_with(
+                        ifd,
+                        req.block_idx,
+                        comp,
+                        req.block_w,
+                        req.block_h,
+                        1,
+                        |tile| {
+                            for ry in copy_y0..copy_y1 {
+                                let s_off = ((ry - tile_y0) as usize) * tile_stride + src_x;
+                                let d_off = dst_base + ((ry - y) as usize) * dst_stride + dst_x;
+                                unsafe {
+                                    sync_out.write_disjoint(d_off, &tile[s_off..s_off + cw_bytes]);
+                                }
+                            }
+                        },
+                    )?;
+                }
+            } else {
+                let rps = ifd.rows_per_strip.max(1);
+                let strip_stride = (ifd.width as usize) * bps;
+                let sy0 = req.by * rps;
+                let sh = req.block_h as u32;
+                let copy_x0 = x;
+                let copy_x1 = (x + w).min(ifd.width);
+                let cw_bytes = ((copy_x1 - copy_x0) as usize) * bps;
+                let src_x = (copy_x0 as usize) * bps;
+                let copy_y0 = y.max(sy0);
+                let copy_y1 = (y + h).min(sy0 + sh);
+                let expected_strip_bytes = req.block_w * req.block_h * bps;
+
+                if zero_copy_raw && comp.len() >= expected_strip_bytes {
+                    for ry in copy_y0..copy_y1 {
+                        let s_off = ((ry - sy0) as usize) * strip_stride + src_x;
+                        let d_off = dst_base + ((ry - y) as usize) * dst_stride;
+                        unsafe {
+                            sync_out.write_disjoint(d_off, &comp[s_off..s_off + cw_bytes]);
+                        }
+                    }
+                } else {
+                    self.decompress_block_tls_with(
+                        ifd,
+                        req.block_idx,
+                        comp,
+                        req.block_w,
+                        req.block_h,
+                        1,
+                        |strip| {
+                            for ry in copy_y0..copy_y1 {
+                                let s_off = ((ry - sy0) as usize) * strip_stride + src_x;
+                                let d_off = dst_base + ((ry - y) as usize) * dst_stride;
+                                unsafe {
+                                    sync_out.write_disjoint(d_off, &strip[s_off..s_off + cw_bytes]);
+                                }
+                            }
+                        },
+                    )?;
+                }
+            }
+            Ok(())
+        };
+
+        if tasks.len() > 1 {
+            tasks.par_iter().try_for_each(decode_task)
+        } else {
+            tasks.iter().try_for_each(decode_task)
+        }
     }
 
-    fn read_single_ifd_region(
+    fn read_coalesced_chunks_on_io_pool(
+        &self,
+        chunks: &[CoalescedChunk],
+    ) -> Result<Vec<Vec<u8>>, String> {
+        crate::cache::io_pool().install(|| {
+            let read_one = |chunk: &CoalescedChunk| -> Result<Vec<u8>, String> {
+                let mut buf = vec![0u8; (chunk.end_off - chunk.start_off) as usize];
+                self.reader
+                    .read_at_exact(chunk.start_off, &mut buf)
+                    .map_err(|e| e.to_string())?;
+                Ok(buf)
+            };
+            if chunks.len() > 1 {
+                chunks.par_iter().map(read_one).collect()
+            } else {
+                chunks.iter().map(read_one).collect()
+            }
+        })
+    }
+
+    fn read_single_ifd_region_decoupled(
         &self,
         ifd: &Ifd,
         x: u32,
@@ -1535,24 +1812,10 @@ impl TiffHandle {
         samples: usize,
     ) -> Result<Vec<u8>, String> {
         let bps = (ifd.bits_per_sample / 8) as usize;
-        let mut buf = vec![0u8; (w as usize) * (h as usize) * samples * bps];
-        self.read_single_ifd_region_into(ifd, x, y, w, h, samples, &mut buf)?;
-        Ok(buf)
-    }
-
-    fn read_single_ifd_region_into(
-        &self,
-        ifd: &Ifd,
-        x: u32,
-        y: u32,
-        w: u32,
-        h: u32,
-        samples: usize,
-        dst: &mut [u8],
-    ) -> Result<(), String> {
-        let bps = (ifd.bits_per_sample / 8) as usize;
         let px_bytes = samples * bps;
         let dst_stride = (w as usize) * px_bytes;
+        let total_bytes = dst_stride * (h as usize);
+        let mut dst = vec![0u8; total_bytes];
         let zero_copy_raw = ifd.compression == 1 && ifd.predictor <= 1 && !self.needs_endian_swap(bps);
 
         if ifd.is_tiled {
@@ -1563,44 +1826,15 @@ impl TiffHandle {
             let ty0 = y / th;
             let tx1 = (x + w - 1) / tw;
             let ty1 = (y + h - 1) / th;
+            let exact_full_tile = tx0 == tx1
+                && ty0 == ty1
+                && x == tx0 * tw
+                && y == ty0 * th
+                && w == tw
+                && h == th;
 
-            // Fast path: exact single full tile match!
-            if tx0 == tx1 && ty0 == ty1 && x == tx0 * tw && y == ty0 * th && w == tw && h == th {
-                let idx = (ty0 * tiles_x + tx0) as usize;
-                let tile = self.decode_block(ifd, idx, tw as usize, th as usize, samples)?;
-                dst[..dst_stride * (h as usize)]
-                    .copy_from_slice(&tile[..dst_stride * (h as usize)]);
-                return Ok(());
-            }
-
-            let tile_stride = (tw as usize) * px_bytes;
-            let n_tiles_req = ((ty1 - ty0 + 1) as usize) * ((tx1 - tx0 + 1) as usize);
-            if n_tiles_req == 1 {
-                let idx = (ty0 * tiles_x + tx0) as usize;
-                let tile = self.decode_block(ifd, idx, tw as usize, th as usize, samples)?;
-                let tile_x0 = tx0 * tw;
-                let tile_y0 = ty0 * th;
-                let copy_x0 = x.max(tile_x0);
-                let copy_y0 = y.max(tile_y0);
-                let copy_x1 = (x + w).min(tile_x0 + tw).min(ifd.width);
-                let copy_y1 = (y + h).min(tile_y0 + th).min(ifd.height);
-                if copy_x1 > copy_x0 && copy_y1 > copy_y0 {
-                    let cw_bytes = ((copy_x1 - copy_x0) as usize) * px_bytes;
-                    let src_x = ((copy_x0 - tile_x0) as usize) * px_bytes;
-                    let dst_x = ((copy_x0 - x) as usize) * px_bytes;
-                    for ry in copy_y0..copy_y1 {
-                        let s_off = ((ry - tile_y0) as usize) * tile_stride + src_x;
-                        let d_off = ((ry - y) as usize) * dst_stride + dst_x;
-                        dst[d_off..d_off + cw_bytes]
-                            .copy_from_slice(&tile[s_off..s_off + cw_bytes]);
-                    }
-                }
-                return Ok(());
-            }
-
-            // Multi-tile region / overview: coalesce nearby tiles (gap <= 64 KiB, max 4 MiB chunk),
-            // issue one read_at_exact per merged chunk, and decompress directly into `dst`!
-            let mut reqs: Vec<BlockReq> = Vec::with_capacity(n_tiles_req);
+            let mut reqs: Vec<BlockReq> =
+                Vec::with_capacity(((ty1 - ty0 + 1) as usize) * ((tx1 - tx0 + 1) as usize));
             for ty in ty0..=ty1 {
                 for tx in tx0..=tx1 {
                     let tile_x0 = tx * tw;
@@ -1609,7 +1843,7 @@ impl TiffHandle {
                     let copy_y0 = y.max(tile_y0);
                     let copy_x1 = (x + w).min(tile_x0 + tw).min(ifd.width);
                     let copy_y1 = (y + h).min(tile_y0 + th).min(ifd.height);
-                    if copy_x1 <= copy_x0 || copy_y1 <= copy_y0 {
+                    if !exact_full_tile && (copy_x1 <= copy_x0 || copy_y1 <= copy_y0) {
                         continue;
                     }
                     let idx = (ty * tiles_x + tx) as usize;
@@ -1619,12 +1853,6 @@ impl TiffHandle {
                         (0, 0)
                     };
                     if off == 0 || count == 0 {
-                        let cw_bytes = ((copy_x1 - copy_x0) as usize) * px_bytes;
-                        let dst_x = ((copy_x0 - x) as usize) * px_bytes;
-                        for ry in copy_y0..copy_y1 {
-                            let d_off = ((ry - y) as usize) * dst_stride + dst_x;
-                            dst[d_off..d_off + cw_bytes].fill(0);
-                        }
                         continue;
                     }
                     if off.saturating_add(count) > self.file_len {
@@ -1641,69 +1869,87 @@ impl TiffHandle {
                     });
                 }
             }
-
+            if reqs.is_empty() {
+                return Ok(dst);
+            }
             let chunks = coalesce_blocks(&mut reqs);
-            let sync_dst = SyncMutBytes::new(dst);
+            let chunk_bufs = self.read_coalesced_chunks_on_io_pool(&chunks)?;
+
+            if exact_full_tile {
+                let req = &reqs[0];
+                let rel = (req.off - chunks[0].start_off) as usize;
+                let comp = &chunk_bufs[0][rel..rel + req.count as usize];
+                self.decompress_block_into(
+                    ifd,
+                    req.block_idx,
+                    comp,
+                    req.block_w,
+                    req.block_h,
+                    samples,
+                    &mut dst,
+                )?;
+                return Ok(dst);
+            }
+
+            let tile_stride = (tw as usize) * px_bytes;
             let expected_tile_bytes = (tw as usize) * (th as usize) * px_bytes;
+            let mut tasks: Vec<(usize, usize)> = Vec::with_capacity(reqs.len());
+            for (ci, chunk) in chunks.iter().enumerate() {
+                for ri in chunk.block_range.clone() {
+                    tasks.push((ci, ri));
+                }
+            }
+            let sync_dst = SyncMutBytes::new(&mut dst);
+            let decode_one = |&(ci, ri): &(usize, usize)| -> Result<(), String> {
+                let chunk = &chunks[ci];
+                let req = &reqs[ri];
+                let rel = (req.off - chunk.start_off) as usize;
+                let comp = &chunk_bufs[ci][rel..rel + req.count as usize];
+                let tile_x0 = req.bx * tw;
+                let tile_y0 = req.by * th;
+                let copy_x0 = x.max(tile_x0);
+                let copy_y0 = y.max(tile_y0);
+                let copy_x1 = (x + w).min(tile_x0 + tw).min(ifd.width);
+                let copy_y1 = (y + h).min(tile_y0 + th).min(ifd.height);
+                let cw_bytes = ((copy_x1 - copy_x0) as usize) * px_bytes;
+                let src_x = ((copy_x0 - tile_x0) as usize) * px_bytes;
+                let dst_x = ((copy_x0 - x) as usize) * px_bytes;
 
-            let process_chunk = |chunk: &CoalescedChunk| -> Result<(), String> {
-                let mut chunk_buf = vec![0u8; (chunk.end_off - chunk.start_off) as usize];
-                self.reader
-                    .read_at_exact(chunk.start_off, &mut chunk_buf)
-                    .map_err(|e| e.to_string())?;
-                let slice_reqs = &reqs[chunk.block_range.clone()];
-                let decode_one = |req: &BlockReq| -> Result<(), String> {
-                    let rel = (req.off - chunk.start_off) as usize;
-                    let comp = &chunk_buf[rel..rel + req.count as usize];
-                    let tile_x0 = req.bx * tw;
-                    let tile_y0 = req.by * th;
-                    let copy_x0 = x.max(tile_x0);
-                    let copy_y0 = y.max(tile_y0);
-                    let copy_x1 = (x + w).min(tile_x0 + tw).min(ifd.width);
-                    let copy_y1 = (y + h).min(tile_y0 + th).min(ifd.height);
-                    let cw_bytes = ((copy_x1 - copy_x0) as usize) * px_bytes;
-                    let src_x = ((copy_x0 - tile_x0) as usize) * px_bytes;
-                    let dst_x = ((copy_x0 - x) as usize) * px_bytes;
-
-                    if zero_copy_raw && comp.len() >= expected_tile_bytes {
-                        for ry in copy_y0..copy_y1 {
-                            let s_off = ((ry - tile_y0) as usize) * tile_stride + src_x;
-                            let d_off = ((ry - y) as usize) * dst_stride + dst_x;
-                            // Safety: distinct (tx, ty) tiles map to strictly disjoint rectangles in `dst`.
-                            unsafe { sync_dst.write_disjoint(d_off, &comp[s_off..s_off + cw_bytes]); }
-                        }
-                    } else {
-                        let tile = self.decompress_block(
-                            ifd,
-                            req.block_idx,
-                            comp,
-                            req.block_w,
-                            req.block_h,
-                            samples,
-                        )?;
-                        for ry in copy_y0..copy_y1 {
-                            let s_off = ((ry - tile_y0) as usize) * tile_stride + src_x;
-                            let d_off = ((ry - y) as usize) * dst_stride + dst_x;
-                            // Safety: distinct (tx, ty) tiles map to strictly disjoint rectangles in `dst`.
-                            unsafe { sync_dst.write_disjoint(d_off, &tile[s_off..s_off + cw_bytes]); }
+                if zero_copy_raw && comp.len() >= expected_tile_bytes {
+                    for ry in copy_y0..copy_y1 {
+                        let s_off = ((ry - tile_y0) as usize) * tile_stride + src_x;
+                        let d_off = ((ry - y) as usize) * dst_stride + dst_x;
+                        unsafe {
+                            sync_dst.write_disjoint(d_off, &comp[s_off..s_off + cw_bytes]);
                         }
                     }
-                    Ok(())
-                };
-                if slice_reqs.len() > 1 {
-                    slice_reqs.par_iter().try_for_each(decode_one)
                 } else {
-                    slice_reqs.iter().try_for_each(decode_one)
+                    self.decompress_block_tls_with(
+                        ifd,
+                        req.block_idx,
+                        comp,
+                        req.block_w,
+                        req.block_h,
+                        samples,
+                        |tile| {
+                            for ry in copy_y0..copy_y1 {
+                                let s_off = ((ry - tile_y0) as usize) * tile_stride + src_x;
+                                let d_off = ((ry - y) as usize) * dst_stride + dst_x;
+                                unsafe {
+                                    sync_dst.write_disjoint(d_off, &tile[s_off..s_off + cw_bytes]);
+                                }
+                            }
+                        },
+                    )?;
                 }
+                Ok(())
             };
-
-            if chunks.len() > 1 {
-                chunks.par_iter().try_for_each(process_chunk)?;
+            if tasks.len() > 1 {
+                tasks.par_iter().try_for_each(decode_one)?;
             } else {
-                chunks.iter().try_for_each(process_chunk)?;
+                tasks.iter().try_for_each(decode_one)?;
             }
         } else {
-            // Stripped TIFF: coalesce contiguous strips (gap <= 64 KiB, max 4 MiB chunk)
             let rps = ifd.rows_per_strip.max(1);
             let s0 = y / rps;
             let s1 = (y + h - 1) / rps;
@@ -1711,7 +1957,7 @@ impl TiffHandle {
             let copy_x0 = x;
             let copy_x1 = (x + w).min(ifd.width);
             if copy_x1 <= copy_x0 {
-                return Ok(());
+                return Ok(dst);
             }
             let cw_bytes = ((copy_x1 - copy_x0) as usize) * px_bytes;
             let src_x = (copy_x0 as usize) * px_bytes;
@@ -1735,10 +1981,6 @@ impl TiffHandle {
                     (0, 0)
                 };
                 if off == 0 || count == 0 {
-                    for ry in copy_y0..copy_y1 {
-                        let d_off = ((ry - y) as usize) * dst_stride;
-                        dst[d_off..d_off + cw_bytes].fill(0);
-                    }
                     continue;
                 }
                 if off.saturating_add(count) > self.file_len {
@@ -1754,64 +1996,519 @@ impl TiffHandle {
                     block_h: sh as usize,
                 });
             }
-
+            if reqs.is_empty() {
+                return Ok(dst);
+            }
             let chunks = coalesce_blocks(&mut reqs);
-            let sync_dst = SyncMutBytes::new(dst);
+            let chunk_bufs = self.read_coalesced_chunks_on_io_pool(&chunks)?;
+            let mut tasks: Vec<(usize, usize)> = Vec::with_capacity(reqs.len());
+            for (ci, chunk) in chunks.iter().enumerate() {
+                for ri in chunk.block_range.clone() {
+                    tasks.push((ci, ri));
+                }
+            }
+            let sync_dst = SyncMutBytes::new(&mut dst);
+            let decode_one = |&(ci, ri): &(usize, usize)| -> Result<(), String> {
+                let chunk = &chunks[ci];
+                let req = &reqs[ri];
+                let rel = (req.off - chunk.start_off) as usize;
+                let comp = &chunk_bufs[ci][rel..rel + req.count as usize];
+                let sy0 = req.by * rps;
+                let sh = req.block_h as u32;
+                let copy_y0 = y.max(sy0);
+                let copy_y1 = (y + h).min(sy0 + sh);
+                let expected_strip_bytes = req.block_w * req.block_h * px_bytes;
 
-            let process_chunk = |chunk: &CoalescedChunk| -> Result<(), String> {
-                let mut chunk_buf = vec![0u8; (chunk.end_off - chunk.start_off) as usize];
-                self.reader
-                    .read_at_exact(chunk.start_off, &mut chunk_buf)
-                    .map_err(|e| e.to_string())?;
-                let slice_reqs = &reqs[chunk.block_range.clone()];
-                let decode_one = |req: &BlockReq| -> Result<(), String> {
-                    let rel = (req.off - chunk.start_off) as usize;
-                    let comp = &chunk_buf[rel..rel + req.count as usize];
-                    let sy0 = req.by * rps;
-                    let sh = req.block_h as u32;
-                    let copy_y0 = y.max(sy0);
-                    let copy_y1 = (y + h).min(sy0 + sh);
-                    let expected_strip_bytes = req.block_w * req.block_h * px_bytes;
-
-                    if zero_copy_raw && comp.len() >= expected_strip_bytes {
-                        for ry in copy_y0..copy_y1 {
-                            let s_off = ((ry - sy0) as usize) * strip_stride + src_x;
-                            let d_off = ((ry - y) as usize) * dst_stride;
-                            // Safety: distinct strips cover strictly disjoint row intervals in `dst`.
-                            unsafe { sync_dst.write_disjoint(d_off, &comp[s_off..s_off + cw_bytes]); }
-                        }
-                    } else {
-                        let strip = self.decompress_block(
-                            ifd,
-                            req.block_idx,
-                            comp,
-                            req.block_w,
-                            req.block_h,
-                            samples,
-                        )?;
-                        for ry in copy_y0..copy_y1 {
-                            let s_off = ((ry - sy0) as usize) * strip_stride + src_x;
-                            let d_off = ((ry - y) as usize) * dst_stride;
-                            // Safety: distinct strips cover strictly disjoint row intervals in `dst`.
-                            unsafe { sync_dst.write_disjoint(d_off, &strip[s_off..s_off + cw_bytes]); }
+                if zero_copy_raw && comp.len() >= expected_strip_bytes {
+                    for ry in copy_y0..copy_y1 {
+                        let s_off = ((ry - sy0) as usize) * strip_stride + src_x;
+                        let d_off = ((ry - y) as usize) * dst_stride;
+                        unsafe {
+                            sync_dst.write_disjoint(d_off, &comp[s_off..s_off + cw_bytes]);
                         }
                     }
-                    Ok(())
-                };
-                if slice_reqs.len() > 1 {
-                    slice_reqs.par_iter().try_for_each(decode_one)
                 } else {
-                    slice_reqs.iter().try_for_each(decode_one)
+                    self.decompress_block_tls_with(
+                        ifd,
+                        req.block_idx,
+                        comp,
+                        req.block_w,
+                        req.block_h,
+                        samples,
+                        |strip| {
+                            for ry in copy_y0..copy_y1 {
+                                let s_off = ((ry - sy0) as usize) * strip_stride + src_x;
+                                let d_off = ((ry - y) as usize) * dst_stride;
+                                unsafe {
+                                    sync_dst.write_disjoint(d_off, &strip[s_off..s_off + cw_bytes]);
+                                }
+                            }
+                        },
+                    )?;
                 }
+                Ok(())
             };
-
-            if chunks.len() > 1 {
-                chunks.par_iter().try_for_each(process_chunk)?;
+            if tasks.len() > 1 {
+                tasks.par_iter().try_for_each(decode_one)?;
             } else {
-                chunks.iter().try_for_each(process_chunk)?;
+                tasks.iter().try_for_each(decode_one)?;
             }
         }
-        Ok(())
+        Ok(dst)
+    }
+
+    /// Composite a region `(x, y, w, h)` at pyramid `level` into `(dst_w, dst_h)` ARGB pixels
+    /// backed by the off-heap decoded tile plane cache (`TILE_RAM`).
+    /// Decodes ONLY requested `ch_indices` on cache miss (skipping unused channels completely!).
+    #[allow(clippy::too_many_arguments)]
+    pub fn composite_tile_region(
+        &self,
+        handle_id: u64,
+        level: usize,
+        x: u32,
+        y: u32,
+        w: u32,
+        h: u32,
+        z: u32,
+        t: u32,
+        ch_indices: &[u32],
+        mins: &[f32],
+        maxs: &[f32],
+        colors: &[u32],
+        invert: bool,
+        gamma: f32,
+        dst_w: u32,
+        dst_h: u32,
+        out: &mut [u32],
+    ) -> Result<(), String> {
+        let lvl = self
+            .levels
+            .get(level)
+            .ok_or_else(|| format!("Invalid pyramid level {level}"))?;
+        if z >= self.meta.size_z || t >= self.meta.size_t {
+            return Err(format!("z={z}/t={t} out of range"));
+        }
+        let n_out = (dst_w as usize) * (dst_h as usize);
+        if out.len() < n_out {
+            return Err("output buffer too small".into());
+        }
+        let out = &mut out[..n_out];
+        let bg = if invert { 0xFFFFFFFF } else { 0xFF000000 };
+        if ch_indices.is_empty() || w == 0 || h == 0 || dst_w == 0 || dst_h == 0 {
+            out.fill(bg);
+            return Ok(());
+        }
+        for &c in ch_indices {
+            if c >= self.meta.size_c {
+                return Err(format!("channel index {c} out of bounds ({})", self.meta.size_c));
+            }
+        }
+
+        // Fast hit: if requesting the exact full preferred overview level and it is already in OVERVIEW_RAM
+        if level == self.preferred_overview_level()
+            && x == 0
+            && y == 0
+            && w == lvl.meta.width
+            && h == lvl.meta.height
+        {
+            if let Some(ov) = crate::cache::get_overview_ram(handle_id, z, t) {
+                return crate::compositor::composite_overview_planes(
+                    &ov, ch_indices, mins, maxs, colors, invert, gamma, dst_w, dst_h, out,
+                );
+            }
+        }
+
+        if x >= lvl.meta.width || y >= lvl.meta.height {
+            out.fill(bg);
+            return Ok(());
+        }
+
+        let tw = lvl.meta.tile_width.max(1);
+        let th = lvl.meta.tile_height.max(1);
+        let valid_x1 = x.saturating_add(w).min(lvl.meta.width);
+        let valid_y1 = y.saturating_add(h).min(lvl.meta.height);
+        let tx0 = x / tw;
+        let ty0 = y / th;
+        let tx1 = (valid_x1 - 1) / tw;
+        let ty1 = (valid_y1 - 1) / th;
+        let grid_w = (tx1 - tx0 + 1) as usize;
+        let grid_h = (ty1 - ty0 + 1) as usize;
+        let n_grid = grid_w * grid_h;
+
+        // Deduplicate requested channel indices while preserving order
+        let mut unique_ch: Vec<u32> = Vec::with_capacity(ch_indices.len());
+        for &c in ch_indices {
+            if !unique_ch.contains(&c) {
+                unique_ch.push(c);
+            }
+        }
+
+        // Probe off-heap TILE_RAM for all overlapping tiles
+        let mut cached_tiles: Vec<Option<Arc<DecodedTilePlanes>>> = Vec::with_capacity(n_grid);
+        let mut missing_specs: Vec<(usize, u32, u32, Vec<u32>)> = Vec::new();
+        for gy in 0..grid_h {
+            let ty = ty0 + gy as u32;
+            for gx in 0..grid_w {
+                let tx = tx0 + gx as u32;
+                let key = TileCacheKey {
+                    handle_id,
+                    level: level as u32,
+                    tx,
+                    ty,
+                    z,
+                    t,
+                };
+                let existing = get_tile_ram(key);
+                let mut missing = Vec::new();
+                if let Some(ref tile) = existing {
+                    for &c in &unique_ch {
+                        if tile.channels.get(c as usize).and_then(|o| o.as_ref()).is_none() {
+                            missing.push(c);
+                        }
+                    }
+                } else {
+                    missing.extend_from_slice(&unique_ch);
+                }
+                let grid_idx = gy * grid_w + gx;
+                if !missing.is_empty() {
+                    missing_specs.push((grid_idx, tx, ty, missing));
+                }
+                cached_tiles.push(existing);
+            }
+        }
+
+        // Decode ONLY missing (tile, channel) pairs via decoupled io_pool -> global Rayon pool
+        if !missing_specs.is_empty() {
+            let bps = self.meta.bytes_per_sample as usize;
+            let ptype = self.meta.pixel_type_code;
+            let size_c = self.meta.size_c;
+            let use_direct_tiled = lvl.channels_per_ifd == 1
+                && lvl
+                    .planes
+                    .get(self.plane_index(z, unique_ch[0], t))
+                    .is_some_and(|ifd| ifd.is_tiled && ifd.tile_width == tw && ifd.tile_height == th);
+
+            if use_direct_tiled {
+                // Fast batched tiled OME-TIFF path: coalesce all missing (tile, ch) SMB reads on io_pool,
+                // then decompress all planes directly into owned Vec<u8> buffers on the global Rayon pool!
+                struct MissingTileBlock {
+                    spec_idx: usize,
+                    ch: u32,
+                    plane_idx: usize,
+                    block_idx: usize,
+                    off: u64,
+                    count: u64,
+                }
+
+                let tile_plane_bytes = (tw as usize) * (th as usize) * bps;
+                let mut per_spec_decoded: Vec<Vec<(u32, Arc<Vec<u8>>)>> =
+                    (0..missing_specs.len()).map(|_| Vec::new()).collect();
+                let mut io_reqs: Vec<MissingTileBlock> = Vec::new();
+
+                for (si, &(_, tx, ty, ref missing)) in missing_specs.iter().enumerate() {
+                    for &c in missing {
+                        let p_idx = self.plane_index(z, c, t);
+                        let ifd = lvl
+                            .planes
+                            .get(p_idx)
+                            .ok_or_else(|| format!("Plane index {p_idx} out of range"))?;
+                        let tiles_x = ifd.width.div_ceil(tw);
+                        let b_idx = (ty * tiles_x + tx) as usize;
+                        let (off, count) =
+                            if b_idx < ifd.offsets.len() && b_idx < ifd.byte_counts.len() {
+                                (ifd.offsets[b_idx], ifd.byte_counts[b_idx])
+                            } else {
+                                (0, 0)
+                            };
+                        if off == 0 || count == 0 {
+                            per_spec_decoded[si].push((c, Arc::new(vec![0u8; tile_plane_bytes])));
+                            continue;
+                        }
+                        if off.saturating_add(count) > self.file_len {
+                            return Err(format!("TIFF tile out of bounds: off={off} count={count}"));
+                        }
+                        io_reqs.push(MissingTileBlock {
+                            spec_idx: si,
+                            ch: c,
+                            plane_idx: p_idx,
+                            block_idx: b_idx,
+                            off,
+                            count,
+                        });
+                    }
+                }
+
+                if !io_reqs.is_empty() {
+                    io_reqs.sort_by_key(|r| r.off);
+                    let mut chunks: Vec<CoalescedChunk> = Vec::with_capacity(io_reqs.len().min(32));
+                    for (i, r) in io_reqs.iter().enumerate() {
+                        let r_end = r.off.saturating_add(r.count);
+                        if let Some(last) = chunks.last_mut() {
+                            let merged_end = last.end_off.max(r_end);
+                            if r.off <= last.end_off.saturating_add(COALESCE_MAX_GAP)
+                                && merged_end.saturating_sub(last.start_off) <= COALESCE_MAX_CHUNK
+                            {
+                                last.end_off = merged_end;
+                                last.block_range.end = i + 1;
+                                continue;
+                            }
+                        }
+                        chunks.push(CoalescedChunk {
+                            start_off: r.off,
+                            end_off: r_end,
+                            block_range: i..i + 1,
+                        });
+                    }
+
+                    // Phase 1: SMB I/O on io_pool()
+                    let chunk_bufs = self.read_coalesced_chunks_on_io_pool(&chunks)?;
+
+                    let mut tasks: Vec<(usize, usize)> = Vec::with_capacity(io_reqs.len());
+                    for (ci, chunk) in chunks.iter().enumerate() {
+                        for ri in chunk.block_range.clone() {
+                            tasks.push((ci, ri));
+                        }
+                    }
+
+                    // Phase 2: Parallel CPU decompression on global Rayon pool
+                    let decode_one =
+                        |&(ci, ri): &(usize, usize)| -> Result<(usize, u32, Arc<Vec<u8>>), String> {
+                            let chunk = &chunks[ci];
+                            let req = &io_reqs[ri];
+                            let ifd = &lvl.planes[req.plane_idx];
+                            let rel = (req.off - chunk.start_off) as usize;
+                            let comp = &chunk_bufs[ci][rel..rel + req.count as usize];
+                            let mut buf = vec![0u8; tile_plane_bytes];
+                            self.decompress_block_into(
+                                ifd,
+                                req.block_idx,
+                                comp,
+                                tw as usize,
+                                th as usize,
+                                1,
+                                &mut buf,
+                            )?;
+                            Ok((req.spec_idx, req.ch, Arc::new(buf)))
+                        };
+
+                    let decoded: Vec<(usize, u32, Arc<Vec<u8>>)> = if tasks.len() > 1 {
+                        tasks
+                            .par_iter()
+                            .map(decode_one)
+                            .collect::<Result<Vec<_>, String>>()?
+                    } else {
+                        tasks
+                            .iter()
+                            .map(decode_one)
+                            .collect::<Result<Vec<_>, String>>()?
+                    };
+
+                    for (si, c, plane_arc) in decoded {
+                        per_spec_decoded[si].push((c, plane_arc));
+                    }
+                }
+
+                for (si, (grid_idx, tx, ty, _)) in missing_specs.into_iter().enumerate() {
+                    let key = TileCacheKey {
+                        handle_id,
+                        level: level as u32,
+                        tx,
+                        ty,
+                        z,
+                        t,
+                    };
+                    let updated = merge_tile_ram(
+                        key,
+                        tw,
+                        th,
+                        ptype,
+                        size_c,
+                        std::mem::take(&mut per_spec_decoded[si]),
+                    );
+                    cached_tiles[grid_idx] = Some(updated);
+                }
+            } else {
+                // General fallback for stripped or interleaved multi-sample IFDs
+                for (grid_idx, tx, ty, missing) in missing_specs {
+                    let tile_x0 = tx * tw;
+                    let tile_y0 = ty * th;
+                    let tile_w = (lvl.meta.width - tile_x0).min(tw);
+                    let tile_h = (lvl.meta.height - tile_y0).min(th);
+                    let fetch_ch: Vec<u32> = if lvl.channels_per_ifd > 1 {
+                        (0..size_c).collect()
+                    } else {
+                        missing
+                    };
+                    let plane_bytes = (tile_w as usize) * (tile_h as usize) * bps;
+                    let mut raw = vec![0u8; plane_bytes * fetch_ch.len()];
+                    self.read_level_region(
+                        level, tile_x0, tile_y0, tile_w, tile_h, z, t, &fetch_ch, &mut raw,
+                    )?;
+                    let mut decoded_pairs = Vec::with_capacity(fetch_ch.len());
+                    for (ci, &c) in fetch_ch.iter().enumerate() {
+                        let slice = raw[ci * plane_bytes..(ci + 1) * plane_bytes].to_vec();
+                        decoded_pairs.push((c, Arc::new(slice)));
+                    }
+                    let key = TileCacheKey {
+                        handle_id,
+                        level: level as u32,
+                        tx,
+                        ty,
+                        z,
+                        t,
+                    };
+                    let updated = merge_tile_ram(
+                        key,
+                        tile_w,
+                        tile_h,
+                        ptype,
+                        size_c,
+                        decoded_pairs,
+                    );
+                    cached_tiles[grid_idx] = Some(updated);
+                }
+            }
+        }
+
+        // Ultra-fast single exact full-tile 1:1 path: zero heap allocations for <= 64 channels!
+        if n_grid == 1 && dst_w == w && dst_h == h {
+            let tile = cached_tiles[0]
+                .as_ref()
+                .ok_or_else(|| "missing cached tile".to_string())?;
+            let tile_x0 = tx0 * tw;
+            let tile_y0 = ty0 * th;
+            let valid_w = (lvl.meta.width - tile_x0).min(tile.width);
+            let valid_h = (lvl.meta.height - tile_y0).min(tile.height);
+            if x == tile_x0
+                && y == tile_y0
+                && w == tile.width
+                && h == tile.height
+                && valid_w == tile.width
+                && valid_h == tile.height
+            {
+                let mut stack_slices: [&[u8]; 64] = [&[][..]; 64];
+                if ch_indices.len() <= 64 {
+                    for (i, &c) in ch_indices.iter().enumerate() {
+                        stack_slices[i] = tile.channels[c as usize]
+                            .as_deref()
+                            .ok_or_else(|| format!("missing decoded channel {c}"))?
+                            .as_slice();
+                    }
+                    return crate::compositor::composite_planar_bytes_1to1(
+                        &stack_slices[..ch_indices.len()],
+                        tile.pixel_type_code,
+                        n_out,
+                        mins,
+                        maxs,
+                        colors,
+                        invert,
+                        gamma,
+                        out,
+                    );
+                } else {
+                    let mut heap_slices: Vec<&[u8]> = Vec::with_capacity(ch_indices.len());
+                    for &c in ch_indices {
+                        heap_slices.push(
+                            tile.channels[c as usize]
+                                .as_deref()
+                                .ok_or_else(|| format!("missing decoded channel {c}"))?
+                                .as_slice(),
+                        );
+                    }
+                    return crate::compositor::composite_planar_bytes_1to1(
+                        &heap_slices,
+                        tile.pixel_type_code,
+                        n_out,
+                        mins,
+                        maxs,
+                        colors,
+                        invert,
+                        gamma,
+                        out,
+                    );
+                }
+            }
+        }
+
+        // Build borrowed TileGridEntry views pointing straight into off-heap TILE_RAM
+        let mut grid_entries: Vec<crate::compositor::TileGridEntry<'_>> =
+            Vec::with_capacity(n_grid);
+        for gy in 0..grid_h {
+            let ty = ty0 + gy as u32;
+            for gx in 0..grid_w {
+                let tx = tx0 + gx as u32;
+                let tile = cached_tiles[gy * grid_w + gx]
+                    .as_ref()
+                    .ok_or_else(|| "missing cached tile".to_string())?;
+                let tile_x0 = tx * tw;
+                let tile_y0 = ty * th;
+                let valid_w = (lvl.meta.width - tile_x0).min(tile.width);
+                let valid_h = (lvl.meta.height - tile_y0).min(tile.height);
+                let mut ch_planes: Vec<&[u8]> = Vec::with_capacity(ch_indices.len());
+                for &c in ch_indices {
+                    ch_planes.push(
+                        tile.channels[c as usize]
+                            .as_deref()
+                            .ok_or_else(|| format!("missing decoded channel {c}"))?
+                            .as_slice(),
+                    );
+                }
+                grid_entries.push(crate::compositor::TileGridEntry {
+                    tile_x0,
+                    tile_y0,
+                    tile_w: tile.width,
+                    tile_h: tile.height,
+                    valid_w,
+                    valid_h,
+                    channel_planes: ch_planes,
+                });
+            }
+        }
+
+        if dst_w == w && dst_h == h {
+            if valid_x1 < x.saturating_add(w) || valid_y1 < y.saturating_add(h) {
+                out.fill(bg);
+            }
+            crate::compositor::composite_tile_grid_1to1(
+                &grid_entries,
+                x,
+                y,
+                w,
+                h,
+                self.meta.pixel_type_code,
+                mins,
+                maxs,
+                colors,
+                invert,
+                gamma,
+                out,
+            )
+        } else {
+            crate::compositor::composite_tile_grid_resampled(
+                &grid_entries,
+                tx0,
+                ty0,
+                grid_w,
+                grid_h,
+                tw,
+                th,
+                lvl.meta.width,
+                lvl.meta.height,
+                x,
+                y,
+                w,
+                h,
+                self.meta.pixel_type_code,
+                mins,
+                maxs,
+                colors,
+                invert,
+                gamma,
+                dst_w,
+                dst_h,
+                out,
+            )
+        }
     }
 
     /// Return the preferred overview pyramid level index (highest level <= 1M px, or lowest pyramid level).
@@ -1969,6 +2666,175 @@ impl TiffHandle {
     }
 }
 
+const TLS_SCRATCH_MAX_RETAIN: usize = 4 * 1024 * 1024; // Retain up to 4 MiB per worker thread
+
+struct DecodeTls {
+    deflate: Decompress,
+    raw_buf: Vec<u8>,
+    tile_buf: Vec<u8>,
+}
+
+thread_local! {
+    static DECODE_TLS: std::cell::RefCell<DecodeTls> = std::cell::RefCell::new(DecodeTls {
+        deflate: Decompress::new(true),
+        raw_buf: Vec::new(),
+        tile_buf: Vec::new(),
+    });
+}
+
+#[inline]
+fn trim_tls_buf(buf: &mut Vec<u8>) {
+    if buf.capacity() > TLS_SCRATCH_MAX_RETAIN {
+        *buf = Vec::new();
+    }
+}
+
+fn inflate_into(dec: &mut Decompress, compressed: &[u8], dst: &mut [u8]) -> Result<usize, String> {
+    dec.reset(true);
+    let mut in_pos = 0usize;
+    let mut out_pos = 0usize;
+    while out_pos < dst.len() {
+        let prev_in = dec.total_in();
+        let prev_out = dec.total_out();
+        let status = dec
+            .decompress(&compressed[in_pos..], &mut dst[out_pos..], FlushDecompress::None)
+            .map_err(|e| format!("deflate: {e}"))?;
+        in_pos = dec.total_in() as usize;
+        out_pos = dec.total_out() as usize;
+        match status {
+            Status::StreamEnd => return Ok(out_pos),
+            Status::Ok => {
+                if dec.total_in() == prev_in && dec.total_out() == prev_out {
+                    break;
+                }
+            }
+            Status::BufError => {
+                if out_pos >= dst.len() {
+                    return Ok(out_pos);
+                }
+                if in_pos >= compressed.len() {
+                    let st2 = dec
+                        .decompress(&[], &mut dst[out_pos..], FlushDecompress::Finish)
+                        .map_err(|e| format!("deflate: {e}"))?;
+                    out_pos = dec.total_out() as usize;
+                    if matches!(st2, Status::StreamEnd) || out_pos > prev_out as usize {
+                        return Ok(out_pos);
+                    }
+                    return Err("deflate: unexpected EOF".into());
+                }
+                if dec.total_in() == prev_in && dec.total_out() == prev_out {
+                    return Err("deflate: stalled with BufError".into());
+                }
+            }
+        }
+    }
+    Ok(out_pos)
+}
+
+fn decompress_raw_into(
+    deflate: &mut Decompress,
+    ifd: &Ifd,
+    block_idx: usize,
+    compressed: &[u8],
+    dst: &mut [u8],
+) -> Result<(), String> {
+    let expected_len = dst.len();
+    match ifd.compression {
+        1 => {
+            let n = compressed.len().min(expected_len);
+            dst[..n].copy_from_slice(&compressed[..n]);
+            if n < expected_len {
+                dst[n..].fill(0);
+            }
+        }
+        8 | 32946 => {
+            let n = inflate_into(deflate, compressed, dst)?;
+            if n < expected_len {
+                dst[n..].fill(0);
+            }
+        }
+        5 => {
+            // Libtiff-compatible LZW decoding directly into `dst` (zero intermediate Vec alloc).
+            let mut dec = weezl::decode::Configuration::with_tiff_size_switch(weezl::BitOrder::Msb, 8)
+                .with_yield_on_full_buffer(true)
+                .build();
+            let mut in_pos = 0usize;
+            let mut out_pos = 0usize;
+            while out_pos < expected_len && in_pos < compressed.len() {
+                let res = dec.decode_bytes(&compressed[in_pos..], &mut dst[out_pos..]);
+                in_pos += res.consumed_in;
+                out_pos += res.consumed_out;
+                match res.status {
+                    Ok(weezl::LzwStatus::Done) | Ok(weezl::LzwStatus::NoProgress) => break,
+                    Ok(weezl::LzwStatus::Ok) => {
+                        if res.consumed_in == 0 && res.consumed_out == 0 {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        if out_pos >= expected_len {
+                            break;
+                        }
+                        return Err(format!(
+                            "lzw: {e} (block={block_idx}, in={in_pos}/{}, out={out_pos}/{expected_len})",
+                            compressed.len()
+                        ));
+                    }
+                }
+            }
+            if out_pos < expected_len {
+                dst[out_pos..].fill(0);
+            }
+        }
+        50000 => match zstd::bulk::decompress_to_buffer(compressed, dst) {
+            Ok(n) => {
+                if n < expected_len {
+                    dst[n..].fill(0);
+                }
+            }
+            Err(_) => {
+                let dec = zstd::bulk::decompress(compressed, expected_len.max(1024 * 1024))
+                    .map_err(|e| format!("zstd: {e}"))?;
+                let n = dec.len().min(expected_len);
+                dst[..n].copy_from_slice(&dec[..n]);
+                if n < expected_len {
+                    dst[n..].fill(0);
+                }
+            }
+        },
+        32773 => {
+            let n = decode_packbits_into(compressed, dst);
+            if n < expected_len {
+                dst[n..].fill(0);
+            }
+        }
+        7 => {
+            let dec = if let Some(ref tables) = ifd.jpeg_tables {
+                if tables.len() >= 4 && compressed.len() >= 2 {
+                    let mut merged = Vec::with_capacity(tables.len() + compressed.len());
+                    merged.extend_from_slice(&tables[..tables.len() - 2]); // strip EOI
+                    merged.extend_from_slice(&compressed[2..]); // strip SOI
+                    let mut decoder = zune_jpeg::JpegDecoder::new(merged);
+                    decoder.decode().map_err(|e| format!("jpeg: {e:?}"))?
+                } else {
+                    let mut decoder = zune_jpeg::JpegDecoder::new(compressed);
+                    decoder.decode().map_err(|e| format!("jpeg: {e:?}"))?
+                }
+            } else {
+                let mut decoder = zune_jpeg::JpegDecoder::new(compressed);
+                decoder.decode().map_err(|e| format!("jpeg: {e:?}"))?
+            };
+            let n = dec.len().min(expected_len);
+            dst[..n].copy_from_slice(&dec[..n]);
+            if n < expected_len {
+                dst[n..].fill(0);
+            }
+        }
+        c => return Err(format!("Unsupported compression {c}")),
+    }
+    Ok(())
+}
+
 struct BlockReq {
     block_idx: usize,
     off: u64,
@@ -1979,6 +2845,20 @@ struct BlockReq {
     block_h: usize,
 }
 
+struct ChannelBlockReq {
+    chan_slot: usize,
+    plane_idx: usize,
+    block_idx: usize,
+    off: u64,
+    count: u64,
+    bx: u32,
+    by: u32,
+    block_w: usize,
+    block_h: usize,
+    is_tiled: bool,
+    exact_full_tile: bool,
+}
+
 struct CoalescedChunk {
     start_off: u64,
     end_off: u64,
@@ -1986,6 +2866,33 @@ struct CoalescedChunk {
 }
 
 fn coalesce_blocks(reqs: &mut [BlockReq]) -> Vec<CoalescedChunk> {
+    if reqs.is_empty() {
+        return Vec::new();
+    }
+    reqs.sort_by_key(|r| r.off);
+    let mut chunks: Vec<CoalescedChunk> = Vec::with_capacity(reqs.len().min(32));
+    for (i, r) in reqs.iter().enumerate() {
+        let r_end = r.off.saturating_add(r.count);
+        if let Some(last) = chunks.last_mut() {
+            let merged_end = last.end_off.max(r_end);
+            if r.off <= last.end_off.saturating_add(COALESCE_MAX_GAP)
+                && merged_end.saturating_sub(last.start_off) <= COALESCE_MAX_CHUNK
+            {
+                last.end_off = merged_end;
+                last.block_range.end = i + 1;
+                continue;
+            }
+        }
+        chunks.push(CoalescedChunk {
+            start_off: r.off,
+            end_off: r_end,
+            block_range: i..i + 1,
+        });
+    }
+    chunks
+}
+
+fn coalesce_channel_blocks(reqs: &mut [ChannelBlockReq]) -> Vec<CoalescedChunk> {
     if reqs.is_empty() {
         return Vec::new();
     }
@@ -2037,6 +2944,13 @@ impl SyncMutBytes {
                 std::ptr::copy_nonoverlapping(src.as_ptr(), self.ptr.add(offset), src.len());
             }
         }
+    }
+
+    #[inline]
+    #[allow(clippy::mut_from_ref)]
+    unsafe fn slice_disjoint_mut(&self, offset: usize, len: usize) -> &mut [u8] {
+        debug_assert!(offset.checked_add(len).is_some_and(|e| e <= self.len));
+        unsafe { std::slice::from_raw_parts_mut(self.ptr.add(offset), len) }
     }
 }
 
@@ -2194,27 +3108,30 @@ fn compute_clean_downsample(base_w: u32, base_h: u32, w: u32, h: u32) -> f64 {
     }
 }
 
-fn decode_packbits(src: &[u8], expected: usize) -> Vec<u8> {
-    let mut out = Vec::with_capacity(expected);
-    let mut i = 0;
-    while i < src.len() && out.len() < expected {
+fn decode_packbits_into(src: &[u8], dst: &mut [u8]) -> usize {
+    let expected = dst.len();
+    let mut i = 0usize;
+    let mut out_pos = 0usize;
+    while i < src.len() && out_pos < expected {
         let n = src[i] as i8;
         i += 1;
         if n >= 0 {
-            let count = (n as usize) + 1;
-            let end = (i + count).min(src.len());
-            out.extend_from_slice(&src[i..end]);
-            i = end;
+            let count = ((n as usize) + 1).min(src.len() - i).min(expected - out_pos);
+            dst[out_pos..out_pos + count].copy_from_slice(&src[i..i + count]);
+            i += count;
+            out_pos += count;
         } else if n != -128 {
             let count = (-(n as i32) + 1) as usize;
             if i < src.len() {
                 let val = src[i];
                 i += 1;
-                out.resize((out.len() + count).min(expected), val);
+                let fill = count.min(expected - out_pos);
+                dst[out_pos..out_pos + fill].fill(val);
+                out_pos += fill;
             }
         }
     }
-    out
+    out_pos
 }
 
 fn fix_endianness(buf: &mut [u8], bps: usize, endian: Endian) {
@@ -2293,19 +3210,182 @@ fn reverse_predictor_2(
     }
 }
 
-/// TIFF Technical Note 3: Floating-point horizontal differencing predictor (Predictor = 3).
-/// Each row stores `bps` byte-planes (MSB plane first, LSB plane last), each horizontally differenced.
-fn reverse_predictor_3(buf: &mut [u8], w: usize, h: usize, samples: usize, bps: usize) {
+/// 16-byte Kogge-Stone SIMD-friendly horizontal byte prefix sum across a row.
+/// Explicit 0-padded 16-byte shifts auto-vectorize cleanly to NEON (`ext` + `add.16b`) on Apple Silicon
+/// and SSE2/AVX2 (`pslldq` + `paddb`) on x86_64.
+#[inline(always)]
+fn prefix_sum_row_u8(row: &mut [u8]) {
+    let mut carry: u8 = 0;
+    let mut chunks = row.chunks_exact_mut(16);
+    for chunk in &mut chunks {
+        let mut v: [u8; 16] = chunk.try_into().unwrap();
+        let s1 = [
+            0, v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9], v[10], v[11], v[12],
+            v[13], v[14],
+        ];
+        for i in 0..16 {
+            v[i] = v[i].wrapping_add(s1[i]);
+        }
+        let s2 = [
+            0, 0, v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9], v[10], v[11], v[12],
+            v[13],
+        ];
+        for i in 0..16 {
+            v[i] = v[i].wrapping_add(s2[i]);
+        }
+        let s4 = [
+            0, 0, 0, 0, v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9], v[10], v[11],
+        ];
+        for i in 0..16 {
+            v[i] = v[i].wrapping_add(s4[i]);
+        }
+        let s8 = [
+            0, 0, 0, 0, 0, 0, 0, 0, v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7],
+        ];
+        for i in 0..16 {
+            v[i] = v[i].wrapping_add(s8[i]);
+        }
+        for i in 0..16 {
+            v[i] = v[i].wrapping_add(carry);
+        }
+        carry = v[15];
+        chunk.copy_from_slice(&v);
+    }
+    for b in chunks.into_remainder() {
+        carry = carry.wrapping_add(*b);
+        *b = carry;
+    }
+}
+
+/// Unshuffle 4 byte-planes (MSB plane 0 -> LSB plane 3) directly into native-endian 32-bit floats
+/// in `dst_row` (16 floats / 64 bytes per block => NEON `st4` / SSE `punpck` auto-vectorization).
+#[inline(always)]
+fn unshuffle_4_planes_row(src_row: &[u8], dst_row: &mut [u8], w: usize) {
+    let (p0, rest) = src_row.split_at(w);
+    let (p1, rest) = rest.split_at(w);
+    let (p2, p3) = rest.split_at(w);
+    let (b0, b1, b2, b3) = if cfg!(target_endian = "little") {
+        (p3, p2, p1, p0)
+    } else {
+        (p0, p1, p2, p3)
+    };
+    let n16 = w / 16;
+    for blk in 0..n16 {
+        let base = blk * 16;
+        let s0: &[u8; 16] = b0[base..base + 16].try_into().unwrap();
+        let s1: &[u8; 16] = b1[base..base + 16].try_into().unwrap();
+        let s2: &[u8; 16] = b2[base..base + 16].try_into().unwrap();
+        let s3: &[u8; 16] = b3[base..base + 16].try_into().unwrap();
+        let out: &mut [u8; 64] = (&mut dst_row[base * 4..base * 4 + 64]).try_into().unwrap();
+        for k in 0..16 {
+            out[k * 4] = s0[k];
+            out[k * 4 + 1] = s1[k];
+            out[k * 4 + 2] = s2[k];
+            out[k * 4 + 3] = s3[k];
+        }
+    }
+    for e in (n16 * 16)..w {
+        let d = e * 4;
+        dst_row[d] = b0[e];
+        dst_row[d + 1] = b1[e];
+        dst_row[d + 2] = b2[e];
+        dst_row[d + 3] = b3[e];
+    }
+}
+
+/// TIFF Technical Note 3: Floating-point horizontal differencing predictor (Predictor = 3),
+/// running horizontal prefix-sum in-place on `src` and unshuffling directly into `dst` (zero temp alloc!).
+fn reverse_predictor_3_into(
+    src: &mut [u8],
+    dst: &mut [u8],
+    w: usize,
+    h: usize,
+    samples: usize,
+    bps: usize,
+) {
+    if w == 0 || h == 0 || samples == 0 || bps == 0 {
+        return;
+    }
+    if samples == 1 && bps == 4 {
+        let stride = w * 4;
+        for y in 0..h {
+            let s0 = y * stride;
+            let src_row = &mut src[s0..s0 + stride];
+            let dst_row = &mut dst[s0..s0 + stride];
+            prefix_sum_row_u8(src_row);
+            unshuffle_4_planes_row(src_row, dst_row, w);
+        }
+        return;
+    }
+
     let row_elems = w * samples;
     let stride = row_elems * bps;
-    let mut tmp = vec![0u8; stride];
+    for y in 0..h {
+        let s0 = y * stride;
+        let row = &mut src[s0..s0 + stride];
+        let out_row = &mut dst[s0..s0 + stride];
+        if samples == 1 {
+            prefix_sum_row_u8(row);
+        } else {
+            for i in samples..stride {
+                row[i] = row[i].wrapping_add(row[i - samples]);
+            }
+        }
+        if cfg!(target_endian = "little") {
+            for e in 0..row_elems {
+                for b in 0..bps {
+                    out_row[e * bps + (bps - 1 - b)] = row[b * row_elems + e];
+                }
+            }
+        } else {
+            for e in 0..row_elems {
+                for b in 0..bps {
+                    out_row[e * bps + b] = row[b * row_elems + e];
+                }
+            }
+        }
+    }
+}
+
+/// In-place TIFF Technical Note 3 floating-point predictor reversal (Predictor = 3).
+#[allow(dead_code)]
+fn reverse_predictor_3(buf: &mut [u8], w: usize, h: usize, samples: usize, bps: usize) {
+    if w == 0 || h == 0 || samples == 0 || bps == 0 {
+        return;
+    }
+    let row_elems = w * samples;
+    let stride = row_elems * bps;
+    let mut stack_tmp = [0u8; 4096];
+    let mut heap_tmp: Vec<u8> = if stride > stack_tmp.len() {
+        vec![0u8; stride]
+    } else {
+        Vec::new()
+    };
+    let tmp: &mut [u8] = if stride <= stack_tmp.len() {
+        &mut stack_tmp[..stride]
+    } else {
+        &mut heap_tmp[..stride]
+    };
+
+    if samples == 1 && bps == 4 {
+        for y in 0..h {
+            let row = &mut buf[y * stride..(y + 1) * stride];
+            prefix_sum_row_u8(row);
+            unshuffle_4_planes_row(row, tmp, w);
+            row.copy_from_slice(tmp);
+        }
+        return;
+    }
+
     for y in 0..h {
         let row = &mut buf[y * stride..(y + 1) * stride];
-        // Undo horizontal byte-difference across entire row with step = samples
-        for i in samples..stride {
-            row[i] = row[i].wrapping_add(row[i - samples]);
+        if samples == 1 {
+            prefix_sum_row_u8(row);
+        } else {
+            for i in samples..stride {
+                row[i] = row[i].wrapping_add(row[i - samples]);
+            }
         }
-        // Unshuffle byte-planes (MSB plane is plane 0) into native-endian floats
         if cfg!(target_endian = "little") {
             for e in 0..row_elems {
                 for b in 0..bps {
@@ -2319,8 +3399,181 @@ fn reverse_predictor_3(buf: &mut [u8], w: usize, h: usize, samples: usize, bps: 
                 }
             }
         }
-        row.copy_from_slice(&tmp);
+        row.copy_from_slice(tmp);
     }
+}
+
+// ============================================================================
+// Off-Heap Decoded Tile Plane Cache (LRU, Evicted Outside Lock)
+// ============================================================================
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct TileCacheKey {
+    handle_id: u64,
+    level: u32,
+    tx: u32,
+    ty: u32,
+    z: u32,
+    t: u32,
+}
+
+struct DecodedTilePlanes {
+    width: u32,
+    height: u32,
+    pixel_type_code: u32,
+    /// Per-channel decoded planar bytes (`None` if channel has not been requested/decoded yet).
+    channels: Vec<Option<Arc<Vec<u8>>>>,
+    total_bytes: usize,
+}
+
+struct TileRamCache {
+    map: HashMap<TileCacheKey, (u64, Arc<DecodedTilePlanes>)>,
+    total_bytes: usize,
+    max_bytes: usize,
+    tick: u64,
+}
+
+static TILE_RAM: OnceLock<Mutex<TileRamCache>> = OnceLock::new();
+
+fn tile_ram_cap_bytes() -> usize {
+    const MIB: usize = 1024 * 1024;
+    if let Some(mb) = std::env::var("QUPATH_RUST_TILE_RAM_MB")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&mb| mb >= 64)
+    {
+        return mb * MIB;
+    }
+    // Scale cleanly with detected system RAM (derived from cache::ram_cap_bytes tiers):
+    // <= 10 GB RAM (overview cap 384 MB) -> 256 MB tile cache
+    // 16–32 GB RAM (overview cap 1–2 GB) -> 512 MB tile cache
+    // 48–64+ GB RAM (overview cap 4 GB)  -> 1 GiB tile cache
+    let ov_cap = crate::cache::ram_cap_bytes();
+    if ov_cap <= 512 * MIB {
+        256 * MIB
+    } else if ov_cap <= 2048 * MIB {
+        512 * MIB
+    } else {
+        1024 * MIB
+    }
+}
+
+fn tile_ram() -> &'static Mutex<TileRamCache> {
+    TILE_RAM.get_or_init(|| {
+        Mutex::new(TileRamCache {
+            map: HashMap::new(),
+            total_bytes: 0,
+            max_bytes: tile_ram_cap_bytes(),
+            tick: 0,
+        })
+    })
+}
+
+fn get_tile_ram(key: TileCacheKey) -> Option<Arc<DecodedTilePlanes>> {
+    let mut guard = tile_ram().lock();
+    guard.tick += 1;
+    let tk = guard.tick;
+    if let Some((last_tick, arc)) = guard.map.get_mut(&key) {
+        *last_tick = tk;
+        return Some(Arc::clone(arc));
+    }
+    None
+}
+
+fn merge_tile_ram(
+    key: TileCacheKey,
+    width: u32,
+    height: u32,
+    pixel_type_code: u32,
+    size_c: u32,
+    new_channels: Vec<(u32, Arc<Vec<u8>>)>,
+) -> Arc<DecodedTilePlanes> {
+    let mut evicted: Vec<Arc<DecodedTilePlanes>> = Vec::new();
+    let result = {
+        let mut guard = tile_ram().lock();
+        let mut channels = if let Some((_, existing)) = guard.map.get(&key) {
+            if existing.width == width
+                && existing.height == height
+                && existing.pixel_type_code == pixel_type_code
+                && existing.channels.len() == size_c as usize
+            {
+                existing.channels.clone()
+            } else {
+                vec![None; size_c as usize]
+            }
+        } else {
+            vec![None; size_c as usize]
+        };
+
+        for (c, plane) in new_channels {
+            if (c as usize) < channels.len() {
+                channels[c as usize] = Some(plane);
+            }
+        }
+        let total_bytes: usize = channels
+            .iter()
+            .filter_map(|o| o.as_ref().map(|v| v.len()))
+            .sum::<usize>()
+            + 256;
+
+        let updated = Arc::new(DecodedTilePlanes {
+            width,
+            height,
+            pixel_type_code,
+            channels,
+            total_bytes,
+        });
+
+        if total_bytes <= guard.max_bytes {
+            if let Some((_, old)) = guard.map.remove(&key) {
+                guard.total_bytes = guard.total_bytes.saturating_sub(old.total_bytes);
+                evicted.push(old);
+            }
+            while guard.total_bytes + total_bytes > guard.max_bytes && !guard.map.is_empty() {
+                let eldest = guard
+                    .map
+                    .iter()
+                    .min_by_key(|(_, (tk, _))| *tk)
+                    .map(|(k, _)| *k);
+                if let Some(ek) = eldest {
+                    if let Some((_, old)) = guard.map.remove(&ek) {
+                        guard.total_bytes = guard.total_bytes.saturating_sub(old.total_bytes);
+                        evicted.push(old);
+                    }
+                } else {
+                    break;
+                }
+            }
+            guard.tick += 1;
+            let tk = guard.tick;
+            guard.total_bytes += total_bytes;
+            guard.map.insert(key, (tk, Arc::clone(&updated)));
+        }
+        updated
+    };
+    // Drop evicted tile planes outside the lock so freeing multi-MB buffers never blocks callers.
+    drop(evicted);
+    result
+}
+
+fn evict_handle_tile_ram(handle_id: u64) {
+    let mut evicted: Vec<Arc<DecodedTilePlanes>> = Vec::new();
+    {
+        let mut guard = tile_ram().lock();
+        let keys: Vec<TileCacheKey> = guard
+            .map
+            .keys()
+            .copied()
+            .filter(|k| k.handle_id == handle_id)
+            .collect();
+        for k in keys {
+            if let Some((_, old)) = guard.map.remove(&k) {
+                guard.total_bytes = guard.total_bytes.saturating_sub(old.total_bytes);
+                evicted.push(old);
+            }
+        }
+    }
+    drop(evicted);
 }
 
 // ============================================================================
@@ -2522,8 +3775,78 @@ pub unsafe extern "C" fn qupath_tiff_read_region(
             }
         }
     }
+    // Fast path: if reading an exact full single tile on a tiled level, hit or warm off-heap TILE_RAM!
+    let exact_tile_key: Option<(TileCacheKey, u32, u32)> = handle.levels.get(level as usize).and_then(|lvl| {
+        let tw = lvl.meta.tile_width;
+        let th = lvl.meta.tile_height;
+        if tw > 0
+            && th > 0
+            && w == tw
+            && h == th
+            && x % tw == 0
+            && y % th == 0
+            && lvl.planes.first().is_some_and(|ifd| ifd.is_tiled && ifd.tile_width == tw && ifd.tile_height == th)
+        {
+            Some((
+                TileCacheKey {
+                    handle_id,
+                    level,
+                    tx: x / tw,
+                    ty: y / th,
+                    z,
+                    t,
+                },
+                tw,
+                th,
+            ))
+        } else {
+            None
+        }
+    });
+
+    let plane_bytes = (w as usize) * (h as usize) * (handle.meta.bytes_per_sample as usize);
+    if let Some((key, tw, th)) = exact_tile_key {
+        if out.len() >= plane_bytes * channels.len() {
+            if let Some(cached) = get_tile_ram(key) {
+                if cached.width == tw
+                    && cached.height == th
+                    && channels
+                        .iter()
+                        .all(|&c| cached.channels.get(c as usize).and_then(|o| o.as_ref()).is_some())
+                {
+                    for (ci, &c) in channels.iter().enumerate() {
+                        let src = cached.channels[c as usize].as_ref().unwrap();
+                        out[ci * plane_bytes..(ci + 1) * plane_bytes]
+                            .copy_from_slice(&src[..plane_bytes]);
+                    }
+                    return 0;
+                }
+            }
+        }
+    }
+
     match handle.read_level_region(level as usize, x, y, w, h, z, t, &channels, out) {
-        Ok(()) => 0,
+        Ok(()) => {
+            if let Some((key, tw, th)) = exact_tile_key {
+                let total_tile_bytes = plane_bytes.saturating_mul(channels.len());
+                if total_tile_bytes > 0 && total_tile_bytes <= tile_ram_cap_bytes() / 4 {
+                    let mut pairs = Vec::with_capacity(channels.len());
+                    for (ci, &c) in channels.iter().enumerate() {
+                        let plane_vec = out[ci * plane_bytes..(ci + 1) * plane_bytes].to_vec();
+                        pairs.push((c, Arc::new(plane_vec)));
+                    }
+                    let _ = merge_tile_ram(
+                        key,
+                        tw,
+                        th,
+                        handle.meta.pixel_type_code,
+                        handle.meta.size_c,
+                        pairs,
+                    );
+                }
+            }
+            0
+        }
         Err(e) => {
             set_last_error(e);
             -3
@@ -2680,10 +4003,128 @@ pub unsafe extern "C" fn qupath_tiff_composite_overview(
     }
 }
 
+/// Zero-copy direct tile/region compositor backed by Rust's off-heap LRU decoded tile plane cache!
+/// Decodes ONLY requested `ch_indices` on cache miss (skipping unused channels completely) and
+/// recomposites zoomed-in B&C slider drags from off-heap RAM in `< 2 ms` with zero Java GC pressure.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn qupath_tiff_composite_tile(
+    handle_id: i64,
+    level: i32,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    z: i32,
+    t: i32,
+    ch_indices: *const i32,
+    n_ch: i32,
+    mins: *const f32,
+    maxs: *const f32,
+    colors: *const i32,
+    invert: i32,
+    gamma: f32,
+    dst_w: i32,
+    dst_h: i32,
+    out_argb: *mut i32,
+) -> i32 {
+    if out_argb.is_null()
+        || handle_id <= 0
+        || level < 0
+        || x < 0
+        || y < 0
+        || w <= 0
+        || h <= 0
+        || z < 0
+        || t < 0
+        || n_ch < 0
+        || dst_w <= 0
+        || dst_h <= 0
+    {
+        return -1;
+    }
+    let hid = handle_id as u64;
+    let handle = {
+        let reg = registry().read();
+        reg.by_id.get(&hid).cloned()
+    };
+    let Some(handle) = handle else {
+        return -2;
+    };
+
+    let n = n_ch as usize;
+    let out_len = match (dst_w as usize).checked_mul(dst_h as usize) {
+        Some(v) if v > 0 => v,
+        _ => return -1,
+    };
+    let out_u32 = unsafe { std::slice::from_raw_parts_mut(out_argb as *mut u32, out_len) };
+
+    if n == 0 {
+        out_u32.fill(if invert != 0 { 0xFFFFFFFF } else { 0xFF000000 });
+        return 0;
+    }
+    if ch_indices.is_null() || mins.is_null() || maxs.is_null() || colors.is_null() {
+        return -1;
+    }
+
+    let raw_ch = unsafe { std::slice::from_raw_parts(ch_indices, n) };
+    let mins_slice = unsafe { std::slice::from_raw_parts(mins, n) };
+    let maxs_slice = unsafe { std::slice::from_raw_parts(maxs, n) };
+    let colors_u32 = unsafe { std::slice::from_raw_parts(colors as *const u32, n) };
+
+    // Convert validated i32 channel indices to u32 on stack for <= 64 channels
+    let mut stack_ch = [0u32; 64];
+    let mut heap_ch: Vec<u32> = Vec::new();
+    let ch_u32: &[u32] = if n <= 64 {
+        for i in 0..n {
+            if raw_ch[i] < 0 {
+                return -1;
+            }
+            stack_ch[i] = raw_ch[i] as u32;
+        }
+        &stack_ch[..n]
+    } else {
+        heap_ch.reserve(n);
+        for &c in raw_ch {
+            if c < 0 {
+                return -1;
+            }
+            heap_ch.push(c as u32);
+        }
+        &heap_ch
+    };
+
+    match handle.composite_tile_region(
+        hid,
+        level as usize,
+        x as u32,
+        y as u32,
+        w as u32,
+        h as u32,
+        z as u32,
+        t as u32,
+        ch_u32,
+        mins_slice,
+        maxs_slice,
+        colors_u32,
+        invert != 0,
+        gamma,
+        dst_w as u32,
+        dst_h as u32,
+        out_u32,
+    ) {
+        Ok(()) => 0,
+        Err(e) => {
+            set_last_error(e);
+            -4
+        }
+    }
+}
+
 /// Close/evict a TIFF handle from the cache (note: keeping handles cached speeds up file stepping).
 #[unsafe(no_mangle)]
 pub extern "C" fn qupath_tiff_close(handle_id: u64) {
     crate::cache::evict_handle_ram(handle_id);
+    evict_handle_tile_ram(handle_id);
     let mut reg = registry().write();
     if reg.by_id.remove(&handle_id).is_some() {
         reg.by_key.retain(|_, (id, _)| *id != handle_id);
@@ -2936,6 +4377,454 @@ mod tests {
         assert!(st[0].display_min >= 0.0 && st[0].display_max <= 255.0);
 
         crate::cache::evict_handle_ram(hid);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    fn reverse_predictor_3_scalar_ref(buf: &mut [u8], w: usize, h: usize, samples: usize, bps: usize) {
+        let row_elems = w * samples;
+        let stride = row_elems * bps;
+        let mut tmp = vec![0u8; stride];
+        for y in 0..h {
+            let row = &mut buf[y * stride..(y + 1) * stride];
+            for i in samples..stride {
+                row[i] = row[i].wrapping_add(row[i - samples]);
+            }
+            if cfg!(target_endian = "little") {
+                for e in 0..row_elems {
+                    for b in 0..bps {
+                        tmp[e * bps + (bps - 1 - b)] = row[b * row_elems + e];
+                    }
+                }
+            } else {
+                for e in 0..row_elems {
+                    for b in 0..bps {
+                        tmp[e * bps + b] = row[b * row_elems + e];
+                    }
+                }
+            }
+            row.copy_from_slice(&tmp);
+        }
+    }
+
+    fn encode_predictor_3_f32_tile(raw_ne: &[u8], w: usize, h: usize) -> Vec<u8> {
+        let stride = w * 4;
+        let mut out = vec![0u8; h * stride];
+        for y in 0..h {
+            let src_row = &raw_ne[y * stride..(y + 1) * stride];
+            let dst_row = &mut out[y * stride..(y + 1) * stride];
+            // Shuffle into 4 byte-planes (MSB plane 0 .. LSB plane 3)
+            for e in 0..w {
+                if cfg!(target_endian = "little") {
+                    dst_row[e] = src_row[e * 4 + 3];
+                    dst_row[w + e] = src_row[e * 4 + 2];
+                    dst_row[2 * w + e] = src_row[e * 4 + 1];
+                    dst_row[3 * w + e] = src_row[e * 4];
+                } else {
+                    dst_row[e] = src_row[e * 4];
+                    dst_row[w + e] = src_row[e * 4 + 1];
+                    dst_row[2 * w + e] = src_row[e * 4 + 2];
+                    dst_row[3 * w + e] = src_row[e * 4 + 3];
+                }
+            }
+            // Horizontal byte differencing right-to-left
+            for i in (1..stride).rev() {
+                dst_row[i] = dst_row[i].wrapping_sub(dst_row[i - 1]);
+            }
+        }
+        out
+    }
+
+    fn encode_predictor_2_u16_le_tile(raw_ne: &[u8], w: usize, h: usize) -> Vec<u8> {
+        let stride = w * 2;
+        let mut out = vec![0u8; h * stride];
+        for y in 0..h {
+            let src_row = &raw_ne[y * stride..(y + 1) * stride];
+            let dst_row = &mut out[y * stride..(y + 1) * stride];
+            let mut prev = 0u16;
+            for x in 0..w {
+                let v = u16::from_ne_bytes([src_row[x * 2], src_row[x * 2 + 1]]);
+                let diff = if x == 0 { v } else { v.wrapping_sub(prev) };
+                prev = v;
+                let le = diff.to_le_bytes();
+                dst_row[x * 2] = le[0];
+                dst_row[x * 2 + 1] = le[1];
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn simd_reverse_predictor_3_matches_scalar_reference() {
+        // Test random noisy 512x512 float32 tile + edge widths (non-multiples of 16)
+        let mut rng: u64 = 0xD1B54A32D192ED03;
+        let mut next_u8 = || -> u8 {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (rng >> 56) as u8
+        };
+
+        for &(w, h) in &[(1usize, 3usize), (7, 5), (15, 4), (16, 4), (17, 4), (33, 9), (512, 512), (513, 3)] {
+            let len = w * h * 4;
+            let orig: Vec<u8> = (0..len).map(|_| next_u8()).collect();
+
+            let mut ref_buf = orig.clone();
+            reverse_predictor_3_scalar_ref(&mut ref_buf, w, h, 1, 4);
+
+            let mut simd_inplace = orig.clone();
+            reverse_predictor_3(&mut simd_inplace, w, h, 1, 4);
+            assert_eq!(simd_inplace, ref_buf, "in-place P3 mismatch for {w}x{h}");
+
+            let mut src_into = orig.clone();
+            let mut dst_into = vec![0u8; len];
+            reverse_predictor_3_into(&mut src_into, &mut dst_into, w, h, 1, 4);
+            assert_eq!(dst_into, ref_buf, "into P3 mismatch for {w}x{h}");
+        }
+
+        // Generic fallback: (samples=3, bps=4) and (samples=1, bps=8)
+        for &(w, h, samples, bps) in &[(23usize, 7usize, 3usize, 4usize), (37, 5, 1, 8)] {
+            let len = w * h * samples * bps;
+            let orig: Vec<u8> = (0..len).map(|_| next_u8()).collect();
+
+            let mut ref_buf = orig.clone();
+            reverse_predictor_3_scalar_ref(&mut ref_buf, w, h, samples, bps);
+
+            let mut simd_inplace = orig.clone();
+            reverse_predictor_3(&mut simd_inplace, w, h, samples, bps);
+            assert_eq!(simd_inplace, ref_buf, "generic inplace P3 mismatch ({samples},{bps})");
+
+            let mut src_into = orig.clone();
+            let mut dst_into = vec![0u8; len];
+            reverse_predictor_3_into(&mut src_into, &mut dst_into, w, h, samples, bps);
+            assert_eq!(dst_into, ref_buf, "generic into P3 mismatch ({samples},{bps})");
+        }
+    }
+
+    /// Build a valid Classic Little-Endian multi-channel tiled TIFF on disk with 2 channels,
+    /// `img_w x img_h` divided into `tw x th` tiles.
+    fn write_tiled_2ch_tiff(
+        path: &Path,
+        img_w: u32,
+        img_h: u32,
+        tw: u32,
+        th: u32,
+        bits_per_sample: u16,
+        sample_format: u16,
+        compression: u16,
+        predictor: u16,
+        encoded_tiles_per_ch: &[Vec<Vec<u8>>; 2],
+    ) {
+        let mut buf: Vec<u8> = Vec::new();
+        // Header: II, 42, first IFD offset (patched below)
+        buf.extend_from_slice(b"II");
+        buf.extend_from_slice(&42u16.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes()); // patch @ 4
+
+        let mut ifd_offsets = [0u32; 2];
+        let mut next_ptr_locs = [0usize; 2];
+
+        for ch in 0..2 {
+            let tiles = &encoded_tiles_per_ch[ch];
+            let n_tiles = tiles.len() as u32;
+            let mut tile_offs = Vec::with_capacity(tiles.len());
+            let mut tile_cnts = Vec::with_capacity(tiles.len());
+            for td in tiles {
+                tile_offs.push(buf.len() as u32);
+                tile_cnts.push(td.len() as u32);
+                buf.extend_from_slice(td);
+            }
+            while buf.len() % 4 != 0 {
+                buf.push(0);
+            }
+            let offs_array_off = buf.len() as u32;
+            for &o in &tile_offs {
+                buf.extend_from_slice(&o.to_le_bytes());
+            }
+            let cnts_array_off = buf.len() as u32;
+            for &c in &tile_cnts {
+                buf.extend_from_slice(&c.to_le_bytes());
+            }
+            while buf.len() % 4 != 0 {
+                buf.push(0);
+            }
+            ifd_offsets[ch] = buf.len() as u32;
+
+            // 11 sorted TIFF tags
+            buf.extend_from_slice(&11u16.to_le_bytes());
+            let push_entry = |b: &mut Vec<u8>, tag: u16, ty: u16, count: u32, val: u32| {
+                b.extend_from_slice(&tag.to_le_bytes());
+                b.extend_from_slice(&ty.to_le_bytes());
+                b.extend_from_slice(&count.to_le_bytes());
+                b.extend_from_slice(&val.to_le_bytes());
+            };
+            push_entry(&mut buf, TAG_IMAGE_WIDTH, 4, 1, img_w);
+            push_entry(&mut buf, TAG_IMAGE_LENGTH, 4, 1, img_h);
+            push_entry(&mut buf, TAG_BITS_PER_SAMPLE, 3, 1, bits_per_sample as u32);
+            push_entry(&mut buf, TAG_COMPRESSION, 3, 1, compression as u32);
+            push_entry(&mut buf, TAG_SAMPLES_PER_PIXEL, 3, 1, 1);
+            push_entry(&mut buf, TAG_PREDICTOR, 3, 1, predictor as u32);
+            push_entry(&mut buf, TAG_TILE_WIDTH, 4, 1, tw);
+            push_entry(&mut buf, TAG_TILE_LENGTH, 4, 1, th);
+            push_entry(&mut buf, TAG_TILE_OFFSETS, 4, n_tiles, offs_array_off);
+            push_entry(&mut buf, TAG_TILE_BYTE_COUNTS, 4, n_tiles, cnts_array_off);
+            push_entry(&mut buf, TAG_SAMPLE_FORMAT, 3, 1, sample_format as u32);
+            next_ptr_locs[ch] = buf.len();
+            buf.extend_from_slice(&0u32.to_le_bytes());
+        }
+
+        buf[4..8].copy_from_slice(&ifd_offsets[0].to_le_bytes());
+        let loc0 = next_ptr_locs[0];
+        buf[loc0..loc0 + 4].copy_from_slice(&ifd_offsets[1].to_le_bytes());
+        std::fs::write(path, &buf).unwrap();
+    }
+
+    #[test]
+    fn decoupled_read_parity_deflate_p3_zstd_p3_lzw_multitile() {
+        let img_w = 64u32;
+        let img_h = 64u32;
+        let tw = 32u32;
+        let th = 32u32;
+        let pid = std::process::id();
+
+        // Build ground-truth 2-channel 64x64 FLOAT32 planes
+        let mut f32_full: [Vec<u8>; 2] = [vec![0u8; 64 * 64 * 4], vec![0u8; 64 * 64 * 4]];
+        for ch in 0..2 {
+            for y in 0..64usize {
+                for x in 0..64usize {
+                    let val = ((x as f32) * 3.25 + (y as f32) * 1.75 + (ch as f32) * 123.5) * 0.5;
+                    let off = (y * 64 + x) * 4;
+                    f32_full[ch][off..off + 4].copy_from_slice(&val.to_ne_bytes());
+                }
+            }
+        }
+
+        // Split into 2x2 tiles of 32x32, apply P3, and compress with Deflate (8) and Zstd (50000)
+        let mut deflate_tiles: [Vec<Vec<u8>>; 2] = [Vec::new(), Vec::new()];
+        let mut zstd_tiles: [Vec<Vec<u8>>; 2] = [Vec::new(), Vec::new()];
+        for ch in 0..2 {
+            for ty in 0..2usize {
+                for tx in 0..2usize {
+                    let mut tile_raw = vec![0u8; 32 * 32 * 4];
+                    for ry in 0..32usize {
+                        let s = ((ty * 32 + ry) * 64 + tx * 32) * 4;
+                        let d = ry * 32 * 4;
+                        tile_raw[d..d + 32 * 4].copy_from_slice(&f32_full[ch][s..s + 32 * 4]);
+                    }
+                    let p3 = encode_predictor_3_f32_tile(&tile_raw, 32, 32);
+
+                    let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+                    enc.write_all(&p3).unwrap();
+                    deflate_tiles[ch].push(enc.finish().unwrap());
+
+                    zstd_tiles[ch].push(zstd::bulk::compress(&p3, 1).unwrap());
+                }
+            }
+        }
+
+        // Build ground-truth 2-channel 64x64 UINT16 planes + LZW (5) + Predictor 2
+        let mut u16_full: [Vec<u8>; 2] = [vec![0u8; 64 * 64 * 2], vec![0u8; 64 * 64 * 2]];
+        for ch in 0..2 {
+            for y in 0..64usize {
+                for x in 0..64usize {
+                    let val = ((x * 131 + y * 57 + ch * 1009) & 0xFFFF) as u16;
+                    let off = (y * 64 + x) * 2;
+                    u16_full[ch][off..off + 2].copy_from_slice(&val.to_ne_bytes());
+                }
+            }
+        }
+        let mut lzw_tiles: [Vec<Vec<u8>>; 2] = [Vec::new(), Vec::new()];
+        for ch in 0..2 {
+            for ty in 0..2usize {
+                for tx in 0..2usize {
+                    let mut tile_raw = vec![0u8; 32 * 32 * 2];
+                    for ry in 0..32usize {
+                        let s = ((ty * 32 + ry) * 64 + tx * 32) * 2;
+                        let d = ry * 32 * 2;
+                        tile_raw[d..d + 32 * 2].copy_from_slice(&u16_full[ch][s..s + 32 * 2]);
+                    }
+                    let p2 = encode_predictor_2_u16_le_tile(&tile_raw, 32, 32);
+                    let mut lzw_enc = weezl::encode::Encoder::with_tiff_size_switch(weezl::BitOrder::Msb, 8);
+                    lzw_tiles[ch].push(lzw_enc.encode(&p2).unwrap());
+                }
+            }
+        }
+
+        let cases: [(&str, u16, u16, u16, u16, &[Vec<Vec<u8>>; 2], &[Vec<u8>; 2], usize); 3] = [
+            ("deflate_p3", 32, 3, 8, 3, &deflate_tiles, &f32_full, 4),
+            ("zstd_p3", 32, 3, 50000, 3, &zstd_tiles, &f32_full, 4),
+            ("lzw_p2", 16, 1, 5, 2, &lzw_tiles, &u16_full, 2),
+        ];
+
+        for (label, bits, sf, comp, pred, tiles, full_truth, bps) in cases {
+            let path = std::env::temp_dir().join(format!("qupath_test_decoupled_{label}_{pid}.tif"));
+            write_tiled_2ch_tiff(&path, img_w, img_h, tw, th, bits, sf, comp, pred, tiles);
+            let handle = TiffHandle::open(path.to_str().unwrap(), 0).unwrap();
+
+            // 1. Exact single full tile fast path (zero-copy direct decode into dst)
+            let mut single = vec![0u8; 32 * 32 * bps * 2];
+            handle.read_level_region(0, 32, 32, 32, 32, 0, 0, &[0, 1], &mut single).unwrap();
+            for ch in 0..2 {
+                let plane = &single[ch * 32 * 32 * bps..(ch + 1) * 32 * 32 * bps];
+                for ry in 0..32usize {
+                    let exp_off = ((32 + ry) * 64 + 32) * bps;
+                    let got_off = ry * 32 * bps;
+                    assert_eq!(
+                        &plane[got_off..got_off + 32 * bps],
+                        &full_truth[ch][exp_off..exp_off + 32 * bps],
+                        "{label}: exact single tile mismatch ch={ch} row={ry}"
+                    );
+                }
+            }
+
+            // 2. Full 2x2 multi-tile region across both channels
+            let mut full_out = vec![0u8; 64 * 64 * bps * 2];
+            handle.read_level_region(0, 0, 0, 64, 64, 0, 0, &[0, 1], &mut full_out).unwrap();
+            assert_eq!(&full_out[..64 * 64 * bps], &full_truth[0][..], "{label}: full ch0 mismatch");
+            assert_eq!(&full_out[64 * 64 * bps..], &full_truth[1][..], "{label}: full ch1 mismatch");
+
+            // 3. Unaligned cross-tile crop (13, 19, 37, 29) spanning all 4 tiles
+            let (cx, cy, cw, ch_h) = (13u32, 19u32, 37u32, 29u32);
+            let mut crop_out = vec![0u8; (cw * ch_h) as usize * bps * 2];
+            handle
+                .read_level_region(0, cx, cy, cw, ch_h, 0, 0, &[0, 1], &mut crop_out)
+                .unwrap();
+            for ch in 0..2 {
+                let plane = &crop_out[ch * (cw * ch_h) as usize * bps..(ch + 1) * (cw * ch_h) as usize * bps];
+                for ry in 0..ch_h as usize {
+                    let exp_off = ((cy as usize + ry) * 64 + cx as usize) * bps;
+                    let got_off = ry * (cw as usize) * bps;
+                    assert_eq!(
+                        &plane[got_off..got_off + (cw as usize) * bps],
+                        &full_truth[ch][exp_off..exp_off + (cw as usize) * bps],
+                        "{label}: cross-tile crop mismatch ch={ch} row={ry}"
+                    );
+                }
+            }
+
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+
+    #[test]
+    fn offheap_tile_cache_lazy_channel_composite_and_eviction() {
+        let pid = std::process::id();
+        let path = std::env::temp_dir().join(format!("qupath_test_tile_cache_{pid}.tif"));
+
+        let mut f32_full: [Vec<u8>; 2] = [vec![0u8; 64 * 64 * 4], vec![0u8; 64 * 64 * 4]];
+        for ch in 0..2 {
+            for y in 0..64usize {
+                for x in 0..64usize {
+                    let val = if ch == 0 { (x * 4) as f32 } else { (y * 4) as f32 };
+                    let off = (y * 64 + x) * 4;
+                    f32_full[ch][off..off + 4].copy_from_slice(&val.to_ne_bytes());
+                }
+            }
+        }
+        let mut deflate_tiles: [Vec<Vec<u8>>; 2] = [Vec::new(), Vec::new()];
+        for ch in 0..2 {
+            for ty in 0..2usize {
+                for tx in 0..2usize {
+                    let mut tile_raw = vec![0u8; 32 * 32 * 4];
+                    for ry in 0..32usize {
+                        let s = ((ty * 32 + ry) * 64 + tx * 32) * 4;
+                        let d = ry * 32 * 4;
+                        tile_raw[d..d + 32 * 4].copy_from_slice(&f32_full[ch][s..s + 32 * 4]);
+                    }
+                    let p3 = encode_predictor_3_f32_tile(&tile_raw, 32, 32);
+                    let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+                    enc.write_all(&p3).unwrap();
+                    deflate_tiles[ch].push(enc.finish().unwrap());
+                }
+            }
+        }
+        write_tiled_2ch_tiff(&path, 64, 64, 32, 32, 32, 3, 8, 3, &deflate_tiles);
+
+        let path_c = CString::new(path.to_string_lossy().as_bytes()).unwrap();
+        let hid = unsafe { qupath_tiff_open(path_c.as_ptr(), 0, std::ptr::null_mut()) };
+        assert!(hid > 0);
+
+        // Step 1: Composite ONLY channel 0 on tile (0,0) -> ch 1 must NOT be decoded yet!
+        let mut out_t0 = vec![0i32; 32 * 32];
+        let ch0 = [0i32];
+        let mins0 = [0.0f32];
+        let maxs0 = [255.0f32];
+        let cols0 = [0x00FF0000u32 as i32];
+        let rc = unsafe {
+            qupath_tiff_composite_tile(
+                hid as i64, 0, 0, 0, 32, 32, 0, 0,
+                ch0.as_ptr(), 1, mins0.as_ptr(), maxs0.as_ptr(), cols0.as_ptr(),
+                0, 1.0, 32, 32, out_t0.as_mut_ptr(),
+            )
+        };
+        assert_eq!(rc, 0);
+
+        let key00 = TileCacheKey { handle_id: hid, level: 0, tx: 0, ty: 0, z: 0, t: 0 };
+        let cached0 = get_tile_ram(key00).expect("tile (0,0) should be cached");
+        assert!(cached0.channels[0].is_some(), "ch0 should be cached");
+        assert!(cached0.channels[1].is_none(), "unused ch1 should be skipped lazily");
+
+        // Step 2: Composite BOTH channels [0, 1] on full 64x64 1:1 AND resampled 47x39 with invert+gamma
+        let ch01 = [0i32, 1i32];
+        let mins01 = [0.0f32, 0.0f32];
+        let maxs01 = [255.0f32, 255.0f32];
+        let cols01 = [0x00FF0000u32 as i32, 0x0000FF00u32 as i32];
+
+        let mut out_full = vec![0i32; 64 * 64];
+        let rc = unsafe {
+            qupath_tiff_composite_tile(
+                hid as i64, 0, 0, 0, 64, 64, 0, 0,
+                ch01.as_ptr(), 2, mins01.as_ptr(), maxs01.as_ptr(), cols01.as_ptr(),
+                0, 1.0, 64, 64, out_full.as_mut_ptr(),
+            )
+        };
+        assert_eq!(rc, 0);
+
+        let cached01 = get_tile_ram(key00).expect("tile (0,0) should still be cached");
+        assert!(cached01.channels[0].is_some() && cached01.channels[1].is_some());
+
+        // Compare against overview compositor ground truth
+        let mut combined = Vec::with_capacity(64 * 64 * 4 * 2);
+        combined.extend_from_slice(&f32_full[0]);
+        combined.extend_from_slice(&f32_full[1]);
+        let ov = crate::cache::OverviewData {
+            level: 0,
+            width: 64,
+            height: 64,
+            size_c: 2,
+            pixel_type_code: PIXEL_FLOAT32,
+            bytes_per_sample: 4,
+            is_rgb: false,
+            planes: combined,
+            stats: Vec::new(),
+            stats_json: "[]".into(),
+        };
+        let mut ref_full = vec![0u32; 64 * 64];
+        crate::compositor::composite_overview_planes(
+            &ov, &[0, 1], &mins01, &maxs01, &[0x00FF0000, 0x0000FF00], false, 1.0, 64, 64, &mut ref_full,
+        )
+        .unwrap();
+        let got_full_u32: Vec<u32> = out_full.iter().map(|&v| v as u32).collect();
+        assert_eq!(got_full_u32, ref_full);
+
+        // Resampled 47x39 with invert=1 and gamma=1.6
+        let mut out_res = vec![0i32; 47 * 39];
+        let rc = unsafe {
+            qupath_tiff_composite_tile(
+                hid as i64, 0, 0, 0, 64, 64, 0, 0,
+                ch01.as_ptr(), 2, mins01.as_ptr(), maxs01.as_ptr(), cols01.as_ptr(),
+                1, 1.6, 47, 39, out_res.as_mut_ptr(),
+            )
+        };
+        assert_eq!(rc, 0);
+        let mut ref_res = vec![0u32; 47 * 39];
+        crate::compositor::composite_overview_planes(
+            &ov, &[0, 1], &mins01, &maxs01, &[0x00FF0000, 0x0000FF00], true, 1.6, 47, 39, &mut ref_res,
+        )
+        .unwrap();
+        let got_res_u32: Vec<u32> = out_res.iter().map(|&v| v as u32).collect();
+        assert_eq!(got_res_u32, ref_res);
+
+        // Step 3: Close handle -> TILE_RAM entries for handle must be evicted!
+        qupath_tiff_close(hid);
+        assert!(get_tile_ram(key00).is_none(), "qupath_tiff_close must evict TILE_RAM");
         let _ = std::fs::remove_file(&path);
     }
 }

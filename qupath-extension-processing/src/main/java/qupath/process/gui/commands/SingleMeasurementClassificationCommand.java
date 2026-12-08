@@ -21,6 +21,7 @@
 
 package qupath.process.gui.commands;
 
+import javafx.application.Platform;
 import javafx.beans.binding.Bindings;
 import javafx.beans.property.SimpleStringProperty;
 import javafx.beans.property.StringProperty;
@@ -42,7 +43,6 @@ import javafx.scene.control.TextField;
 import javafx.scene.layout.BorderPane;
 import javafx.scene.layout.GridPane;
 import javafx.stage.Modality;
-import org.apache.commons.math3.stat.descriptive.DescriptiveStatistics;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import qupath.fx.dialogs.Dialogs;
@@ -50,6 +50,7 @@ import qupath.fx.utils.FXUtils;
 import qupath.fx.utils.GridPaneUtils;
 import qupath.lib.analysis.stats.Histogram;
 import qupath.lib.classifiers.object.ObjectClassifier;
+import qupath.lib.classifiers.object.ObjectClassifiers;
 import qupath.lib.classifiers.object.ObjectClassifiers.ClassifyByMeasurementBuilder;
 import qupath.lib.common.ColorTools;
 import qupath.lib.common.GeneralTools;
@@ -60,9 +61,13 @@ import qupath.lib.gui.charts.HistogramChart;
 import qupath.lib.gui.tools.GuiTools;
 import qupath.lib.gui.viewer.QuPathViewer;
 import qupath.lib.images.ImageData;
+import qupath.lib.measurements.MeasurementList;
+import qupath.lib.objects.PathCellObject;
+import qupath.lib.objects.PathDetectionObject;
 import qupath.lib.objects.PathObject;
 import qupath.lib.objects.PathObjectFilter;
 import qupath.lib.objects.PathObjectTools;
+import qupath.lib.objects.PathTileObject;
 import qupath.lib.objects.classes.PathClass;
 import qupath.lib.objects.hierarchy.PathObjectHierarchy;
 import qupath.process.gui.commands.ml.ProjectClassifierBindings;
@@ -72,12 +77,20 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Map;
+import java.util.Objects;
+import java.util.RandomAccess;
+import java.util.Set;
 import java.util.WeakHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Predicate;
+import java.util.stream.IntStream;
 
 /**
  * Command to (sub)classify objects based on a single measurement.
@@ -150,7 +163,16 @@ public class SingleMeasurementClassificationCommand implements Runnable {
 		
 		private HistogramChart histogramPane = new HistogramChart();
 		
-		private ClassificationRequest<BufferedImage> nextRequest;
+		private static final ExecutorService STATS_POOL = Executors.newSingleThreadExecutor(
+				ThreadTools.createThreadFactory("single-measurement-stats-", true));
+
+		private final AtomicLong optionsSeq = new AtomicLong();
+		private final AtomicLong histogramSeq = new AtomicLong();
+
+		private boolean updatingMeasurements = false;
+		private boolean updatingSlider = false;
+
+		private volatile ClassificationRequest<BufferedImage> nextRequest;
 		
 		private TextField tfSaveName = new TextField();
 		
@@ -250,10 +272,14 @@ public class SingleMeasurementClassificationCommand implements Runnable {
 			comboMeasurements.valueProperty().addListener((v, o, n) -> {
 				if (o != null)
 					previousThresholds.put(o, getThreshold());
-				updateHistogramAndThreshold();
-				maybePreview();
+				if (!updatingMeasurements) {
+					updateHistogramAndThreshold();
+				}
 			});
-			sliderThreshold.valueProperty().addListener((v, o, n) -> maybePreview());
+			sliderThreshold.valueProperty().addListener((v, o, n) -> {
+				if (!updatingSlider)
+					maybePreview();
+			});
 			comboAbove.valueProperty().addListener((v, o, n) -> maybePreview());
 			comboBelow.valueProperty().addListener((v, o, n) -> maybePreview());
 			cbLivePreview.selectedProperty().addListener((v, o, n) -> maybePreview());
@@ -326,20 +352,28 @@ public class SingleMeasurementClassificationCommand implements Runnable {
 		}
 		
 		
-		private Map<PathObjectHierarchy, Map<PathObject, PathClass>> mapPrevious = new WeakHashMap<>();
+		private final Map<PathObjectHierarchy, Map<PathObject, PathClass>> mapPrevious = new WeakHashMap<>();
 		
 		/**
 		 * Store the classifications for the current hierarchy, so these may be reset if the user cancels.
+		 * Invoked lazily right before the first live preview classification so opening the dialog is instant.
 		 * @param hierarchy 
 		 */
 		void storeClassificationMap(PathObjectHierarchy hierarchy) {
 			if (hierarchy == null)
 				return;
+			synchronized (mapPrevious) {
+				if (mapPrevious.containsKey(hierarchy))
+					return;
+			}
 			var pathObjects = hierarchy.getFlattenedObjectList(null);
-			mapPrevious.put(
-					hierarchy,
-					PathObjectTools.createClassificationMap(pathObjects)
-					);
+			Map<PathObject, PathClass> snapshot = new HashMap<>((int) (pathObjects.size() / 0.75f) + 1);
+			for (var pathObject : pathObjects) {
+				snapshot.put(pathObject, pathObject.getPathClass());
+			}
+			synchronized (mapPrevious) {
+				mapPrevious.putIfAbsent(hierarchy, snapshot);
+			}
 		}
 		
 		public void show() {
@@ -351,10 +385,10 @@ public class SingleMeasurementClassificationCommand implements Runnable {
 			
 			viewer.imageDataProperty().addListener(this);
 			
-			storeClassificationMap(imageData.getHierarchy());
-			refreshOptions();
-			
 			pool = Executors.newSingleThreadExecutor(ThreadTools.createThreadFactory("single-measurement-classifier", true));
+			
+			refreshTitle();
+			refreshChannels();
 			
 			dialog = new Dialog<>();
 			dialog.initOwner(qupath.getStage());
@@ -373,7 +407,7 @@ public class SingleMeasurementClassificationCommand implements Runnable {
 				cleanup(applyClassifier);
 			});
 			dialog.show();
-			maybePreview();
+			refreshMeasurementsAndHistogramAsync();
 		}
 		
 		
@@ -382,31 +416,64 @@ public class SingleMeasurementClassificationCommand implements Runnable {
 		 * @param applyLastClassifier
 		 */
 		void cleanup(boolean applyLastClassifier) {
-			pool.shutdown();
-			try {
-				pool.awaitTermination(5000L, TimeUnit.SECONDS);
-			} catch (InterruptedException e) {
-				logger.debug("Exception waiting for classification to complete: " + e.getLocalizedMessage(), e);
+			optionsSeq.incrementAndGet();
+			histogramSeq.incrementAndGet();
+			if (pool != null) {
+				pool.shutdown();
+				try {
+					pool.awaitTermination(5000L, TimeUnit.SECONDS);
+				} catch (InterruptedException e) {
+					logger.debug("Exception waiting for classification to complete: " + e.getLocalizedMessage(), e);
+				}
 			}
 			if (applyLastClassifier) {
 				// Make sure we ran the last command, then log it in the workflow
-				var nextRequest = getUpdatedRequest();
-				if (nextRequest != null) {
-					nextRequest.doClassification();
+				var finalRequest = getUpdatedRequest();
+				if (finalRequest != null) {
 					String name = null;
 					if (tfSaveName.getText() != null && !tfSaveName.getText().isEmpty())
 						name = tryToSave();
 					if (name == null) {
 						Dialogs.showWarningNotification("Object classifier", "Classifier was not saved, so will not appear in the command history");
+					}
+					final String savedName = name;
+					if (Platform.isFxApplicationThread()) {
+						ObjectClassifierLoadCommand.CLASSIFIER_RUN_POOL.execute(() -> {
+							try {
+								var pathObjects = finalRequest.classifier.getCompatibleObjects(finalRequest.imageData);
+								finalRequest.classifier.classifyObjects(finalRequest.imageData, pathObjects, true);
+								Platform.runLater(() -> {
+									finalRequest.imageData.getHierarchy().fireObjectClassificationsChangedEvent(
+											finalRequest.classifier, pathObjects);
+									if (savedName != null) {
+										finalRequest.imageData.getHistoryWorkflow().addStep(
+												ObjectClassifierLoadCommand.createObjectClassifierStep(savedName));
+									}
+								});
+							} catch (Exception ex) {
+								logger.error("Error applying single measurement classifier", ex);
+								Platform.runLater(() -> Dialogs.showErrorMessage(title, ex));
+							}
+						});
 					} else {
-						nextRequest.imageData.getHistoryWorkflow().addStep(ObjectClassifierLoadCommand.createObjectClassifierStep(name));
+						finalRequest.doClassification();
+						if (savedName != null) {
+							finalRequest.imageData.getHistoryWorkflow().addStep(
+									ObjectClassifierLoadCommand.createObjectClassifierStep(savedName));
+						}
 					}
 				}
-				// TODO: Log classification in the workflow?
 			} else {
-				// Restore classifications if the user cancelled
-				for (var entry : mapPrevious.entrySet())
+				// Restore classifications if the user cancelled (only populated if live preview ran)
+				Map<PathObjectHierarchy, Map<PathObject, PathClass>> snapshot;
+				synchronized (mapPrevious) {
+					snapshot = new HashMap<>(mapPrevious);
+				}
+				for (var entry : snapshot.entrySet())
 					resetClassifications(entry.getKey(), entry.getValue());
+			}
+			synchronized (mapPrevious) {
+				mapPrevious.clear();
 			}
 			viewer.imageDataProperty().removeListener(this);
 			dialog = null;
@@ -428,11 +495,29 @@ public class SingleMeasurementClassificationCommand implements Runnable {
 		 * @return
 		 */
 		Collection<? extends PathObject> getCurrentObjects() {
-			var hierarchy = getHierarchy();
+			return getMatchingObjects(getHierarchy(), comboFilter.getValue());
+		}
+
+		private static List<PathObject> getMatchingObjects(PathObjectHierarchy hierarchy, PathObjectFilter filter) {
 			if (hierarchy == null)
 				return Collections.emptyList();
-			var filter = comboFilter.getValue();
-			var pathObjects = hierarchy.getFlattenedObjectList(new ArrayList<>());
+			int est = Math.max(16, hierarchy.nObjects() + 1);
+			if (filter == PathObjectFilter.DETECTIONS_ALL) {
+				List<PathObject> list = new ArrayList<>(est);
+				hierarchy.getObjects(list, PathDetectionObject.class);
+				return list;
+			}
+			if (filter == PathObjectFilter.CELLS) {
+				List<PathObject> list = new ArrayList<>(est);
+				hierarchy.getObjects(list, PathCellObject.class);
+				return list;
+			}
+			if (filter == PathObjectFilter.TILES) {
+				List<PathObject> list = new ArrayList<>(est);
+				hierarchy.getObjects(list, PathTileObject.class);
+				return list;
+			}
+			var pathObjects = hierarchy.getFlattenedObjectList(new ArrayList<>(est));
 			if (filter != null)
 				pathObjects.removeIf(filter.negate());
 			return pathObjects;
@@ -470,8 +555,64 @@ public class SingleMeasurementClassificationCommand implements Runnable {
 		void refreshOptions() {
 			refreshTitle();
 			refreshChannels();
-			updateAvailableMeasurements();
-			updateHistogramAndThreshold();
+			refreshMeasurementsAndHistogramAsync();
+		}
+
+		private void refreshMeasurementsAndHistogramAsync() {
+			var hierarchy = getHierarchy();
+			var filter = comboFilter.getValue();
+			var selectedMeasurement = getSelectedMeasurement();
+			long seq = optionsSeq.incrementAndGet();
+			long histSeq = histogramSeq.incrementAndGet();
+			if (hierarchy == null) {
+				updatingMeasurements = true;
+				try {
+					this.measurements.clear();
+				} finally {
+					updatingMeasurements = false;
+				}
+				clearHistogramAndSlider();
+				return;
+			}
+			STATS_POOL.execute(() -> {
+				if (seq != optionsSeq.get())
+					return;
+				List<PathObject> pathObjects = getMatchingObjects(hierarchy, filter);
+				if (seq != optionsSeq.get())
+					return;
+				Set<String> available = extractAvailableFeaturesFast(pathObjects);
+				if (seq != optionsSeq.get())
+					return;
+				HistogramStats precomputed = (selectedMeasurement != null && available.contains(selectedMeasurement))
+						? computeHistogramParallel(pathObjects, selectedMeasurement, 100)
+						: null;
+				Platform.runLater(() -> {
+					if (seq != optionsSeq.get() || dialog == null)
+						return;
+					updatingMeasurements = true;
+					try {
+						String prevSelected = getSelectedMeasurement();
+						this.measurements.setAll(available);
+						if (prevSelected != null && this.measurements.contains(prevSelected)) {
+							comboMeasurements.getSelectionModel().select(prevSelected);
+						}
+						updateChannelFilter();
+					} finally {
+						updatingMeasurements = false;
+					}
+					String currentSelected = getSelectedMeasurement();
+					if (currentSelected == null) {
+						clearHistogramAndSlider();
+					} else if (histSeq == histogramSeq.get()
+							&& Objects.equals(currentSelected, selectedMeasurement)
+							&& precomputed != null) {
+						applyHistogramStats(currentSelected, precomputed);
+						maybePreview();
+					} else {
+						updateHistogramAndThreshold();
+					}
+				});
+			});
 		}
 		
 		void refreshChannels() {
@@ -503,36 +644,310 @@ public class SingleMeasurementClassificationCommand implements Runnable {
 			if (hierarchy != null && !changed.isEmpty())
 				hierarchy.fireObjectClassificationsChangedEvent(this, changed);
 		}
-		
-		void updateHistogramAndThreshold() {
-			var measurement = getSelectedMeasurement();
-			var pathObjects = getCurrentObjects();
-			if (measurement == null || pathObjects.isEmpty()) {
+
+		private void clearHistogramAndSlider() {
+			updatingSlider = true;
+			try {
 				sliderThreshold.setMin(0);
 				sliderThreshold.setMax(1);
 				sliderThreshold.setValue(0);
-				histogramPane.getHistogramData().clear();
+			} finally {
+				updatingSlider = false;
+			}
+			histogramPane.getHistogramData().clear();
+		}
+
+		private void applyHistogramStats(String measurement, HistogramStats stats) {
+			if (stats == null || stats.count() == 0 || stats.histogram() == null) {
+				clearHistogramAndSlider();
 				return;
 			}
-			double[] allValues = pathObjects.stream()
-					.mapToDouble(p -> p.getMeasurementList().get(measurement))
-					.filter(d -> Double.isFinite(d))
-					.toArray();
-			var stats = new DescriptiveStatistics(allValues);
-			var histogram = new Histogram(allValues, 100, stats.getMin(), stats.getMax());
-			histogramPane.getHistogramData().setAll(HistogramChart.createHistogramData(histogram, ColorTools.packARGB(100, 200, 20, 20)));
-			
-			double value = previousThresholds.getOrDefault(measurement, stats.getMean());
-			sliderThreshold.setMin(stats.getMin());
-			sliderThreshold.setMax(stats.getMax());
-			sliderThreshold.setValue(value);
+			histogramPane.getHistogramData().setAll(
+					HistogramChart.createHistogramData(stats.histogram(), ColorTools.packARGB(100, 200, 20, 20)));
+			double value = previousThresholds.getOrDefault(measurement, stats.mean());
+			updatingSlider = true;
+			try {
+				if (stats.min() > sliderThreshold.getMax()) {
+					sliderThreshold.setMax(stats.max());
+					sliderThreshold.setMin(stats.min());
+				} else {
+					sliderThreshold.setMin(stats.min());
+					sliderThreshold.setMax(stats.max());
+				}
+				sliderThreshold.setValue(value);
+			} finally {
+				updatingSlider = false;
+			}
+		}
+		
+		void updateHistogramAndThreshold() {
+			var measurement = getSelectedMeasurement();
+			var hierarchy = getHierarchy();
+			var filter = comboFilter.getValue();
+			long seq = histogramSeq.incrementAndGet();
+			if (measurement == null || hierarchy == null) {
+				clearHistogramAndSlider();
+				return;
+			}
+			if (Platform.isFxApplicationThread()) {
+				STATS_POOL.execute(() -> {
+					if (seq != histogramSeq.get())
+						return;
+					List<PathObject> pathObjects = getMatchingObjects(hierarchy, filter);
+					if (seq != histogramSeq.get())
+						return;
+					HistogramStats stats = computeHistogramParallel(pathObjects, measurement, 100);
+					Platform.runLater(() -> {
+						if (seq != histogramSeq.get())
+							return;
+						applyHistogramStats(measurement, stats);
+						maybePreview();
+					});
+				});
+			} else {
+				List<PathObject> pathObjects = getMatchingObjects(hierarchy, filter);
+				HistogramStats stats = computeHistogramParallel(pathObjects, measurement, 100);
+				applyHistogramStats(measurement, stats);
+			}
+		}
+
+		record HistogramStats(Histogram histogram, double min, double max, double mean, long count) {}
+
+		private static final class Pass1ChunkStats {
+			double min = Double.POSITIVE_INFINITY;
+			double max = Double.NEGATIVE_INFINITY;
+			double sum = 0.0;
+			long count = 0L;
+			boolean isInteger = true;
+		}
+
+		/**
+		 * Compute min, max, mean, count, and a precomputed histogram in parallel using O(1) schema-indexed
+		 * lookups with zero intermediate value-array or DescriptiveStatistics allocations.
+		 */
+		static HistogramStats computeHistogramParallel(Collection<? extends PathObject> pathObjects, String measurement, int nBins) {
+			if (measurement == null || pathObjects == null || pathObjects.isEmpty() || nBins <= 0)
+				return null;
+			List<? extends PathObject> objects = (pathObjects instanceof List<?> && pathObjects instanceof RandomAccess)
+					? (List<? extends PathObject>) pathObjects
+					: new ArrayList<>(pathObjects);
+			int n = objects.size();
+			int nChunks = n < 4096
+					? 1
+					: Math.min(Math.max(1, ThreadTools.getParallelism() * 2), (n + 4095) / 4096);
+			int chunkSize = (n + nChunks - 1) / nChunks;
+
+			Pass1ChunkStats[] pass1 = new Pass1ChunkStats[nChunks];
+			IntStream pass1Stream = IntStream.range(0, nChunks);
+			if (nChunks > 1)
+				pass1Stream = pass1Stream.parallel();
+			pass1Stream.forEach(c -> {
+				int start = c * chunkSize;
+				int end = Math.min(n, start + chunkSize);
+				if (start >= end)
+					return;
+				Pass1ChunkStats s = new Pass1ChunkStats();
+				Object lastSchema = null;
+				int lastColIdx = -1;
+				for (int i = start; i < end; i++) {
+					PathObject p = objects.get(i);
+					if (!p.hasMeasurements())
+						continue;
+					MeasurementList ml = p.getMeasurementList();
+					if (ml == null)
+						continue;
+					double v;
+					Object schema = ObjectClassifiers.getFastSchemaIdentity(ml);
+					if (schema != null) {
+						if (schema != lastSchema) {
+							lastSchema = schema;
+							lastColIdx = ObjectClassifiers.resolveExactIndexInSchema(schema, measurement);
+						}
+						if (lastColIdx < 0)
+							continue;
+						v = ObjectClassifiers.getMeasurementByResolvedIndex(ml, schema, lastColIdx);
+					} else {
+						v = ml.get(measurement);
+					}
+					if (Double.isFinite(v)) {
+						if (v < s.min) s.min = v;
+						if (v > s.max) s.max = v;
+						s.sum += v;
+						s.count++;
+						if (s.isInteger && v != (int) v)
+							s.isInteger = false;
+					}
+				}
+				pass1[c] = s;
+			});
+
+			double min = Double.POSITIVE_INFINITY;
+			double max = Double.NEGATIVE_INFINITY;
+			double sum = 0.0;
+			long count = 0L;
+			boolean isInteger = true;
+			for (Pass1ChunkStats s : pass1) {
+				if (s == null || s.count == 0L)
+					continue;
+				if (s.min < min) min = s.min;
+				if (s.max > max) max = s.max;
+				sum += s.sum;
+				count += s.count;
+				if (!s.isInteger) isInteger = false;
+			}
+			if (count == 0L)
+				return null;
+
+			double mean = sum / count;
+			if (min == max) {
+				if (isInteger) {
+					long[] counts = new long[]{ count };
+					return new HistogramStats(Histogram.createFromPrecomputed(counts, min, min + 1.0, true), min, max, mean, count);
+				} else {
+					long[] counts = new long[nBins];
+					counts[0] = count;
+					return new HistogramStats(Histogram.createFromPrecomputed(counts, min, max, false), min, max, mean, count);
+				}
+			}
+
+			int effectiveBins = nBins;
+			double edgeMin = min;
+			double edgeMax = max;
+			double binWidth = (edgeMax - edgeMin) / effectiveBins;
+			if (!Double.isFinite(binWidth)) {
+				return new HistogramStats(Histogram.createFromPrecomputed(new long[0], edgeMin, edgeMax, isInteger), min, max, mean, count);
+			}
+			if (isInteger && binWidth < 1.0) {
+				binWidth = 1.0;
+				effectiveBins = (int) (edgeMax - edgeMin + 1);
+				edgeMax = edgeMin + effectiveBins;
+			}
+
+			final int bins = effectiveBins;
+			final double minEdge = edgeMin;
+			final double maxVal = max;
+			final double invBinWidth = 1.0 / binWidth;
+
+			long[][] chunkCounts = new long[nChunks][];
+			IntStream pass2Stream = IntStream.range(0, nChunks);
+			if (nChunks > 1)
+				pass2Stream = pass2Stream.parallel();
+			pass2Stream.forEach(c -> {
+				int start = c * chunkSize;
+				int end = Math.min(n, start + chunkSize);
+				if (start >= end)
+					return;
+				long[] localCounts = new long[bins];
+				Object lastSchema = null;
+				int lastColIdx = -1;
+				for (int i = start; i < end; i++) {
+					PathObject p = objects.get(i);
+					if (!p.hasMeasurements())
+						continue;
+					MeasurementList ml = p.getMeasurementList();
+					if (ml == null)
+						continue;
+					double v;
+					Object schema = ObjectClassifiers.getFastSchemaIdentity(ml);
+					if (schema != null) {
+						if (schema != lastSchema) {
+							lastSchema = schema;
+							lastColIdx = ObjectClassifiers.resolveExactIndexInSchema(schema, measurement);
+						}
+						if (lastColIdx < 0)
+							continue;
+						v = ObjectClassifiers.getMeasurementByResolvedIndex(ml, schema, lastColIdx);
+					} else {
+						v = ml.get(measurement);
+					}
+					if (Double.isFinite(v) && v >= minEdge && v <= maxVal) {
+						int bin = (int) ((v - minEdge) * invBinWidth);
+						if (bin < 0) bin = 0;
+						else if (bin >= bins) bin = bins - 1;
+						localCounts[bin]++;
+					}
+				}
+				chunkCounts[c] = localCounts;
+			});
+
+			long[] totalCounts = new long[bins];
+			for (long[] local : chunkCounts) {
+				if (local == null)
+					continue;
+				for (int b = 0; b < bins; b++) {
+					totalCounts[b] += local[b];
+				}
+			}
+
+			Histogram histogram = Histogram.createFromPrecomputed(totalCounts, edgeMin, edgeMax, isInteger);
+			return new HistogramStats(histogram, min, max, mean, count);
+		}
+
+		/**
+		 * Fast parallel schema-identity-deduplicated extraction of available measurement names.
+		 */
+		static Set<String> extractAvailableFeaturesFast(List<? extends PathObject> pathObjects) {
+			int n = pathObjects == null ? 0 : pathObjects.size();
+			if (n == 0)
+				return Collections.emptySet();
+			if (n < 4096)
+				return collectAvailableFeaturesRange(pathObjects, 0, n);
+
+			int nChunks = Math.min(Math.max(1, ThreadTools.getParallelism() * 2), (n + 4095) / 4096);
+			int chunkSize = (n + nChunks - 1) / nChunks;
+			@SuppressWarnings("unchecked")
+			Set<String>[] partials = new Set[nChunks];
+			IntStream.range(0, nChunks).parallel().forEach(c -> {
+				int start = c * chunkSize;
+				int end = Math.min(n, start + chunkSize);
+				if (start < end)
+					partials[c] = collectAvailableFeaturesRange(pathObjects, start, end);
+			});
+			Set<String> result = new LinkedHashSet<>();
+			for (Set<String> part : partials) {
+				if (part != null)
+					result.addAll(part);
+			}
+			return result;
+		}
+
+		private static Set<String> collectAvailableFeaturesRange(List<? extends PathObject> pathObjects, int start, int end) {
+			Set<String> featureSet = new LinkedHashSet<>();
+			Object lastSchema = null;
+			List<String> lastNames = null;
+			IdentityHashMap<Object, Boolean> seenSchemas = null;
+			for (int i = start; i < end; i++) {
+				PathObject p = pathObjects.get(i);
+				if (!p.hasMeasurements())
+					continue;
+				MeasurementList ml = p.getMeasurementList();
+				if (ml == null)
+					continue;
+				Object schema = ObjectClassifiers.getFastSchemaIdentity(ml);
+				if (schema != null) {
+					if (schema == lastSchema)
+						continue;
+					lastSchema = schema;
+					if (seenSchemas == null)
+						seenSchemas = new IdentityHashMap<>(4);
+					if (seenSchemas.put(schema, Boolean.TRUE) == null)
+						featureSet.addAll(ml.getNames());
+				} else {
+					List<String> list = ml.getNames();
+					if (lastNames != list) {
+						featureSet.addAll(list);
+						lastNames = list;
+					}
+				}
+			}
+			return featureSet;
 		}
 		
 		/**
 		 * Update measurements according to current image and filter.
 		 */
 		void updateAvailableMeasurements() {
-			var measurements = PathObjectTools.getAvailableFeatures(getCurrentObjects());
+			var measurements = extractAvailableFeaturesFast(getMatchingObjects(getHierarchy(), comboFilter.getValue()));
 			this.measurements.setAll(measurements);
 		}
 		
@@ -562,6 +977,7 @@ public class SingleMeasurementClassificationCommand implements Runnable {
 						return null;
 				}
 				project.getObjectClassifiers().put(name, classifier);
+				ObjectClassifierLoadCommand.invalidateCachedClassifier(project, name);
 				Dialogs.showInfoNotification(title, "Saved classifier as '" + name + "'");
 				return name;
 			} catch (Exception e) {
@@ -616,18 +1032,16 @@ public class SingleMeasurementClassificationCommand implements Runnable {
 		}
 		
 		synchronized void processRequest() {
-			if (nextRequest == null || nextRequest.isComplete())
+			var req = nextRequest;
+			if (req == null || req.isComplete())
 				return;
-			nextRequest.doClassification();
+			storeClassificationMap(req.imageData.getHierarchy());
+			req.doClassification();
 		}
 
 		@Override
 		public void changed(ObservableValue<? extends ImageData<BufferedImage>> observable,
 				ImageData<BufferedImage> oldValue, ImageData<BufferedImage> newValue) {
-			
-			if (newValue != null && ! mapPrevious.containsKey(newValue.getHierarchy()))
-				storeClassificationMap(newValue.getHierarchy());
-			
 			refreshOptions();
 		}
 		
@@ -654,7 +1068,11 @@ public class SingleMeasurementClassificationCommand implements Runnable {
 		public synchronized void doClassification() {
 			var pathObjects = classifier.getCompatibleObjects(imageData);
 			classifier.classifyObjects(imageData, pathObjects, true);
-			imageData.getHierarchy().fireObjectClassificationsChangedEvent(classifier, pathObjects);
+			if (Platform.isFxApplicationThread()) {
+				imageData.getHierarchy().fireObjectClassificationsChangedEvent(classifier, pathObjects);
+			} else {
+				Platform.runLater(() -> imageData.getHierarchy().fireObjectClassificationsChangedEvent(classifier, pathObjects));
+			}
 			isComplete = true;
 		}
 		

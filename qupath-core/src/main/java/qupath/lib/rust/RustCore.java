@@ -50,6 +50,7 @@ public final class RustCore {
     private static final boolean ENABLED = !"false".equalsIgnoreCase(System.getProperty("qupath.rust", "true"));
     private static final boolean AVAILABLE;
     private static final String VERSION;
+    private static final SymbolLookup SYMBOL_LOOKUP;
 
     private static final MethodHandle MH_VERSION;
     private static final MethodHandle MH_FREE_STRING;
@@ -161,6 +162,7 @@ public final class RustCore {
     static {
         boolean ok = false;
         String ver = null;
+        SymbolLookup resolvedLookup = null;
         MethodHandle mhVersion = null, mhFreeString = null;
         MethodHandle mhTiffOpen = null, mhTiffMeta = null, mhTiffRead = null, mhTiffStats = null, mhTiffPreload = null, mhTiffOvDims = null, mhTiffCompOv = null, mhTiffClose = null, mhTiffLastErr = null, mhCacheQprust = null;
         MethodHandle mhCompF32 = null, mhCompU16 = null, mhCompU8 = null;
@@ -172,6 +174,7 @@ public final class RustCore {
             try {
                 SymbolLookup lookup = loadNativeLibrary();
                 if (lookup != null) {
+                    resolvedLookup = lookup;
                     Linker linker = Linker.nativeLinker();
                     var ADDR = ValueLayout.ADDRESS;
                     var I32 = ValueLayout.JAVA_INT;
@@ -261,6 +264,7 @@ public final class RustCore {
 
         AVAILABLE = ok;
         VERSION = ver;
+        SYMBOL_LOOKUP = ok ? resolvedLookup : null;
         MH_VERSION = mhVersion;
         MH_FREE_STRING = mhFreeString;
         MH_TIFF_OPEN = mhTiffOpen;
@@ -309,6 +313,34 @@ public final class RustCore {
         return lookup.find(name)
                 .map(sym -> linker.downcallHandle(sym, desc))
                 .orElse(null);
+    }
+
+    /**
+     * Bind an optional native symbol exported by {@code qupath-rust-core}, or {@code null} if absent.
+     */
+    public static MethodHandle bindOptionalSymbol(String name, FunctionDescriptor desc) {
+        SymbolLookup lookup = SYMBOL_LOOKUP;
+        if (!AVAILABLE || lookup == null)
+            return null;
+        return lookup.find(name)
+                .map(sym -> Linker.nativeLinker().downcallHandle(sym, desc))
+                .orElse(null);
+    }
+
+    /**
+     * Read a NUL-terminated UTF-8 C string allocated by {@code qupath-rust-core} and free it.
+     */
+    public static String readAndFreeCString(MemorySegment ptr) {
+        if (ptr == null || ptr.equals(MemorySegment.NULL))
+            return null;
+        try {
+            return ptr.reinterpret(Long.MAX_VALUE).getString(0);
+        } finally {
+            try {
+                if (MH_FREE_STRING != null)
+                    MH_FREE_STRING.invokeExact(ptr);
+            } catch (Throwable ignored) {}
+        }
     }
 
     private static SymbolLookup loadNativeLibrary() {

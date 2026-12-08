@@ -60,12 +60,27 @@ import java.util.stream.IntStream;
  * @author Pete Bankhead
  *
  */
-class NumericMeasurementList {
+public class NumericMeasurementList {
+	
+	private NumericMeasurementList() {}
 	
 	private static final Logger logger = LoggerFactory.getLogger(NumericMeasurementList.class);
 	
 	private static final Map<List<String>, NameMap> namesPool = Collections.synchronizedMap(new WeakHashMap<>());
 	
+
+	/**
+	 * Resolve a measurement name directly against a schema identity previously obtained from
+	 * {@link AbstractNumericMeasurementList#getSchemaIdentity()}.
+	 */
+	@SuppressWarnings("unchecked")
+	public static int resolveIndexInSchema(Object schemaIdentity, String name) {
+		if (schemaIdentity instanceof Map<?, ?> m) {
+			Integer ind = ((Map<String, Integer>) m).get(name);
+			return ind == null ? -1 : ind;
+		}
+		return -1;
+	}
 
 	private static class NameMap {
 		
@@ -98,7 +113,7 @@ class NumericMeasurementList {
 	
 	
 	
-	private abstract static class AbstractNumericMeasurementList implements MeasurementList {
+	public abstract static class AbstractNumericMeasurementList implements MeasurementList {
 		
 		private static final long serialVersionUID = 1L;
 		
@@ -106,7 +121,7 @@ class NumericMeasurementList {
 		
 		List<String> names;
 		transient List<String> namesUnmodifiable; // Cache an unmodifiable list so we can return the same one
-		boolean isClosed = false;
+		volatile boolean isClosed = false;
 
 		private Map<String, Integer> map; // Optional map for fast measurement lookup
 		
@@ -210,11 +225,44 @@ class NumericMeasurementList {
 			return namesUnmodifiable;
 		}
 
+		/**
+		 * Returns the shared immutable schema identity (the backing name-to-index map) when closed,
+		 * or {@code null} when open. Callers should cache by object identity ({@code ==} / {@code IdentityHashMap}).
+		 */
+		public synchronized Object getSchemaIdentity() {
+			if (!isClosed)
+				return null;
+			if (map == null && names != null) {
+				NameMap nameMap = getNameMap();
+				this.names = nameMap.getUnmodifiableNames();
+				this.namesUnmodifiable = this.names;
+				this.map = nameMap.getMap();
+			}
+			return map;
+		}
+
+		/**
+		 * Resolve a measurement name to its column index, or {@code -1} if absent.
+		 */
+		public synchronized int resolveIndex(String name) {
+			return getMeasurementIndex(name);
+		}
+
+		/**
+		 * Fast direct primitive float lookup by column index (returns {@code Float.NaN} if out of range).
+		 */
+		public abstract float getFloatByIndex(int idx);
+
+		/**
+		 * Fast direct primitive double lookup by column index (returns {@code Double.NaN} if out of range).
+		 */
+		public abstract double getDoubleByIndex(int idx);
+
 		@Override
 		public synchronized boolean containsKey(String measurementName) {
 			if (!isClosed)
 				logger.trace("containsKey called on open NumericMeasurementList - consider closing list earlier for efficiency");
-			return names.contains(measurementName);
+			return getMeasurementIndex(measurementName) >= 0;
 		}
 		
 		@Override
@@ -340,6 +388,24 @@ class NumericMeasurementList {
 		}
 
 		@Override
+		public synchronized float getFloatByIndex(int idx) {
+			return (idx >= 0 && idx < size()) ? (float) values[idx] : Float.NaN;
+		}
+
+		@Override
+		public synchronized double getDoubleByIndex(int idx) {
+			return (idx >= 0 && idx < size()) ? values[idx] : Double.NaN;
+		}
+
+		/**
+		 * Returns the backing double array directly when closed and matching {@code schemaIdentity},
+		 * or {@code null} otherwise. Callers must treat the returned array as read-only.
+		 */
+		public synchronized double[] getClosedValuesIfSchemaMatches(Object schemaIdentity) {
+			return (isClosed && schemaIdentity != null && getSchemaIdentity() == schemaIdentity) ? values : null;
+		}
+
+		@Override
 		public synchronized Measurement getByIndex(int ind) {
 			return MeasurementFactory.createMeasurement(names.get(ind), values[ind]);
 		}
@@ -431,6 +497,24 @@ class NumericMeasurementList {
 				return IntStream.range(0, n)
 						.mapToObj(this::getByIndex)
 						.toList();
+		}
+
+		@Override
+		public synchronized float getFloatByIndex(int idx) {
+			return (idx >= 0 && idx < size()) ? values[idx] : Float.NaN;
+		}
+
+		@Override
+		public synchronized double getDoubleByIndex(int idx) {
+			return (idx >= 0 && idx < size()) ? values[idx] : Double.NaN;
+		}
+
+		/**
+		 * Returns the backing float array directly when closed and matching {@code schemaIdentity},
+		 * or {@code null} otherwise. Callers must treat the returned array as read-only.
+		 */
+		public synchronized float[] getClosedValuesIfSchemaMatches(Object schemaIdentity) {
+			return (isClosed && schemaIdentity != null && getSchemaIdentity() == schemaIdentity) ? values : null;
 		}
 
 		@Override

@@ -47,14 +47,19 @@ import qupath.lib.objects.PathObjectTools;
 import qupath.lib.objects.classes.PathClass;
 import qupath.lib.objects.classes.PathClassTools;
 import qupath.lib.roi.GeometryTools;
+import qupath.lib.roi.interfaces.ROI;
+import qupath.lib.rust.RustDistanceBridge;
 
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
 import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 
 /**
  * Static methods for calculating distances between objects.
@@ -126,10 +131,13 @@ public class DistanceTools {
 			throw new IllegalArgumentException("Pixel width & height units do not match! Width " + xUnit + ", height " + yUnit);
 		String unit = xUnit;
 		
+		Set<String> computedSplitNames = splitClassNames ? new HashSet<>() : null;
 		for (PathClass pathClass : pathClasses) {
 			if (splitClassNames) {
 				var names = PathClassTools.splitNames(pathClass);
 				for (var name : names) {
+					if (!computedSplitNames.add(name))
+						continue;
 					logger.debug("Computing distances for {}", pathClass);
 					var filteredAnnotations = annotations.stream().filter(a -> PathClassTools.containsName(a.getPathClass(), name)).toList();
 					if (!filteredAnnotations.isEmpty()) {
@@ -181,10 +189,13 @@ public class DistanceTools {
 			throw new IllegalArgumentException("Pixel width & height units do not match! Width " + xUnit + ", height " + yUnit);
 		String unit = xUnit;
 		
+		Set<String> computedSplitNames = splitClassNames ? new HashSet<>() : null;
 		for (PathClass pathClass : pathClasses) {
 			if (splitClassNames) {
 				var names = PathClassTools.splitNames(pathClass);
 				for (var name : names) {
+					if (!computedSplitNames.add(name))
+						continue;
 					logger.debug("Computing distances for {}", pathClass);
 					var filteredDetections = detections.stream().filter(a -> PathClassTools.containsName(a.getPathClass(), name)).toList();
 					if (!filteredDetections.isEmpty()) {
@@ -232,7 +243,21 @@ public class DistanceTools {
 	 * @since v0.4.0
 	 */
 	public static void centroidToBoundsDistance2D(Collection<PathObject> sourceObjects, Collection<PathObject> targetObjects, double pixelWidth, double pixelHeight, String measurementName, boolean signedDistances) {
-		centroidToObjectsDistance2D(sourceObjects, targetObjects, pixelWidth, pixelHeight, measurementName, signedDistances, DistanceType.CENTROID_TO_BOUNDS);
+		centroidToObjectsDistance2D(sourceObjects, targetObjects, pixelWidth, pixelHeight, measurementName, signedDistances, DistanceType.CENTROID_TO_BOUNDS, true);
+	}
+
+	/**
+	 * Pure-Java JTS reference implementation (package-private for exact-parity unit tests).
+	 */
+	static void centroidToBoundsDistance2DJava(Collection<PathObject> sourceObjects, Collection<PathObject> targetObjects, double pixelWidth, double pixelHeight, String measurementName, boolean signedDistances) {
+		centroidToObjectsDistance2D(sourceObjects, targetObjects, pixelWidth, pixelHeight, measurementName, signedDistances, DistanceType.CENTROID_TO_BOUNDS, false);
+	}
+
+	/**
+	 * Pure-Java JTS reference implementation (package-private for exact-parity unit tests).
+	 */
+	static void centroidToCentroidDistance2DJava(Collection<PathObject> sourceObjects, Collection<PathObject> targetObjects, double pixelWidth, double pixelHeight, String measurementName) {
+		centroidToObjectsDistance2D(sourceObjects, targetObjects, pixelWidth, pixelHeight, measurementName, false, DistanceType.CENTROID_TO_CENTROID, false);
 	}
 
 	/**
@@ -246,11 +271,123 @@ public class DistanceTools {
 		CENTROID_TO_BOUNDS
 	}
 
-	private static void centroidToObjectsDistance2D(Collection<PathObject> sourceObjects, Collection<PathObject> targetObjects, double pixelWidth, double pixelHeight, String measurementName, boolean signedDistances, DistanceType distanceType) {
+	private static long planeKey(int z, int t) {
+		return (((long) z) << 32) | (t & 0xFFFFFFFFL);
+	}
+
+	private static boolean tryRustCentroidToCentroid2D(
+			Collection<PathObject> sourceObjects,
+			Collection<PathObject> targetObjects,
+			double pixelWidth,
+			double pixelHeight,
+			String measurementName,
+			boolean preferNucleusForCentroids) {
+		if (!RustDistanceBridge.isNearestPointsAvailable())
+			return false;
+		if (sourceObjects.isEmpty() || targetObjects.isEmpty())
+			return true;
+
+		Set<PathObject> targetSet = targetObjects instanceof Set<PathObject> s ? s : new HashSet<>(targetObjects);
+		PrecisionModel precisionModel = GeometryTools.getDefaultFactory().getPrecisionModel();
+
+		Map<Long, List<PathObject>> targetsByPlane = new HashMap<>();
+		for (PathObject tObj : targetObjects) {
+			ROI roi = PathObjectTools.getROI(tObj, preferNucleusForCentroids);
+			if (roi == null || roi.isEmpty())
+				continue;
+			targetsByPlane.computeIfAbsent(planeKey(roi.getZ(), roi.getT()), k -> new ArrayList<>()).add(tObj);
+		}
+		if (targetsByPlane.isEmpty())
+			return true;
+
+		Map<Long, List<PathObject>> sourcesByPlane = new HashMap<>();
+		for (PathObject sObj : sourceObjects) {
+			ROI roi = PathObjectTools.getROI(sObj, preferNucleusForCentroids);
+			if (roi == null)
+				continue;
+			long key = planeKey(roi.getZ(), roi.getT());
+			if (targetsByPlane.containsKey(key)) {
+				sourcesByPlane.computeIfAbsent(key, k -> new ArrayList<>()).add(sObj);
+			}
+		}
+
+		for (var entry : sourcesByPlane.entrySet()) {
+			List<PathObject> planeSources = entry.getValue();
+			List<PathObject> planeTargets = targetsByPlane.get(entry.getKey());
+			if (planeTargets == null || planeTargets.isEmpty())
+				continue;
+
+			double[] targetXY = new double[planeTargets.size() * 2];
+			int nValidTargets = 0;
+			for (PathObject tObj : planeTargets) {
+				ROI r = PathObjectTools.getROI(tObj, preferNucleusForCentroids);
+				double cx = r.getCentroidX();
+				double cy = r.getCentroidY();
+				if (!Double.isFinite(cx) || !Double.isFinite(cy))
+					continue;
+				targetXY[nValidTargets * 2] = precisionModel.makePrecise(cx * pixelWidth);
+				targetXY[nValidTargets * 2 + 1] = precisionModel.makePrecise(cy * pixelHeight);
+				nValidTargets++;
+			}
+			if (nValidTargets == 0)
+				continue;
+			if (nValidTargets < planeTargets.size()) {
+				targetXY = java.util.Arrays.copyOf(targetXY, nValidTargets * 2);
+			}
+
+			List<PathObject> sameTargets = new ArrayList<>();
+			List<PathObject> querySources = new ArrayList<>(planeSources.size());
+			for (PathObject sObj : planeSources) {
+				if (targetSet.contains(sObj)) {
+					sameTargets.add(sObj);
+				} else {
+					querySources.add(sObj);
+				}
+			}
+
+			if (!querySources.isEmpty()) {
+				int nQueries = querySources.size();
+				double[] queryXY = new double[nQueries * 2];
+				for (int i = 0; i < nQueries; i++) {
+					ROI r = PathObjectTools.getROI(querySources.get(i), preferNucleusForCentroids);
+					queryXY[i * 2] = precisionModel.makePrecise(r.getCentroidX() * pixelWidth);
+					queryXY[i * 2 + 1] = precisionModel.makePrecise(r.getCentroidY() * pixelHeight);
+				}
+				double[] dists = RustDistanceBridge.distanceNearestPoints2D(queryXY, targetXY, 1.0, 1.0, false);
+				if (dists == null || dists.length != nQueries)
+					return false;
+				IntStream.range(0, nQueries).parallel().forEach(i -> {
+					try (var ml = querySources.get(i).getMeasurementList()) {
+						ml.put(measurementName, dists[i]);
+					}
+				});
+			}
+
+			if (!sameTargets.isEmpty()) {
+				sameTargets.parallelStream().forEach(p -> {
+					try (var ml = p.getMeasurementList()) {
+						ml.put(measurementName, 0.0);
+					}
+				});
+			}
+		}
+		return true;
+	}
+
+	private static void centroidToObjectsDistance2D(Collection<PathObject> sourceObjects, Collection<PathObject> targetObjects, double pixelWidth, double pixelHeight, String measurementName, boolean signedDistances, DistanceType distanceType, boolean useRust) {
 		// Use the nucleus ROI, if available, for all centroids (source and target)
 		boolean preferNucleusForCentroids = true;
 		// Use the nucleus ROI, if available, for targets where we aren't looking for the centroid
 		boolean preferNucleusForNonCentroidTargets = false;
+
+		if (sourceObjects.isEmpty() || targetObjects.isEmpty())
+			return;
+
+		// Fast path: Rust R*-tree parallel nearest-neighbor centroid-to-centroid distances
+		if (useRust && distanceType == DistanceType.CENTROID_TO_CENTROID
+				&& tryRustCentroidToCentroid2D(sourceObjects, targetObjects, pixelWidth, pixelHeight, measurementName, preferNucleusForCentroids)) {
+			return;
+		}
 
 		// We can optimize centroid tests slightly by using a set if we have many targets, since we'll frequently test 'contains'
 		if (distanceType == DistanceType.CENTROID_TO_CENTROID && targetObjects.size() > 50 && !(targetObjects instanceof Set)) {
@@ -323,6 +460,89 @@ public class DistanceTools {
 					continue;
 				
 				var precisionModel = precision == null ? GeometryTools.getDefaultFactory().getPrecisionModel() : precision;
+
+				// Fast path: Rust R*-tree segment & Y-slab signed/unsigned distances for polygonal annotations
+				if (useRust && distanceType == DistanceType.CENTROID_TO_BOUNDS
+						&& !areaGeometries.isEmpty() && lineGeometries.isEmpty() && pointGeometries.isEmpty()
+						&& RustDistanceBridge.isDistanceToSegmentsAvailable()) {
+					List<PathObject> planeSources = new ArrayList<>();
+					for (PathObject p : sourceObjects) {
+						var roi = PathObjectTools.getROI(p, preferNucleusForCentroids);
+						if (roi != null && roi.getZ() == z && roi.getT() == t)
+							planeSources.add(p);
+					}
+					if (!planeSources.isEmpty()) {
+						var packed = RustDistanceBridge.packPolygonalGeometries(areaGeometries);
+						if (packed != null) {
+							int nQueries = planeSources.size();
+							double[] queryXY = new double[nQueries * 2];
+							for (int i = 0; i < nQueries; i++) {
+								var roi = PathObjectTools.getROI(planeSources.get(i), preferNucleusForCentroids);
+								queryXY[i * 2] = precisionModel.makePrecise(roi.getCentroidX() * pixelWidth);
+								queryXY[i * 2 + 1] = precisionModel.makePrecise(roi.getCentroidY() * pixelHeight);
+							}
+							// areaGeometries are already scaled by transform (pixelWidth, pixelHeight)
+							double[] dists = RustDistanceBridge.distanceToSegments2D(queryXY, packed, 1.0, 1.0, signedDistances);
+							if (dists != null && dists.length == nQueries) {
+								IntStream.range(0, nQueries).parallel().forEach(i -> {
+									try (var ml = planeSources.get(i).getMeasurementList()) {
+										ml.put(measurementName, dists[i]);
+									}
+								});
+								continue;
+							}
+						}
+					} else {
+						continue;
+					}
+				}
+
+				// Fast path: Rust R*-tree nearest-point distances for point-only annotation targets
+				if (useRust && distanceType == DistanceType.CENTROID_TO_BOUNDS
+						&& !pointGeometries.isEmpty() && areaGeometries.isEmpty() && lineGeometries.isEmpty()
+						&& RustDistanceBridge.isNearestPointsAvailable()) {
+					List<PathObject> planeSources = new ArrayList<>();
+					for (PathObject p : sourceObjects) {
+						var roi = PathObjectTools.getROI(p, preferNucleusForCentroids);
+						if (roi != null && roi.getZ() == z && roi.getT() == t)
+							planeSources.add(p);
+					}
+					if (!planeSources.isEmpty()) {
+						List<Coordinate> pts = new ArrayList<>();
+						for (var geom : pointGeometries) {
+							for (var coord : geom.getCoordinates()) {
+								precisionModel.makePrecise(coord);
+								pts.add(coord);
+							}
+						}
+						if (!pts.isEmpty()) {
+							double[] targetXY = new double[pts.size() * 2];
+							for (int i = 0; i < pts.size(); i++) {
+								Coordinate c = pts.get(i);
+								targetXY[i * 2] = c.x;
+								targetXY[i * 2 + 1] = c.y;
+							}
+							int nQueries = planeSources.size();
+							double[] queryXY = new double[nQueries * 2];
+							for (int i = 0; i < nQueries; i++) {
+								var roi = PathObjectTools.getROI(planeSources.get(i), preferNucleusForCentroids);
+								queryXY[i * 2] = precisionModel.makePrecise(roi.getCentroidX() * pixelWidth);
+								queryXY[i * 2 + 1] = precisionModel.makePrecise(roi.getCentroidY() * pixelHeight);
+							}
+							double[] dists = RustDistanceBridge.distanceNearestPoints2D(queryXY, targetXY, 1.0, 1.0, false);
+							if (dists != null && dists.length == nQueries) {
+								IntStream.range(0, nQueries).parallel().forEach(i -> {
+									try (var ml = planeSources.get(i).getMeasurementList()) {
+										ml.put(measurementName, dists[i]);
+									}
+								});
+								continue;
+							}
+						}
+					} else {
+						continue;
+					}
+				}
 				
 				List<Coordinate> pointCoords = new ArrayList<>();
 				
@@ -399,7 +619,7 @@ public class DistanceTools {
 	 * @param measurementName the name of the measurement to add to the measurement list
 	 */
 	public static void centroidToCentroidDistance2D(Collection<PathObject> sourceObjects, Collection<PathObject> targetObjects, double pixelWidth, double pixelHeight, String measurementName) {
-		centroidToObjectsDistance2D(sourceObjects, targetObjects, pixelWidth, pixelHeight, measurementName, false, DistanceType.CENTROID_TO_CENTROID);
+		centroidToObjectsDistance2D(sourceObjects, targetObjects, pixelWidth, pixelHeight, measurementName, false, DistanceType.CENTROID_TO_CENTROID, true);
 	}
 	
 	

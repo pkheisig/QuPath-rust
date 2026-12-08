@@ -124,6 +124,20 @@ public final class RustMeasurementList implements MeasurementList {
     }
 
     /**
+     * Alias for {@link #getSharedSchemaIfUnmodified()}.
+     */
+    public Schema getSchema() {
+        return mutableDelegate == null ? schema : null;
+    }
+
+    /**
+     * Returns the copy-on-write mutable delegate if this list was mutated, else {@code null}.
+     */
+    public MeasurementList getMutableDelegate() {
+        return mutableDelegate;
+    }
+
+    /**
      * Fast direct index lookup when the caller has already resolved the index against {@link #getSharedSchemaIfUnmodified()}.
      */
     public double getDirectByIndex(int idx) {
@@ -134,6 +148,49 @@ public final class RustMeasurementList implements MeasurementList {
         } finally {
             Reference.reachabilityFence(keepAlive);
         }
+    }
+
+    /**
+     * Fast direct primitive float lookup by column index when unmodified.
+     */
+    public float getDirectFloatByIndex(int idx) {
+        if (idx < 0 || idx >= count)
+            return Float.NaN;
+        try {
+            return measSeg.getAtIndex(ValueLayout.JAVA_FLOAT, (long) floatOffset + idx);
+        } finally {
+            Reference.reachabilityFence(keepAlive);
+        }
+    }
+
+    /**
+     * Returns the underlying native mmap {@link MemorySegment} if still unmodified, or {@code null} if mutated.
+     * Callers accessing native memory directly must retain {@link #getKeepAliveObject()} via
+     * {@link Reference#reachabilityFence(Object)} across the native call.
+     */
+    public MemorySegment getMmapSegmentIfUnmodified() {
+        return mutableDelegate == null ? measSeg : null;
+    }
+
+    /**
+     * Returns the starting float element offset of this row within {@link #getMmapSegmentIfUnmodified()}.
+     */
+    public int getMmapFloatOffset() {
+        return floatOffset;
+    }
+
+    /**
+     * Returns the number of float elements in this row within {@link #getMmapSegmentIfUnmodified()}.
+     */
+    public int getMmapCount() {
+        return count;
+    }
+
+    /**
+     * Returns the keep-alive owner object guarding the underlying mmap segment.
+     */
+    public Object getKeepAliveObject() {
+        return keepAlive;
     }
 
     @Override

@@ -25,6 +25,10 @@
 
 package qupath.lib.objects.hierarchy;
 
+import org.locationtech.jts.geom.Coordinate;
+import org.locationtech.jts.geom.Envelope;
+import org.locationtech.jts.geom.Geometry;
+import org.locationtech.jts.index.strtree.STRtree;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import qupath.lib.analysis.DelaunayTools;
@@ -44,7 +48,11 @@ import qupath.lib.objects.hierarchy.events.PathObjectHierarchyListener;
 import qupath.lib.objects.hierarchy.events.PathObjectSelectionModel;
 import qupath.lib.regions.ImagePlane;
 import qupath.lib.regions.ImageRegion;
+import qupath.lib.roi.AreaROI;
+import qupath.lib.roi.GeometryROI;
+import qupath.lib.roi.PolygonROI;
 import qupath.lib.roi.interfaces.ROI;
+import qupath.lib.rust.RustDistanceBridge;
 
 import java.io.Serial;
 import java.io.Serializable;
@@ -263,7 +271,7 @@ public final class PathObjectHierarchy implements Serializable {
 	 * @return true if the hierarchy changed as a result of this call, false otherwise
 	 */
 	public synchronized boolean insertPathObjects(Collection<? extends PathObject> pathObjects) {
-		var selectedObjects =  new ArrayList<>(pathObjects);
+		var selectedObjects = new ArrayList<PathObject>(pathObjects);
 		int nObjects = selectedObjects.size();
 		selectedObjects.removeIf(PathObject::isTMACore);
 		if (selectedObjects.size() < nObjects)
@@ -271,19 +279,305 @@ public final class PathObjectHierarchy implements Serializable {
 		
 		if (selectedObjects.isEmpty())
 			return false;
-		removeObjects(selectedObjects, true);
-		selectedObjects.sort(PathObjectHierarchy.HIERARCHY_COMPARATOR.reversed());
-		boolean singleObject = selectedObjects.size() == 1;
-		// We don't want to reset caches for every object if we have only detections, since previously-inserted objects don't impact the potential parent
-		boolean allDetections = selectedObjects.stream().allMatch(PathObject::isDetection);
-		for (var pathObject : selectedObjects) {
-//			hierarchy.insertPathObject(pathObject, true);
-			insertPathObject(getRootObject(), pathObject, singleObject, !singleObject && !allDetections);
-//			insertPathObject(pathObject, selectedObjects.size() == 1);
+
+		// Skip removeObjects (and its O(N log N) level sort) when inserting brand-new detached objects
+		boolean anyHasParent = false;
+		for (var obj : selectedObjects) {
+			if (obj.getParent() != null) {
+				anyHasParent = true;
+				break;
+			}
 		}
-		if (!singleObject)
-			fireHierarchyChangedEvent(this);
+		if (anyHasParent)
+			removeObjects(selectedObjects, true);
+
+		if (selectedObjects.size() == 1) {
+			insertPathObject(getRootObject(), selectedObjects.get(0), true, false);
+			return true;
+		}
+
+		// Separate non-detections (annotations) from detections so bulk detections are resolved in a single batched pass
+		List<PathObject> nonDetections = null;
+		List<PathObject> detections = null;
+		for (var obj : selectedObjects) {
+			if (obj.isDetection()) {
+				if (detections == null)
+					detections = new ArrayList<>(selectedObjects.size());
+				detections.add(obj);
+			} else {
+				if (nonDetections == null)
+					nonDetections = new ArrayList<>();
+				nonDetections.add(obj);
+			}
+		}
+
+		if (nonDetections != null && !nonDetections.isEmpty()) {
+			nonDetections.sort(PathObjectHierarchy.HIERARCHY_COMPARATOR.reversed());
+			List<PathObject> knownParents = collectExistingNonDetectionParents();
+			for (var ann : nonDetections) {
+				insertNonDetectionWithKnownParents(ann, knownParents);
+			}
+			tileCache.resetCache();
+		}
+
+		if (detections != null && !detections.isEmpty()) {
+			insertDetectionsBatch(detections);
+		}
+
+		fireHierarchyChangedEvent(this);
 		return true;
+	}
+
+	/**
+	 * Collect all existing non-detection potential parent objects (annotations and TMA cores) in the hierarchy once.
+	 */
+	private List<PathObject> collectExistingNonDetectionParents() {
+		if (tileCache.isActive()) {
+			Set<PathObject> parentSet = new HashSet<>();
+			tileCache.getObjectsForRegion(PathAnnotationObject.class, null, parentSet, true);
+			if (tmaGrid != null)
+				tileCache.getObjectsForRegion(TMACoreObject.class, null, parentSet, true);
+			return new ArrayList<>(parentSet);
+		}
+		List<PathObject> parents = new ArrayList<>();
+		collectAllNonDetectionParents(getRootObject(), parents);
+		return parents;
+	}
+
+	private static void collectAllNonDetectionParents(PathObject parent, Collection<PathObject> out) {
+		if (parent == null || !parent.hasChildObjects())
+			return;
+		for (PathObject child : parent.getMaterializedChildObjects()) {
+			if (child.isDetection())
+				continue;
+			out.add(child);
+			if (child.hasChildObjects()) {
+				collectAllNonDetectionParents(child, out);
+			}
+		}
+	}
+
+	/**
+	 * Insert a single non-detection object using an already-collected list of existing non-detection parents,
+	 * avoiding O(N_detections) full-hierarchy scans per inserted annotation.
+	 */
+	private void insertNonDetectionWithKnownParents(PathObject pathObject, List<PathObject> knownParents) {
+		ROI roi = pathObject.getROI();
+		if (roi == null) {
+			if (pathObject.getParent() != getRootObject())
+				getRootObject().addChildObject(pathObject);
+			knownParents.add(pathObject);
+			return;
+		}
+		ImageRegion region = ImageRegion.createInstance(roi);
+		List<PathObject> possibleParentObjects = new ArrayList<>();
+		possibleParentObjects.add(getRootObject());
+		int rz = region.getZ();
+		int rt = region.getT();
+		double rMinX = region.getMinX();
+		double rMinY = region.getMinY();
+		double rMaxX = region.getMaxX();
+		double rMaxY = region.getMaxY();
+		for (PathObject candidate : knownParents) {
+			if (candidate == pathObject || candidate.isDetection())
+				continue;
+			ROI cr = candidate.getROI();
+			if (cr != null && cr.getZ() == rz && cr.getT() == rt
+					&& cr.getBoundsX() <= rMaxX
+					&& (cr.getBoundsX() + cr.getBoundsWidth()) >= rMinX
+					&& cr.getBoundsY() <= rMaxY
+					&& (cr.getBoundsY() + cr.getBoundsHeight()) >= rMinY) {
+				possibleParentObjects.add(candidate);
+			}
+		}
+		possibleParentObjects.sort(HIERARCHY_COMPARATOR);
+
+		for (PathObject possibleParent : possibleParentObjects) {
+			if (possibleParent == pathObject || possibleParent.isDetection())
+				continue;
+			boolean addObject = possibleParent.isRootObject() || tileCache.covers(possibleParent, pathObject);
+			if (addObject) {
+				if (pathObject.getParent() == possibleParent)
+					return;
+				Collection<PathObject> previousChildren = new ArrayList<>(possibleParent.getChildObjects());
+				previousChildren.removeIf(PathObject::isTMACore);
+				if (possibleParent.isTMACore())
+					possibleParent.getParent().getChildObjects().stream().filter(PathObject::isDetection).forEach(previousChildren::add);
+				possibleParent.addChildObject(pathObject);
+				if (!previousChildren.isEmpty()) {
+					pathObject.addChildObjects(filterObjectsForROI(roi, previousChildren));
+				}
+				knownParents.add(pathObject);
+				return;
+			}
+		}
+	}
+
+	/**
+	 * Batched O(N log P) detection parent resolution & bulk attachment.
+	 * Preserves exact QuPath parent-resolution semantics ({@link #HIERARCHY_COMPARATOR} ordering:
+	 * smallest containing area first, deepest level first, TMA cores, z/t plane matching).
+	 */
+	private void insertDetectionsBatch(List<PathObject> detections) {
+		List<PathObject> allParents = collectExistingNonDetectionParents();
+		Map<Long, List<PathObject>> parentsByPlane = new HashMap<>();
+		for (PathObject p : allParents) {
+			if (p.isDetection() || !p.hasROI())
+				continue;
+			ROI pr = p.getROI();
+			if (!pr.isArea() || pr.isEmpty())
+				continue;
+			long key = planeKey(pr.getZ(), pr.getT());
+			parentsByPlane.computeIfAbsent(key, k -> new ArrayList<>()).add(p);
+		}
+
+		PathObject root = getRootObject();
+		if (parentsByPlane.isEmpty()) {
+			root.addChildObjects(detections);
+			return;
+		}
+
+		Map<Long, List<PathObject>> detsByPlane = new HashMap<>();
+		List<PathObject> noRoiDets = null;
+		for (PathObject det : detections) {
+			ROI dr = det.getROI();
+			if (dr == null) {
+				if (noRoiDets == null)
+					noRoiDets = new ArrayList<>();
+				noRoiDets.add(det);
+				continue;
+			}
+			long key = planeKey(dr.getZ(), dr.getT());
+			detsByPlane.computeIfAbsent(key, k -> new ArrayList<>()).add(det);
+		}
+
+		Map<PathObject, List<PathObject>> parentToChildren = new HashMap<>();
+		if (noRoiDets != null) {
+			int noRoiSize = noRoiDets.size();
+			parentToChildren.computeIfAbsent(root, k -> new ArrayList<>(noRoiSize)).addAll(noRoiDets);
+		}
+
+		for (Entry<Long, List<PathObject>> entry : detsByPlane.entrySet()) {
+			List<PathObject> planeDets = entry.getValue();
+			List<PathObject> planeParents = parentsByPlane.get(entry.getKey());
+			if (planeParents == null || planeParents.isEmpty()) {
+				parentToChildren.computeIfAbsent(root, k -> new ArrayList<>(planeDets.size())).addAll(planeDets);
+				continue;
+			}
+
+			planeParents.sort(HIERARCHY_COMPARATOR);
+			int nDets = planeDets.size();
+			int nParents = planeParents.size();
+
+			// Fast path: Rust parallel R*-tree + multi-ring Y-slab parent assignment
+			int[] assigned = null;
+			if (RustDistanceBridge.isAssignParentsMultiPolygonAvailable() && nDets >= 32) {
+				List<Geometry> parentGeoms = new ArrayList<>(nParents);
+				for (PathObject p : planeParents) {
+					parentGeoms.add(tileCache.getGeometry(p.getROI()));
+				}
+				var packedParents = RustDistanceBridge.packParentGeometries(parentGeoms);
+				if (packedParents != null) {
+					double[] queryXY = new double[nDets * 2];
+					for (int i = 0; i < nDets; i++) {
+						ROI r = planeDets.get(i).getROI();
+						queryXY[i * 2] = r.getCentroidX();
+						queryXY[i * 2 + 1] = r.getCentroidY();
+					}
+					assigned = RustDistanceBridge.assignParentsMultiPolygon(queryXY, packedParents);
+				}
+			}
+
+			if (assigned != null && assigned.length == nDets) {
+				for (int i = 0; i < nDets; i++) {
+					int pid = assigned[i];
+					PathObject target = pid >= 0 ? planeParents.get(pid) : root;
+					parentToChildren.computeIfAbsent(target, k -> new ArrayList<>()).add(planeDets.get(i));
+				}
+				continue;
+			}
+
+			// Pure-Java spatial-indexed fallback (exact RoiRelate parity when Rust is unavailable or batch is small)
+			double[] pMinX = new double[nParents];
+			double[] pMinY = new double[nParents];
+			double[] pMaxX = new double[nParents];
+			double[] pMaxY = new double[nParents];
+			RoiRelate[] relates = new RoiRelate[nParents];
+			STRtree parentTree = nParents > 16 ? new STRtree() : null;
+			for (int p = 0; p < nParents; p++) {
+				ROI pr = planeParents.get(p).getROI();
+				double x0 = pr.getBoundsX();
+				double y0 = pr.getBoundsY();
+				double x1 = x0 + pr.getBoundsWidth();
+				double y1 = y0 + pr.getBoundsHeight();
+				pMinX[p] = x0;
+				pMinY[p] = y0;
+				pMaxX[p] = x1;
+				pMaxY[p] = y1;
+				relates[p] = tileCache.getRoiRelate(pr);
+				if (parentTree != null) {
+					parentTree.insert(new Envelope(x0, x1, y0, y1), p);
+				}
+			}
+			if (parentTree != null)
+				parentTree.build();
+
+			int[] resolvedIds = new int[nDets];
+			java.util.stream.IntStream range = java.util.stream.IntStream.range(0, nDets);
+			if (nDets >= 1000)
+				range = range.parallel();
+			final STRtree finalTree = parentTree;
+			range.forEach(i -> {
+				ROI dr = planeDets.get(i).getROI();
+				double cx = dr.getCentroidX();
+				double cy = dr.getCentroidY();
+				int best = -1;
+				if (finalTree != null) {
+					@SuppressWarnings("unchecked")
+					List<Integer> cands = finalTree.query(new Envelope(cx, cx, cy, cy));
+					if (cands.size() > 1)
+						cands.sort(Integer::compareTo);
+					Coordinate coord = null;
+					for (int pid : cands) {
+						if (cx < pMinX[pid] || cx > pMaxX[pid] || cy < pMinY[pid] || cy > pMaxY[pid])
+							continue;
+						if (coord == null)
+							coord = new Coordinate(cx, cy);
+						if (relates[pid].contains(coord)) {
+							best = pid;
+							break;
+						}
+					}
+				} else {
+					Coordinate coord = null;
+					for (int pid = 0; pid < nParents; pid++) {
+						if (cx < pMinX[pid] || cx > pMaxX[pid] || cy < pMinY[pid] || cy > pMaxY[pid])
+							continue;
+						if (coord == null)
+							coord = new Coordinate(cx, cy);
+						if (relates[pid].contains(coord)) {
+							best = pid;
+							break;
+						}
+					}
+				}
+				resolvedIds[i] = best;
+			});
+
+			for (int i = 0; i < nDets; i++) {
+				int pid = resolvedIds[i];
+				PathObject target = pid >= 0 ? planeParents.get(pid) : root;
+				parentToChildren.computeIfAbsent(target, k -> new ArrayList<>()).add(planeDets.get(i));
+			}
+		}
+
+		for (Entry<PathObject, List<PathObject>> entry : parentToChildren.entrySet()) {
+			entry.getKey().addChildObjects(entry.getValue());
+		}
+	}
+
+	private static long planeKey(int z, int t) {
+		return (((long) z) << 32) | (t & 0xFFFFFFFFL);
 	}
 	
 	/**
@@ -903,58 +1197,75 @@ public final class PathObjectHierarchy implements Serializable {
 	 * @param pathObjects 
 	 * @return
 	 */
+	@SuppressWarnings("deprecation")
 	Collection<PathObject> filterObjectsForROI(ROI roi, Collection<PathObject> pathObjects) {
 		if (pathObjects.isEmpty() || !roi.isArea() || roi.isEmpty())
 			return Collections.emptyList();
 
-		// Fast path: Rust parallel Rayon point-in-polygon for large detection batches against PolygonROI
-		if (qupath.lib.rust.RustCore.isAvailable()
-				&& roi instanceof qupath.lib.roi.PolygonROI poly
-				&& pathObjects.size() >= 500) {
-			List<PathObject> detections = new ArrayList<>(pathObjects.size());
-			List<PathObject> nonDetections = new ArrayList<>();
-			for (PathObject child : pathObjects) {
-				ROI cr = child.getROI();
-				if (cr == null || !sameZT(roi, cr))
-					continue;
-				if (child.isDetection())
-					detections.add(child);
-				else
-					nonDetections.add(child);
-			}
-			int nDet = detections.size();
-			if (nDet >= 500) {
-				int nv = poly.getNumPoints();
-				float[] polyVerts = new float[nv * 2];
-				poly.copyCoordinatesInterleaved(polyVerts, 0);
-				float[] polyBounds = new float[] {
-						(float) poly.getBoundsX(),
-						(float) poly.getBoundsY(),
-						(float) (poly.getBoundsX() + poly.getBoundsWidth()),
-						(float) (poly.getBoundsY() + poly.getBoundsHeight())
-				};
-				float[] pts = new float[nDet * 2];
-				for (int i = 0; i < nDet; i++) {
-					ROI r = detections.get(i).getROI();
-					pts[i * 2] = (float) r.getCentroidX();
-					pts[i * 2 + 1] = (float) r.getCentroidY();
-				}
-				int[] assigned = qupath.lib.rust.RustCore.assignParentsBatch(
-						polyBounds, new int[] { 0 }, new int[] { nv * 2 }, polyVerts, pts);
-				if (assigned != null && assigned.length == nDet) {
-					List<PathObject> result = new ArrayList<>(nDet / 2 + nonDetections.size());
-					for (int i = 0; i < nDet; i++) {
-						if (assigned[i] == 0)
-							result.add(detections.get(i));
-					}
-					if (!nonDetections.isEmpty()) {
-						var relate = tileCache.getRoiRelate(roi);
-						for (PathObject nd : nonDetections) {
-							if (relate.coversWithTolerance(nd.getROI()))
-								result.add(nd);
+		// Fast path: Rust parallel Rayon multi-ring Y-slab point-in-polygon for GeometryROI, AreaROI, and PolygonROI
+		if (RustDistanceBridge.isFilterMultiPolygonAvailable()
+				&& pathObjects.size() >= 128
+				&& (roi instanceof GeometryROI || roi instanceof AreaROI || roi instanceof PolygonROI)) {
+			Geometry geom = tileCache.getGeometry(roi);
+			var packed = RustDistanceBridge.getPackedRingsForROI(roi, geom);
+			if (packed != null) {
+				final double bx0 = packed.minX;
+				final double by0 = packed.minY;
+				final double bx1 = packed.maxX;
+				final double by1 = packed.maxY;
+				final int rz = roi.getZ();
+				final int rt = roi.getT();
+				List<PathObject> candDetections = new ArrayList<>(Math.min(pathObjects.size(), 1024));
+				List<PathObject> nonDetections = new ArrayList<>();
+				for (PathObject child : pathObjects) {
+					ROI cr = child.getROI();
+					if (cr == null || cr.getZ() != rz || cr.getT() != rt)
+						continue;
+					if (child.isDetection()) {
+						double cx = cr.getCentroidX();
+						double cy = cr.getCentroidY();
+						if (cx >= bx0 && cx <= bx1 && cy >= by0 && cy <= by1) {
+							candDetections.add(child);
 						}
+					} else {
+						nonDetections.add(child);
+					}
+				}
+				int nDet = candDetections.size();
+				if (nDet == 0) {
+					if (nonDetections.isEmpty())
+						return Collections.emptyList();
+					List<PathObject> result = new ArrayList<>(nonDetections.size());
+					var relate = tileCache.getRoiRelate(roi);
+					for (PathObject nd : nonDetections) {
+						if (relate.coversWithTolerance(nd.getROI()))
+							result.add(nd);
 					}
 					return result;
+				}
+				if (nDet >= 64) {
+					double[] pts = new double[nDet * 2];
+					for (int i = 0; i < nDet; i++) {
+						ROI r = candDetections.get(i).getROI();
+						pts[i * 2] = r.getCentroidX();
+						pts[i * 2 + 1] = r.getCentroidY();
+					}
+					byte[] inside = RustDistanceBridge.filterPointsInMultiPolygon(pts, packed);
+					if (inside != null && inside.length == nDet) {
+						List<PathObject> result = new ArrayList<>(nDet / 2 + nonDetections.size());
+						for (int i = 0; i < nDet; i++) {
+							if (inside[i] != 0)
+								result.add(candDetections.get(i));
+						}
+						if (!nonDetections.isEmpty()) {
+							var relate = tileCache.getRoiRelate(roi);
+							for (PathObject nd : nonDetections) {
+								if (relate.coversWithTolerance(nd.getROI()))
+									result.add(nd);
+							}
+						}
+						return result;
+					}
 				}
 			}
 		}
@@ -1016,7 +1327,7 @@ public final class PathObjectHierarchy implements Serializable {
 	private static void collectNonDetectionParentsIntersecting(PathObject parent, ImageRegion region, Collection<PathObject> out) {
 		if (parent == null || !parent.hasChildObjects())
 			return;
-		for (PathObject child : parent.getMaterializedChildObjectsAsArray()) {
+		for (PathObject child : parent.getMaterializedChildObjects()) {
 			if (child.isDetection())
 				continue;
 			ROI r = child.getROI();

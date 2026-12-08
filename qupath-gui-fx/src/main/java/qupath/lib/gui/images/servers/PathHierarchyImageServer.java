@@ -51,6 +51,7 @@ import qupath.lib.objects.PathObjects;
 import qupath.lib.objects.classes.PathClass;
 import qupath.lib.objects.hierarchy.PathObjectHierarchy;
 import qupath.lib.regions.ImagePlane;
+import qupath.lib.regions.ImageRegion;
 import qupath.lib.regions.RegionRequest;
 import qupath.lib.roi.GeometryTools;
 import qupath.lib.roi.ROIs;
@@ -168,11 +169,15 @@ public class PathHierarchyImageServer extends AbstractTileableImageServer implem
 	}
 	
 	/**
-	 * Returns a UUID.
+	 * Returns a unique overlay server ID starting with {@link #DEFAULT_PREFIX} and containing the
+	 * underlying image server's path so {@code QuPathViewer.tileAvailable()} and
+	 * {@code QuPathViewer.requiresTileRegion()} match async overlay tiles.
 	 */
 	@Override
 	protected String createID() {
-		return UUID.randomUUID().toString();
+		String idPrefix = (prefix != null && prefix.startsWith(DEFAULT_PREFIX)) ? prefix : DEFAULT_PREFIX;
+		String basePath = server != null ? server.getPath() : "";
+		return idPrefix + UUID.randomUUID() + "::" + basePath;
 	}
 
 	private Collection<PathObject> getObjectsToPaint(RegionRequest request) {
@@ -298,7 +303,7 @@ public class PathHierarchyImageServer extends AbstractTileableImageServer implem
 				// WITHOUT triggering full 1.4M-object hierarchy.ensureMaterialized()!
 				if (!lazy.isMaterialized()) {
 					Arrays.fill(dbi.getData(), 0);
-					List<PathObject> tileObjects = readLazyDetectionsForTile(lazy, request);
+					List<PathObject> tileObjects = readLazyDetectionsForRegion(lazy, request, 0, options);
 					if (tileObjects != null) {
 						if (tileObjects.isEmpty()) {
 							return null;
@@ -339,7 +344,6 @@ public class PathHierarchyImageServer extends AbstractTileableImageServer implem
 
 		boolean canRustRasterize = qupath.lib.rust.RustCore.isAvailable()
 				&& !options.getShowConnections()
-				&& options.getMeasurementMapper() == null
 				&& options.getShowObjectPredicate() == null
 				&& options.getDetectionDisplayMode() != qupath.lib.gui.viewer.OverlayOptions.DetectionDisplayMode.CENTROIDS
 				&& pathObjects.size() >= 64;
@@ -420,7 +424,9 @@ public class PathHierarchyImageServer extends AbstractTileableImageServer implem
 		int mode = (fill ? 1 : 0) | 2; // fill + stroke
 		int fillAlpha = fill ? 96 : 0;
 
-		boolean fastSmallBox = downsampleFactor >= 6.0;
+		var mapper = options.getMeasurementMapper();
+		var validMapper = (mapper != null && mapper.isValid()) ? mapper : null;
+
 		double invDs = 1.0 / downsampleFactor;
 		double originX = request.getX();
 		double originY = request.getY();
@@ -443,18 +449,35 @@ public class PathHierarchyImageServer extends AbstractTileableImageServer implem
 		for (PathObject obj : pathObjects) {
 			if (options.isHidden(obj))
 				continue;
-			Integer cObj = obj.getColor();
-			if (cObj == null) {
-				var pc = obj.getPathClass();
-				if (pc != null)
-					cObj = pc.getColor();
+			int rgb;
+			if (validMapper != null && obj.isDetection()) {
+				if (!obj.hasMeasurements())
+					continue;
+				Integer mapped = validMapper.getColorForObject(obj);
+				if (mapped == null)
+					continue;
+				int mappedAlpha = mapped >>> 24;
+				// Filled tiles omit stroke under MeasurementMapper; translucent colormaps need per-object fill alpha
+				if ((fill && obj.isTile()) || (mappedAlpha != 0 && mappedAlpha < 255)) {
+					if (fallbackObjs == null) fallbackObjs = new ArrayList<>();
+					fallbackObjs.add(obj);
+					continue;
+				}
+				rgb = mapped;
+			} else {
+				Integer cObj = obj.getColor();
+				if (cObj == null) {
+					var pc = obj.getPathClass();
+					if (pc != null)
+						cObj = pc.getColor();
+				}
+				rgb = cObj != null ? cObj
+						: (obj instanceof qupath.lib.objects.PathTileObject ? tileColor
+						: (obj instanceof qupath.lib.objects.TMACoreObject ? tmaColor : defaultColor));
 			}
-			int rgb = cObj != null ? cObj
-					: (obj instanceof qupath.lib.objects.PathTileObject ? tileColor
-					: (obj instanceof qupath.lib.objects.TMACoreObject ? tmaColor : defaultColor));
 			int argb = (rgb & 0x00FFFFFF) | 0xFF000000;
 
-			if (fastSmallBox) {
+			{
 				var primaryRoi = (obj instanceof qupath.lib.objects.PathCellObject cell)
 						? (showBoundaries ? cell.getROI() : (showNuclei && cell.hasNucleus() ? cell.getNucleusROI() : null))
 						: obj.getROI();
@@ -484,7 +507,7 @@ public class PathHierarchyImageServer extends AbstractTileableImageServer implem
 			}
 
 			if (offsets == null) {
-				int estPolys = Math.max(64, fastSmallBox ? 64 : pathObjects.size() * (showBoundaries && showNuclei ? 2 : 1));
+				int estPolys = Math.max(64, downsampleFactor >= 6.0 ? 64 : pathObjects.size() * (showBoundaries && showNuclei ? 2 : 1));
 				offsets = new int[estPolys];
 				lens = new int[estPolys];
 				colors = new int[estPolys];
@@ -595,25 +618,53 @@ public class PathHierarchyImageServer extends AbstractTileableImageServer implem
 	}
 
 	/**
-	 * Reconstruct only the detections overlapping {@code request} directly from the mmap'd lazy Rust store
-	 * for single-tile Java fallback painting (e.g. when a tile contains a WKB detection ROI), without
-	 * materializing the full hierarchy.
+	 * Reconstruct only the detections overlapping {@code region} directly from the mmap'd lazy Rust store
+	 * without materializing the full hierarchy.
+	 *
+	 * @param lazy       the lazy Rust hierarchy backing
+	 * @param region     visible image region (including z and t plane)
+	 * @param maxObjects maximum number of intersecting detections to reconstruct ({@code <= 0} for unlimited);
+	 *                   returns {@code null} if exceeded so the caller can fall back to tiled rasterization
+	 * @return reconstructed detections (possibly empty), or {@code null} if unavailable, over limit, or on error
 	 */
-	private static List<PathObject> readLazyDetectionsForTile(RustLazyHierarchyBacking lazy, RegionRequest request) {
+	public static List<PathObject> readLazyDetectionsForRegion(
+			RustLazyHierarchyBacking lazy, ImageRegion region, int maxObjects) {
+		return readLazyDetectionsForRegion(lazy, region, maxObjects, null);
+	}
+
+	/**
+	 * Reconstruct only the visible detections overlapping {@code region} directly from the mmap'd lazy Rust store
+	 * without materializing the full hierarchy.
+	 *
+	 * @param lazy       the lazy Rust hierarchy backing
+	 * @param region     visible image region (including z and t plane)
+	 * @param maxObjects maximum number of intersecting detections to reconstruct ({@code <= 0} for unlimited);
+	 *                   returns {@code null} if exceeded so the caller can fall back to tiled rasterization
+	 * @param options    optional {@link OverlayOptions} used to skip hidden classes and unneeded nucleus ROIs early
+	 * @return reconstructed detections (possibly empty), or {@code null} if unavailable, over limit, or on error
+	 */
+	public static List<PathObject> readLazyDetectionsForRegion(
+			RustLazyHierarchyBacking lazy, ImageRegion region, int maxObjects, OverlayOptions options) {
+		if (lazy == null || lazy.isMaterialized() || region == null)
+			return null;
 		long handle = lazy.getStoreHandle();
 		if (handle == 0L)
 			return null;
 		try {
 			int[] hits = RustCore.storeQuery(
 					handle,
-					(float) request.getMinX(), (float) request.getMinY(),
-					(float) request.getMaxX(), (float) request.getMaxY(),
-					request.getZ(), request.getT(),
+					(float) region.getMinX(), (float) region.getMinY(),
+					(float) region.getMaxX(), (float) region.getMaxY(),
+					region.getZ(), region.getT(),
 					LAZY_DET_KIND_MASK);
 			if (hits == null)
 				return null;
 			if (hits.length == 0)
 				return Collections.emptyList();
+			if (maxObjects > 0 && hits.length > maxObjects)
+				return null;
+			if (hits.length > 1)
+				Arrays.sort(hits);
 			RustCore.StoreView view = RustCore.storeView(handle);
 			if (view == null)
 				return null;
@@ -621,11 +672,15 @@ public class PathHierarchyImageServer extends AbstractTileableImageServer implem
 			MemorySegment vertsSeg = view.verts();
 			MemorySegment wkbSeg = view.wkb();
 			PathClass[] classTable = lazy.getClassTable();
+			boolean needNuclei = options == null || options.getShowCellNuclei();
 			List<PathObject> result = new ArrayList<>(hits.length);
 			WKBReader wkbReader = null;
 			for (int idx : hits) {
 				long base = (long) idx * RustCore.COMPACT_OBJECT_SIZE;
 				int clsIdx = objsSeg.get(ValueLayout.JAVA_INT, base + 20);
+				PathClass pc = (classTable != null && clsIdx >= 0 && clsIdx < classTable.length) ? classTable[clsIdx] : null;
+				if (options != null && options.isPathClassHidden(pc))
+					continue;
 				int color = objsSeg.get(ValueLayout.JAVA_INT, base + 24);
 				int z = objsSeg.get(ValueLayout.JAVA_INT, base + 28);
 				int t = objsSeg.get(ValueLayout.JAVA_INT, base + 32);
@@ -639,16 +694,16 @@ public class PathHierarchyImageServer extends AbstractTileableImageServer implem
 				byte objFlags = objsSeg.get(ValueLayout.JAVA_BYTE, base + 99);
 
 				ImagePlane plane = (z == 0 && t == 0) ? ImagePlane.getDefaultPlane() : ImagePlane.getPlane(z, t);
-				if ((roiKind == RustQpDataCodec.ROI_WKB_GEOMETRY || nucKind == RustQpDataCodec.ROI_WKB_GEOMETRY) && wkbReader == null) {
+				if ((roiKind == RustQpDataCodec.ROI_WKB_GEOMETRY
+						|| (needNuclei && nucKind == RustQpDataCodec.ROI_WKB_GEOMETRY)) && wkbReader == null) {
 					wkbReader = TL_WKB_READER.get();
 				}
 				ROI roi = decodeLazyRoi(roiKind, roiOff, roiLen, vertsSeg, wkbSeg, plane, wkbReader);
 				if (roi == null)
 					continue;
-				PathClass pc = (classTable != null && clsIdx >= 0 && clsIdx < classTable.length) ? classTable[clsIdx] : null;
 				PathObject obj;
 				if (kind == RustQpDataCodec.KIND_CELL) {
-					ROI nucRoi = nucKind != RustQpDataCodec.ROI_NONE
+					ROI nucRoi = (needNuclei && nucKind != RustQpDataCodec.ROI_NONE)
 							? decodeLazyRoi(nucKind, nucOff, nucLen, vertsSeg, wkbSeg, plane, wkbReader)
 							: null;
 					obj = PathObjects.createCellObject(roi, nucRoi, pc, null);
@@ -657,7 +712,7 @@ public class PathHierarchyImageServer extends AbstractTileableImageServer implem
 				} else {
 					obj = PathObjects.createDetectionObject(roi, pc, null);
 				}
-				if ((objFlags & 2) != 0 && pc == null) {
+				if ((objFlags & 2) != 0) {
 					obj.setColor(color);
 				}
 				result.add(obj);

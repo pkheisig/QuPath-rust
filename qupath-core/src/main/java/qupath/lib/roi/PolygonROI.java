@@ -180,6 +180,11 @@ public class PolygonROI extends AbstractPathROI implements Serializable {
 			calculateShapeMeasurements();
 		return stats.getNVertices();
 	}
+
+	@Override
+	public int getNumPoints() {
+		return vertices == null ? 0 : vertices.size();
+	}
 	
 	
 	/* (non-Javadoc)

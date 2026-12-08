@@ -287,7 +287,7 @@ public class PathIO {
 
 
 	private static <T> ImageData<T> readImageDataSerialized(final Path path, ImageServer<T> server) throws IOException {
-		var fast = qupath.lib.rust.RustQpDataCodec.tryReadSidecar(path, server, null);
+		var fast = qupath.lib.rust.RustQpDataCodec.tryTranscodeAndReadSidecar(path, server, null);
 		if (fast != null) {
 			return fast;
 		}
@@ -415,7 +415,7 @@ public class PathIO {
 			}
 
 			long endTime = System.currentTimeMillis();
-			if (hierarchy != null)
+			if (hierarchy != null && logger.isDebugEnabled())
 				logger.debug(String.format("Hierarchy with %d object(s) read in %.2f seconds",
 						hierarchy.nObjects(),
 						(endTime - startTime)/1000.));
@@ -539,7 +539,7 @@ public class PathIO {
 	 * @throws IOException
 	 */
 	public static <T> ImageData<T> readImageData(final Path path, ServerBuilder<T> serverBuilder) throws IOException {
-		var fast = qupath.lib.rust.RustQpDataCodec.tryReadSidecar(path, null, serverBuilder);
+		var fast = qupath.lib.rust.RustQpDataCodec.tryTranscodeAndReadSidecar(path, null, serverBuilder);
 		if (fast != null) {
 			return fast;
 		}
@@ -637,6 +637,43 @@ public class PathIO {
 	 * @throws IOException 
 	 */
 	public static void writeImageData(final File file, final ImageData<?> imageData) throws FileNotFoundException, IOException {
+		if (file != null && imageData != null && qupath.lib.rust.RustQpDataBridge.isStoreWriteQpDataAvailable()) {
+			var builder = imageData.getServerBuilder();
+			String serverPath;
+			if (builder == null) {
+				var server = imageData.getServer();
+				serverPath = server != null ? server.getPath() : null;
+			} else {
+				serverPath = imageData.getLastSavedPath();
+			}
+			var wrapper = ServerBuilderWrapper.create(builder, serverPath);
+			String json = GsonTools.getInstance().toJson(wrapper);
+			Map<String, Object> propMap = new HashMap<>();
+			List<Entry<String, Object>> nonSerializable = null;
+			for (Entry<String, Object> entry : imageData.getProperties().entrySet()) {
+				if (serializableObject(entry.getValue()))
+					propMap.put(entry.getKey(), entry.getValue());
+				else {
+					if (nonSerializable == null)
+						nonSerializable = new ArrayList<>();
+					nonSerializable.add(entry);
+				}
+			}
+			if (qupath.lib.rust.RustQpDataCodec.tryWriteQpDataFast(
+					file.toPath(), imageData, json, DATA_FILE_VERSION, propMap)) {
+				if (builder == null) {
+					logger.warn("Server {} does not provide a builder - it will not be possible to recover the ImageServer from this data file", imageData.getServer());
+				}
+				if (nonSerializable != null) {
+					for (Entry<String, Object> entry : nonSerializable) {
+						logger.warn("Property not serializable and will not be saved!  Key: " + entry.getKey() + ", Value: " + entry.getValue());
+					}
+				}
+				imageData.setLastSavedPath(file.getAbsolutePath(), true);
+				return;
+			}
+		}
+
 		File backup = null;
 		
 		// Backup any existing file... just in case of disaster
@@ -749,6 +786,10 @@ public class PathIO {
 	 */
 	public static PathObjectHierarchy readHierarchy(final Path path) throws IOException {
 		logger.info("Reading hierarchy from {}", path.getFileName().toString());
+		var fast = qupath.lib.rust.RustQpDataCodec.tryReadHierarchySidecar(path);
+		if (fast != null) {
+			return fast;
+		}
 		try (var stream = new BufferedInputStream(Files.newInputStream(path), QPDATA_READ_BUFFER_SIZE)) {
 			return readHierarchy(stream);
 		}

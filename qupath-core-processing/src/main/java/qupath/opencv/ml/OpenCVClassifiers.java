@@ -259,6 +259,15 @@ public class OpenCVClassifiers {
 		 * @param probabilities a Mat to receive probability estimates, or null if probabilities are not needed
 		 */
 		public abstract void predict(Mat samples, Mat results, Mat probabilities);
+
+		/**
+		 * Returns a compiled flat-tree evaluator for fast parallel prediction if supported by this model,
+		 * or {@code null} to use standard OpenCV {@link #predict(Mat, Mat, Mat)}.
+		 * @return the compiled forest, or {@code null}
+		 */
+		public CompiledTreeForest getCompiledTreeForest() {
+			return null;
+		}
 		
 		abstract StatModel getStatModel();
 		
@@ -600,12 +609,46 @@ public class OpenCVClassifiers {
 	
 	abstract static class AbstractTreeClassifier<T extends DTrees> extends AbstractOpenCVClassifierML<T> {
 
+		private transient volatile CompiledTreeForest compiledForest;
+		private transient volatile boolean compiledAttempted;
+
 		AbstractTreeClassifier() {
 			super();
 		}
 		
 		AbstractTreeClassifier(final T model) {
 			super(model);
+		}
+
+		@Override
+		public void trainWithLock(TrainData trainData) {
+			compiledForest = null;
+			compiledAttempted = false;
+			super.trainWithLock(trainData);
+		}
+
+		@Override
+		public CompiledTreeForest getCompiledTreeForest() {
+			if (compiledAttempted)
+				return compiledForest;
+			lock.readLock().lock();
+			try {
+				return getCompiledTreeForestWithLock();
+			} finally {
+				lock.readLock().unlock();
+			}
+		}
+
+		protected CompiledTreeForest getCompiledTreeForestWithLock() {
+			if (compiledAttempted)
+				return compiledForest;
+			var statModel = getStatModel();
+			if (statModel == null || !statModel.isTrained())
+				return null;
+			CompiledTreeForest forest = CompiledTreeForest.compile(statModel);
+			compiledForest = forest;
+			compiledAttempted = true;
+			return forest;
 		}
 		
 		
@@ -678,6 +721,16 @@ public class OpenCVClassifiers {
 		@Override
 		Class<? extends StatModel> getStatModelClass() {
 			return DTrees.class;
+		}
+
+		@Override
+		protected void predictWithLock(Mat samples, Mat results, Mat probabilities) {
+			CompiledTreeForest forest = getCompiledTreeForestWithLock();
+			if (forest != null && forest.canPredictMat(samples, false)) {
+				forest.predictMat(samples, results, probabilities);
+				return;
+			}
+			super.predictWithLock(samples, results, probabilities);
 		}
 		
 	}
@@ -794,6 +847,12 @@ public class OpenCVClassifiers {
 		
 		@Override
 		public void predictWithLock(Mat samples, Mat results, Mat probabilities) {
+			CompiledTreeForest forest = getCompiledTreeForestWithLock();
+			if (forest != null && forest.canPredictMat(samples, probabilities != null)) {
+				forest.predictMat(samples, results, probabilities);
+				return;
+			}
+
 			// If we don't need probabilities, it's quite straightforward
 			var model = getStatModel();
 			if (probabilities == null) {

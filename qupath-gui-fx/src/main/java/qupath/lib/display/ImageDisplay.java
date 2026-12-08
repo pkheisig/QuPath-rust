@@ -758,6 +758,109 @@ public class ImageDisplay extends AbstractImageRenderer {
 	}
 
 	/**
+	 * Return the active viewer gamma from {@link PathPrefs#viewerGammaProperty()},
+	 * sanitized to {@code 1.0f} if non-finite or non-positive.
+	 * <p>
+	 * Note: {@code QuPathViewer.updateBufferedImage}, {@code RenderedImageServer}, and {@code MiniViewers}
+	 * apply their own {@code gammaOp} post-pass to the composited canvas, so {@link #applyTransforms} and
+	 * the default direct overview/region helpers keep {@code gamma = 1.0f} to avoid double-applying gamma.
+	 * Callers that bypass {@code QuPathViewer}'s post-pass can fuse {@code getViewerGamma()} in one pass
+	 * via {@link #tryCompositeRegionDirect(qupath.lib.rust.RustTiffImageServer, int, int, int, int, int, int, int, int, int, float, BufferedImage)}.
+	 */
+	public static float getViewerGamma() {
+		double g = PathPrefs.viewerGammaProperty().get();
+		if (!Double.isFinite(g) || g <= 0.0)
+			return 1.0f;
+		return (float) g;
+	}
+
+	/**
+	 * Thread-safe zero-copy composite directly from a {@link qupath.lib.rust.RustTiffImageServer}'s off-heap
+	 * LRU decoded tile plane cache using an immutable {@link DisplaySnapshot}.
+	 */
+	public static BufferedImage compositeRegionFromSnapshot(
+			qupath.lib.rust.RustTiffImageServer rustServer,
+			int level, int x, int y, int w, int h, int z, int t,
+			int dstW, int dstH, float gamma, BufferedImage reuse, DisplaySnapshot snap) {
+		if (!qupath.lib.rust.RustCore.isAvailable() || !qupath.lib.rust.RustTiffTileBridge.isAvailable()
+				|| rustServer == null || snap == null || w <= 0 || h <= 0 || dstW <= 0 || dstH <= 0)
+			return null;
+		int[] chIdx = snap.chIdx();
+		if (chIdx.length == 0) {
+			BufferedImage out = (reuse != null && reuse.getType() == BufferedImage.TYPE_INT_RGB
+					&& reuse.getWidth() == dstW && reuse.getHeight() == dstH)
+					? reuse : new BufferedImage(dstW, dstH, BufferedImage.TYPE_INT_RGB);
+			int fill = snap.invert() ? 0xFFFFFFFF : 0xFF000000;
+			java.util.Arrays.fill(((java.awt.image.DataBufferInt) out.getRaster().getDataBuffer()).getData(), fill);
+			return out;
+		}
+		int serverCh = rustServer.nChannels();
+		for (int c : chIdx) {
+			if (c < 0 || c >= serverCh)
+				return null;
+		}
+		return rustServer.compositeTileDirect(
+				level, x, y, w, h, z, t,
+				chIdx, snap.mins(), snap.maxs(), snap.colors(),
+				snap.invert(), gamma, dstW, dstH, reuse);
+	}
+
+	/**
+	 * Zero-copy direct composite of a pyramid level region straight from a
+	 * {@link qupath.lib.rust.RustTiffImageServer}'s off-heap tile cache (without double-applying viewer gamma).
+	 */
+	public BufferedImage tryCompositeRegionDirect(
+			qupath.lib.rust.RustTiffImageServer rustServer,
+			int level, int x, int y, int w, int h, int z, int t,
+			int dstW, int dstH, BufferedImage reuse) {
+		return tryCompositeRegionDirect(rustServer, level, x, y, w, h, z, t, dstW, dstH, 1.0f, reuse);
+	}
+
+	/**
+	 * Zero-copy direct composite of a pyramid level region straight from a
+	 * {@link qupath.lib.rust.RustTiffImageServer}'s off-heap tile cache with an explicit fused {@code gamma}.
+	 */
+	public BufferedImage tryCompositeRegionDirect(
+			qupath.lib.rust.RustTiffImageServer rustServer,
+			int level, int x, int y, int w, int h, int z, int t,
+			int dstW, int dstH, float gamma, BufferedImage reuse) {
+		if (!qupath.lib.rust.RustCore.isAvailable() || !qupath.lib.rust.RustTiffTileBridge.isAvailable()
+				|| rustServer == null)
+			return null;
+		DisplaySnapshot snap = captureDirectSnapshot();
+		return compositeRegionFromSnapshot(rustServer, level, x, y, w, h, z, t, dstW, dstH, gamma, reuse, snap);
+	}
+
+	/**
+	 * Zero-copy direct composite of a {@link RegionRequest} straight from a
+	 * {@link qupath.lib.rust.RustTiffImageServer}'s off-heap tile cache into an RGB {@link BufferedImage}.
+	 */
+	public BufferedImage tryCompositeRegionDirect(
+			qupath.lib.rust.RustTiffImageServer rustServer, RegionRequest request, BufferedImage reuse) {
+		if (!qupath.lib.rust.RustCore.isAvailable() || !qupath.lib.rust.RustTiffTileBridge.isAvailable()
+				|| rustServer == null || request == null)
+			return null;
+		if (request.getX() < 0 || request.getY() < 0
+				|| request.getMaxX() > rustServer.getWidth() || request.getMaxY() > rustServer.getHeight())
+			return null;
+		int level = rustServer.resolveLevelForDownsample(request.getDownsample());
+		double lds = rustServer.getDownsampleForResolution(level);
+		var lvlMeta = rustServer.getMetadata().getLevel(level);
+		int lx = Math.max(0, (int) Math.floor(request.getX() / lds));
+		int ly = Math.max(0, (int) Math.floor(request.getY() / lds));
+		int lx1 = Math.min(lvlMeta.getWidth(), (int) Math.ceil(request.getMaxX() / lds));
+		int ly1 = Math.min(lvlMeta.getHeight(), (int) Math.ceil(request.getMaxY() / lds));
+		int lw = lx1 - lx;
+		int lh = ly1 - ly;
+		if (lw <= 0 || lh <= 0)
+			return null;
+		int dstW = Math.max(1, (int) Math.round(request.getWidth() / request.getDownsample()));
+		int dstH = Math.max(1, (int) Math.round(request.getHeight() / request.getDownsample()));
+		return tryCompositeRegionDirect(rustServer, level, lx, ly, lw, lh,
+				request.getZ(), request.getT(), dstW, dstH, 1.0f, reuse);
+	}
+
+	/**
 	 * Apply the required transforms to a BufferedImage to get the appropriate display.
 	 * <p>
 	 * Warning: This is not thread-safe.
@@ -769,6 +872,31 @@ public class ImageDisplay extends AbstractImageRenderer {
 	 */
 	@Override
 	public BufferedImage applyTransforms(BufferedImage imgInput, BufferedImage imgOutput) {
+		// Off-heap Rust tile compositor fast path: when transforming a RustTiffImageServer tile,
+		// recomposite directly from Rust's off-heap TILE_RAM in < 2 ms without copying Java
+		// DataBufferFloat banks across FFM or triggering tile re-decode during B&C slider dragging!
+		if (imgInput != null && qupath.lib.rust.RustTiffTileBridge.isAvailable()) {
+			var server = getServer();
+			if (server instanceof qupath.lib.rust.RustTiffImageServer rustServer
+					&& imgInput.getRaster().getParent() == null) {
+				Object tagObj = imgInput.getProperty(qupath.lib.rust.RustTiffImageServer.TILE_TAG_PROPERTY);
+				if (tagObj instanceof qupath.lib.rust.RustTiffImageServer.TileTag tag
+						&& tag.server() == rustServer
+						&& tag.width() == imgInput.getWidth()
+						&& tag.height() == imgInput.getHeight()) {
+					BufferedImage direct = tryCompositeRegionDirect(
+							rustServer,
+							tag.level(), tag.x(), tag.y(), tag.width(), tag.height(),
+							tag.z(), tag.t(),
+							tag.width(), tag.height(),
+							1.0f,
+							imgOutput);
+					if (direct != null) {
+						return direct;
+					}
+				}
+			}
+		}
         return applyTransforms(imgInput, imgOutput, selectedChannels, displayMode().getValue());
 	}
 

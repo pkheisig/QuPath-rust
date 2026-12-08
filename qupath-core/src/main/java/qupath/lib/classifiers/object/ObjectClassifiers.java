@@ -31,9 +31,12 @@ import qupath.lib.images.servers.ImageChannel;
 import qupath.lib.io.GsonTools;
 import qupath.lib.io.GsonTools.SubTypeAdapterFactory;
 import qupath.lib.measurements.MeasurementList;
+import qupath.lib.measurements.NumericMeasurementList;
 import qupath.lib.objects.PathObject;
 import qupath.lib.objects.PathObjectFilter;
 import qupath.lib.objects.classes.PathClass;
+import qupath.lib.objects.classes.PathClassTools;
+import qupath.lib.rust.RustMeasurementList;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -41,6 +44,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.IdentityHashMap;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Function;
@@ -58,6 +62,7 @@ public class ObjectClassifiers {
 	private static final String SMOOTHED_PREFIX = "Smoothed: ";
 	private static final int MAX_LOGGED_FALLBACK_MAPPINGS = 256;
 	private static final Set<String> LOGGED_FALLBACK_MAPPINGS = ConcurrentHashMap.newKeySet();
+	private static volatile boolean fallbackLogLimitReached = false;
 
 	/**
 	 * Convert between QuPath v0.5 ({@code <Channel>: <Compartment>: <Stat>}) and
@@ -119,11 +124,146 @@ public class ObjectClassifiers {
 	}
 
 	private static void logLegacyMeasurementFallbackOnce(String requestedName, String resolvedName) {
-		if (LOGGED_FALLBACK_MAPPINGS.size() < MAX_LOGGED_FALLBACK_MAPPINGS) {
-			String key = requestedName + "\0" + resolvedName;
-			if (LOGGED_FALLBACK_MAPPINGS.add(key)) {
-				logger.info("Measurement '{}' not found; using compatible name '{}'", requestedName, resolvedName);
+		if (fallbackLogLimitReached)
+			return;
+		if (LOGGED_FALLBACK_MAPPINGS.size() >= MAX_LOGGED_FALLBACK_MAPPINGS) {
+			fallbackLogLimitReached = true;
+			return;
+		}
+		String key = requestedName + "\0" + resolvedName;
+		if (LOGGED_FALLBACK_MAPPINGS.add(key)) {
+			logger.info("Measurement '{}' not found; using compatible name '{}'", requestedName, resolvedName);
+			if (LOGGED_FALLBACK_MAPPINGS.size() >= MAX_LOGGED_FALLBACK_MAPPINGS)
+				fallbackLogLimitReached = true;
+		}
+	}
+
+	/**
+	 * Returns an immutable schema identity object for fast O(1) identity-cached column indexing
+	 * when {@code ml} is backed by a shared schema ({@link RustMeasurementList} or closed
+	 * {@link NumericMeasurementList.AbstractNumericMeasurementList}), or {@code null} otherwise.
+	 */
+	public static Object getFastSchemaIdentity(MeasurementList ml) {
+		if (ml instanceof RustMeasurementList rml) {
+			var sc = rml.getSharedSchemaIfUnmodified();
+			if (sc != null)
+				return sc;
+			ml = rml.getMutableDelegate();
+		}
+		if (ml instanceof NumericMeasurementList.AbstractNumericMeasurementList nml) {
+			return nml.getSchemaIdentity();
+		}
+		return null;
+	}
+
+	/**
+	 * Resolve a single exact measurement name against a schema identity returned by
+	 * {@link #getFastSchemaIdentity(MeasurementList)}, returning its column index or {@code -1}.
+	 */
+	public static int resolveExactIndexInSchema(Object schema, String name) {
+		if (schema == null || name == null)
+			return -1;
+		if (schema instanceof RustMeasurementList.Schema rsc)
+			return rsc.indexOf(name);
+		return NumericMeasurementList.resolveIndexInSchema(schema, name);
+	}
+
+	/**
+	 * Resolve a single measurement name against a fast schema with v0.5/v0.6 intensity fallback.
+	 * Preserves exact-key precedence: if {@code name} exists in {@code schema}, its column index
+	 * is always returned even if a specific object stores {@code NaN} at that column.
+	 */
+	public static int resolveFeatureIndex(Object schema, String name, String precomputedAlt) {
+		if (schema == null || name == null)
+			return -1;
+		int idx = resolveExactIndexInSchema(schema, name);
+		if (idx >= 0)
+			return idx;
+		if (precomputedAlt != null) {
+			int altIdx = resolveExactIndexInSchema(schema, precomputedAlt);
+			if (altIdx >= 0) {
+				logLegacyMeasurementFallbackOnce(name, precomputedAlt);
+				return altIdx;
 			}
+		}
+		return -1;
+	}
+
+	/**
+	 * Resolve an array of feature names against a fast schema once per schema, preserving exact-key
+	 * precedence over swapped v0.5/v0.6 alternate names. Missing features map to {@code -1}.
+	 */
+	public static int[] resolveFeatureIndices(Object schema, String[] featureNames, String[] altNames) {
+		int n = featureNames.length;
+		int[] indices = new int[n];
+		for (int i = 0; i < n; i++) {
+			String alt = (altNames != null && i < altNames.length) ? altNames[i] : null;
+			indices[i] = resolveFeatureIndex(schema, featureNames[i], alt);
+		}
+		return indices;
+	}
+
+	/**
+	 * Read a measurement value by pre-resolved column index for a list whose schema matches {@code schema}.
+	 */
+	public static double getMeasurementByResolvedIndex(MeasurementList ml, Object schema, int colIdx) {
+		if (colIdx < 0 || ml == null)
+			return Double.NaN;
+		if (ml instanceof RustMeasurementList rml) {
+			if (rml.getSharedSchemaIfUnmodified() == schema)
+				return rml.getDirectByIndex(colIdx);
+			ml = rml.getMutableDelegate();
+		}
+		if (ml instanceof NumericMeasurementList.AbstractNumericMeasurementList nml) {
+			return nml.getDoubleByIndex(colIdx);
+		}
+		return Double.NaN;
+	}
+
+	/**
+	 * Read a primitive float measurement value by pre-resolved column index for a list whose schema matches {@code schema}.
+	 */
+	public static float getMeasurementFloatByResolvedIndex(MeasurementList ml, Object schema, int colIdx) {
+		if (colIdx < 0 || ml == null)
+			return Float.NaN;
+		if (ml instanceof RustMeasurementList rml) {
+			if (rml.getSharedSchemaIfUnmodified() == schema)
+				return rml.getDirectFloatByIndex(colIdx);
+			ml = rml.getMutableDelegate();
+		}
+		if (ml instanceof NumericMeasurementList.AbstractNumericMeasurementList nml) {
+			return nml.getFloatByIndex(colIdx);
+		}
+		return Float.NaN;
+	}
+
+	/**
+	 * Lightweight per-batch / per-thread cache for {@link PathClassTools#mergeClasses(PathClass, PathClass)}
+	 * keyed by singleton {@link PathClass} object identity.
+	 */
+	public static final class PathClassMergeCache {
+		private final IdentityHashMap<PathClass, IdentityHashMap<PathClass, PathClass>> map = new IdentityHashMap<>(16);
+
+		public PathClass merge(PathClass baseClass, PathClass additionalClass) {
+			if (baseClass == additionalClass)
+				return baseClass;
+			if (baseClass == null || baseClass == PathClass.NULL_CLASS)
+				return additionalClass == PathClass.NULL_CLASS ? null : additionalClass;
+			if (additionalClass == null || additionalClass == PathClass.NULL_CLASS)
+				return baseClass;
+			IdentityHashMap<PathClass, PathClass> inner = map.get(baseClass);
+			if (inner != null) {
+				PathClass cached = inner.get(additionalClass);
+				if (cached != null)
+					return cached;
+			} else {
+				inner = new IdentityHashMap<>(8);
+				map.put(baseClass, inner);
+			}
+			PathClass merged = PathClassTools.mergeClasses(baseClass, additionalClass);
+			if (merged != null)
+				inner.put(additionalClass, merged);
+			return merged;
 		}
 	}
 
@@ -585,9 +725,23 @@ public class ObjectClassifiers {
 			return altMeasurement;
 		}
 
-		@Override
-		public PathClass apply(PathObject pathObject) {
-			double val = getMeasurementWithLegacyFallback(pathObject.getMeasurementList(), measurement, getAltMeasurement());
+		double getThreshold() {
+			return threshold;
+		}
+
+		PathClass getPathClassBelow() {
+			return pathClassBelow;
+		}
+
+		PathClass getPathClassEquals() {
+			return pathClassEquals;
+		}
+
+		PathClass getPathClassAbove() {
+			return pathClassAbove;
+		}
+
+		PathClass classifyValue(double val) {
 			if (Double.isNaN(val))
 				return null;
 			if (val > threshold)
@@ -597,6 +751,12 @@ public class ObjectClassifiers {
 			if (val == threshold)
 				return pathClassEquals;
 			return null;
+		}
+
+		@Override
+		public PathClass apply(PathObject pathObject) {
+			double val = getMeasurementWithLegacyFallback(pathObject.getMeasurementList(), measurement, getAltMeasurement());
+			return classifyValue(val);
 		}
 	}
 

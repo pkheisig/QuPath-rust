@@ -5,9 +5,13 @@
 //! Exposed via C ABI for Java 25 Foreign Function & Memory API (Project Panama).
 
 pub mod cache;
+pub mod classify;
 pub mod compositor;
 pub mod detect;
+pub mod distance;
 pub mod qpdata;
+pub mod qpdata_transcode;
+pub mod qpdata_write;
 pub mod spatial;
 pub mod tiff;
 

@@ -1619,8 +1619,11 @@ public class QuPathViewer implements TileListener<BufferedImage>, PathObjectHier
 		if (this.imageDataProperty.get() == imageDataNew)
 			return;
 
-		// We want to stop caching the hierarchy
-		hierarchyOverlay.resetImageData();
+		// Drop overlay cache references completely when clearing the viewer;
+		// for slide-to-slide switches, HierarchyOverlay's bounded 2-entry LRU manages eviction cleanly.
+		if (imageDataNew == null) {
+			hierarchyOverlay.resetImageData();
+		}
 
 		imageDataChanging.set(true);
 		
@@ -1921,6 +1924,8 @@ public class QuPathViewer implements TileListener<BufferedImage>, PathObjectHier
 		manager.detachAll();
 		manager.clear();
 		regionStore.removeTileListener(this);
+		if (hierarchyOverlay != null)
+			hierarchyOverlay.resetImageData();
 //		// Set the server to null
 //		setImageData(null);
 		// Notify listeners
@@ -2230,9 +2235,10 @@ public class QuPathViewer implements TileListener<BufferedImage>, PathObjectHier
 			requiresTiling = !thumbnailIsFullImage && lowResolutionDownsample > Math.max(downsampleFactor.get(), 1);
 			if (requiresTiling) {
 				imgThumbnail = regionStore.getCachedThumbnail(server, getZPosition(), getTPosition());
-				if (imgThumbnail == null && !(server instanceof qupath.lib.rust.RustTiffImageServer rustServer
-						&& !rustServer.hasCachedOverview(getZPosition(), getTPosition())
-						&& Platform.isFxApplicationThread())) {
+				boolean skipSyncRawThumb = server instanceof qupath.lib.rust.RustTiffImageServer rustServer
+						&& (!server.isRGB()
+								|| (!rustServer.hasCachedOverview(getZPosition(), getTPosition()) && Platform.isFxApplicationThread()));
+				if (imgThumbnail == null && !skipSyncRawThumb) {
 					imgThumbnail = regionStore.getThumbnail(server, getZPosition(), getTPosition(), true);
 				}
 			}
@@ -2282,6 +2288,9 @@ public class QuPathViewer implements TileListener<BufferedImage>, PathObjectHier
 //					 More benchmarking required... but reusing imgBuffer was killing performance for RGB transform on Java 8 (JavaFX)... possibly
 					imgBuffer = getRenderer().applyTransforms(imgBuffer, null);
 			} else {
+				if (imgThumbnail == null && imgThumbnailRGB != null && !server.isRGB()) {
+					paintThumbnail(gBuffered, imgThumbnailRGB, serverWidth, serverHeight, this);
+				}
 				regionStore.paintRegion(server, gBuffered, shapeToUpdate, getZPosition(), getTPosition(), downsample, imgThumbnail, null, getRenderer());
 			}
 		} else {
@@ -3137,9 +3146,12 @@ public class QuPathViewer implements TileListener<BufferedImage>, PathObjectHier
 		if (!hasServer())
 			return;
 		
-		// Check contains rather than equals to all for derived servers (e.g. for painting hierarchies)
-		if (serverPath == null || serverPath.contains(getServerPath()))
-			repaintImageRegion(AwtTools.getBounds(region), true);//!serverPath.startsWith(PathHierarchyImageServer.DEFAULT_PREFIX));
+		// Check contains rather than equals to allow for derived servers (e.g. for painting hierarchies)
+		String myServerPath = getServerPath();
+		if (serverPath == null || (myServerPath != null && serverPath.contains(myServerPath))) {
+			boolean updateImage = serverPath == null || !serverPath.startsWith(PathHierarchyImageServer.DEFAULT_PREFIX);
+			repaintImageRegion(AwtTools.getBounds(region), updateImage);
+		}
 		
 	}
 
@@ -3265,7 +3277,7 @@ public class QuPathViewer implements TileListener<BufferedImage>, PathObjectHier
 		//		return path.equals(serverPath) && (getDisplayedClipShape(null).intersects(region));
 		//		if (region instanceof RegionRequest && getDownsampleFactor() < ((RegionRequest)region).getDownsample())
 		//			return false;
-		if (serverPath.startsWith(PathHierarchyImageServer.DEFAULT_PREFIX) || serverPath.equals(getServerPath())) {
+		if (serverPath != null && (serverPath.startsWith(PathHierarchyImageServer.DEFAULT_PREFIX) || serverPath.equals(getServerPath()))) {
 			return Math.abs(region.getZ() - getZPosition()) <= 3 && region.getT() == getTPosition() && getDisplayedClipShape(null).intersects(AwtTools.getBounds(region));
 		}
 		return false;

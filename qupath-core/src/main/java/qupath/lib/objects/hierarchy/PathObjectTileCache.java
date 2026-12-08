@@ -143,6 +143,16 @@ class PathObjectTileCache implements PathObjectHierarchyListener {
 				java.lang.ref.Reference.reachabilityFence(keepAlive);
 			}
 		}
+		int hasAny(float minX, float minY, float maxX, float maxY, int z, int t, int mask) {
+			try {
+				return isStoreHandle
+						? qupath.lib.rust.RustSpatialBridge.storeHasAny(handle, minX, minY, maxX, maxY, z, t, mask)
+						: qupath.lib.rust.RustSpatialBridge.spatialHasAny(handle, minX, minY, maxX, maxY, z, t, mask);
+			} finally {
+				java.lang.ref.Reference.reachabilityFence(this);
+				java.lang.ref.Reference.reachabilityFence(keepAlive);
+			}
+		}
 		void close() {
 			if (cleanable != null) cleanable.clean();
 		}
@@ -672,6 +682,11 @@ class PathObjectTileCache implements PathObjectHierarchyListener {
 				float minY = region == null ? -Float.MAX_VALUE : region.getMinY();
 				float maxX = region == null ? Float.MAX_VALUE : region.getMaxX();
 				float maxY = region == null ? Float.MAX_VALUE : region.getMaxY();
+				int any = rt.hasAny(minX, minY, maxX, maxY, z, t, mask);
+				if (any == 0)
+					return false;
+				if (any > 0 && (cls == null || mask != 0))
+					return true;
 				int[] hits = rt.query(minX, minY, maxX, maxY, z, t, mask);
 				if (hits != null) {
 					if (hits.length == 0)

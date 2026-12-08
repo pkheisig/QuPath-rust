@@ -151,6 +151,51 @@ pub unsafe extern "C" fn qupath_spatial_query(
     total
 }
 
+/// Fast early-exit check whether any object in the spatial index intersects
+/// `[min_x, min_y, max_x, max_y]` on plane `(z, t)` (pass `z < 0` or `t < 0` to ignore plane),
+/// optionally filtering by `type_mask` (bit `k` = `(1 << kind)`, 0 = all).
+/// Returns `1` on the very first match, `0` if none match, or `-1` if the handle is missing.
+#[unsafe(no_mangle)]
+pub extern "C" fn qupath_spatial_has_any(
+    handle_id: i64,
+    min_x: f32,
+    min_y: f32,
+    max_x: f32,
+    max_y: f32,
+    z: i32,
+    t: i32,
+    type_mask: i32,
+) -> i32 {
+    if handle_id <= 0 {
+        return -1;
+    }
+    let handle = {
+        let reg = spatial_reg().read();
+        reg.get(&(handle_id as u64)).cloned()
+    };
+    let Some(handle) = handle else {
+        return -1;
+    };
+    if min_x.is_nan() || min_y.is_nan() || max_x.is_nan() || max_y.is_nan() {
+        return 0;
+    }
+    let env = AABB::from_corners([min_x, min_y], [max_x.max(min_x), max_y.max(min_y)]);
+    let kind_mask = type_mask as u32;
+    for item in handle.tree.locate_in_envelope_intersecting(&env) {
+        if z >= 0 && item.z != z {
+            continue;
+        }
+        if t >= 0 && item.t != t {
+            continue;
+        }
+        if kind_mask != 0 && (item.kind >= 32 || (kind_mask & (1u32 << item.kind)) == 0) {
+            continue;
+        }
+        return 1;
+    }
+    0
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn qupath_spatial_count(handle_id: u64) -> usize {
     spatial_reg().read().get(&handle_id).map(|h| h.count).unwrap_or(0)
@@ -307,102 +352,121 @@ pub unsafe extern "C" fn qupath_rasterize_polygons(
     for p in 0..n_polys {
         let off = offsets[p] as usize;
         let len = lens[p] as usize;
-        let n_v = len / 2;
-        if n_v < 2 || off + len > verts.len() {
+        if len < 4 || off.checked_add(len).map_or(true, |end| end > verts.len()) {
             continue;
         }
-        let col = colors[p];
-        let base_rgb = col & 0x00FFFFFF;
-        let stroke_col = if (col >> 24) == 0 { 0xFF000000 | base_rgb } else { col };
-        let fill_col = ((fill_alpha as u32) << 24) | base_rgb;
+        rasterize_polygon_verts(
+            out,
+            tw,
+            th,
+            origin_x,
+            origin_y,
+            inv_ds,
+            &verts[off..off + len],
+            colors[p],
+            do_fill,
+            do_stroke,
+            fill_alpha,
+            &mut xs_buf,
+            &mut ys_buf,
+            &mut nodes,
+        );
+    }
 
-        xs_buf.clear();
-        ys_buf.clear();
-        let mut min_x = f32::INFINITY;
-        let mut min_y = f32::INFINITY;
-        let mut max_x = f32::NEG_INFINITY;
-        let mut max_y = f32::NEG_INFINITY;
+    0
+}
 
-        for i in 0..n_v {
-            let x = (verts[off + i * 2] - origin_x) * inv_ds;
-            let y = (verts[off + i * 2 + 1] - origin_y) * inv_ds;
-            xs_buf.push(x);
-            ys_buf.push(y);
-            if x < min_x { min_x = x; }
-            if x > max_x { max_x = x; }
-            if y < min_y { min_y = y; }
-            if y > max_y { max_y = y; }
+#[derive(Clone, Copy)]
+struct ScanEdge {
+    y_min: f32,
+    y_max: f32,
+    x_at_ymin: f32,
+    dx_dy: f32,
+}
+
+#[inline(always)]
+fn sort_nodes_fast(nodes: &mut [f32]) {
+    let len = nodes.len();
+    if len <= 1 {
+        return;
+    }
+    if len == 2 {
+        if nodes[0] > nodes[1] {
+            nodes.swap(0, 1);
         }
-
-        if max_x < 0.0 || max_y < 0.0 || min_x >= tw as f32 || min_y >= th as f32 {
-            continue;
-        }
-
-        // Fast path for tiny polygons (< 2px wide/tall when zoomed out)
-        if (max_x - min_x) <= 2.0 && (max_y - min_y) <= 2.0 {
-            let x0 = (min_x.floor() as isize).clamp(0, tw as isize - 1) as usize;
-            let y0 = (min_y.floor() as isize).clamp(0, th as isize - 1) as usize;
-            let x1 = (max_x.ceil() as isize).clamp(0, tw as isize - 1) as usize;
-            let y1 = (max_y.ceil() as isize).clamp(0, th as isize - 1) as usize;
-            for yy in y0..=y1 {
-                let row = &mut out[yy * tw..(yy + 1) * tw];
-                for xx in x0..=x1 {
-                    row[xx] = stroke_col;
-                }
+        return;
+    }
+    if len <= 8 {
+        for i in 1..len {
+            let key = nodes[i];
+            let mut j = i;
+            while j > 0 && nodes[j - 1] > key {
+                nodes[j] = nodes[j - 1];
+                j -= 1;
             }
+            nodes[j] = key;
+        }
+        return;
+    }
+    nodes.sort_unstable_by(|a, b| a.total_cmp(b));
+}
+
+#[inline]
+fn fill_scanlines(
+    out: &mut [u32],
+    tw: usize,
+    y0: usize,
+    y1: usize,
+    edges: &[ScanEdge],
+    nodes: &mut Vec<f32>,
+    fill_col: u32,
+    fill_alpha: u8,
+) {
+    if edges.is_empty() {
+        return;
+    }
+    let sa = fill_alpha as u32;
+    let inv_sa = 255 - sa;
+    let src_rb_scaled = (fill_col & 0x00FF00FF) * sa + 0x00800080;
+    let src_ag_scaled = ((0x00FF0000 | ((fill_col >> 8) & 0x00FF)) * sa) + 0x00800080;
+
+    for yy in y0..=y1 {
+        let py = yy as f32 + 0.5;
+        nodes.clear();
+        for e in edges {
+            if e.y_min < py && e.y_max >= py {
+                nodes.push(e.x_at_ymin + (py - e.y_min) * e.dx_dy);
+            }
+        }
+        if nodes.len() < 2 {
             continue;
         }
-
-        if do_fill && n_v >= 3 {
-            let y0 = (min_y.floor() as isize).max(0) as usize;
-            let y1 = (max_y.ceil() as isize).min(th as isize - 1).max(0) as usize;
-            for yy in y0..=y1 {
-                let py = yy as f32 + 0.5;
-                nodes.clear();
-                let mut j = n_v - 1;
-                for i in 0..n_v {
-                    let yi = ys_buf[i];
-                    let yj = ys_buf[j];
-                    if (yi < py && yj >= py) || (yj < py && yi >= py) {
-                        let xi = xs_buf[i];
-                        let xj = xs_buf[j];
-                        nodes.push(xi + (py - yi) / (yj - yi) * (xj - xi));
-                    }
-                    j = i;
-                }
-                nodes.sort_unstable_by(|a, b| a.total_cmp(b));
-                let row = &mut out[yy * tw..(yy + 1) * tw];
-                for pair in nodes.chunks_exact(2) {
-                    let sx = (pair[0].ceil() as isize).max(0) as usize;
-                    let ex = (pair[1].floor() as isize).min(tw as isize - 1);
-                    if ex >= sx as isize {
-                        let ex = ex as usize;
-                        for xx in sx..=ex {
-                            row[xx] = alpha_blend_over(row[xx], fill_col);
+        sort_nodes_fast(nodes);
+        let row = &mut out[yy * tw..(yy + 1) * tw];
+        for pair in nodes.chunks_exact(2) {
+            let sx = (pair[0].ceil() as isize).max(0) as usize;
+            let ex = (pair[1].floor() as isize).min(tw as isize - 1);
+            if ex >= sx as isize {
+                let ex = ex as usize;
+                if fill_alpha == 255 {
+                    row[sx..=ex].fill(fill_col);
+                } else {
+                    for px in &mut row[sx..=ex] {
+                        let dst = *px;
+                        if dst == 0 {
+                            *px = fill_col;
+                        } else {
+                            let rb = src_rb_scaled + (dst & 0x00FF00FF) * inv_sa;
+                            let out_rb = ((rb + ((rb >> 8) & 0x00FF00FF)) >> 8) & 0x00FF00FF;
+                            let ag = src_ag_scaled + ((dst >> 8) & 0x00FF00FF) * inv_sa;
+                            let out_ag = (ag + ((ag >> 8) & 0x00FF00FF)) & 0xFF00FF00;
+                            *px = out_ag | out_rb;
                         }
                     }
                 }
             }
         }
-
-        if do_stroke {
-            for i in 0..n_v {
-                let j = if i + 1 < n_v { i + 1 } else { 0 };
-                draw_line_bresenham(
-                    out,
-                    tw,
-                    th,
-                    xs_buf[i].round() as i32,
-                    ys_buf[i].round() as i32,
-                    xs_buf[j].round() as i32,
-                    ys_buf[j].round() as i32,
-                    stroke_col,
-                );
-            }
-        }
     }
-
-    0
 }
 
 #[inline]
@@ -452,48 +516,95 @@ pub(crate) fn rasterize_polygon_verts(
         return;
     }
 
-    if (max_x - min_x) <= 2.0 && (max_y - min_y) <= 2.0 {
-        let x0 = (min_x.floor() as isize).clamp(0, tw as isize - 1) as usize;
-        let y0 = (min_y.floor() as isize).clamp(0, th as isize - 1) as usize;
-        let x1 = (max_x.ceil() as isize).clamp(0, tw as isize - 1) as usize;
-        let y1 = (max_y.ceil() as isize).clamp(0, th as isize - 1) as usize;
-        for yy in y0..=y1 {
-            let row = &mut out[yy * tw..(yy + 1) * tw];
-            for xx in x0..=x1 {
-                row[xx] = stroke_col;
+    // Fast small-box stamp for tiny polygons (<= 3.5px in tile space), regardless of downsample
+    if (max_x - min_x) <= 3.5 && (max_y - min_y) <= 3.5 {
+        let x0 = (min_x.floor() as isize).max(0) as usize;
+        let y0 = (min_y.floor() as isize).max(0) as usize;
+        let x1 = (max_x.floor() as isize).min(tw as isize - 1);
+        let y1 = (max_y.floor() as isize).min(th as isize - 1);
+        if x1 >= x0 as isize && y1 >= y0 as isize {
+            let x1 = x1 as usize;
+            let y1 = y1 as usize;
+            for yy in y0..=y1 {
+                let row = &mut out[yy * tw..(yy + 1) * tw];
+                let y_edge = yy == y0 || yy == y1;
+                for xx in x0..=x1 {
+                    if do_stroke && (y_edge || xx == x0 || xx == x1) {
+                        row[xx] = stroke_col;
+                    } else if do_fill {
+                        let dst = row[xx];
+                        row[xx] = if dst == 0 || fill_alpha == 255 {
+                            fill_col
+                        } else {
+                            alpha_blend_over(dst, fill_col)
+                        };
+                    }
+                }
             }
         }
         return;
     }
 
     if do_fill && n_v >= 3 {
-        let y0 = (min_y.floor() as isize).max(0) as usize;
-        let y1 = (max_y.ceil() as isize).min(th as isize - 1).max(0) as usize;
-        for yy in y0..=y1 {
-            let py = yy as f32 + 0.5;
-            nodes.clear();
-            let mut j = n_v - 1;
-            for i in 0..n_v {
-                let yi = ys_buf[i];
-                let yj = ys_buf[j];
-                if (yi < py && yj >= py) || (yj < py && yi >= py) {
-                    let xi = xs_buf[i];
-                    let xj = xs_buf[j];
-                    nodes.push(xi + (py - yi) / (yj - yi) * (xj - xi));
-                }
-                j = i;
-            }
-            nodes.sort_unstable_by(|a, b| a.total_cmp(b));
-            let row = &mut out[yy * tw..(yy + 1) * tw];
-            for pair in nodes.chunks_exact(2) {
-                let sx = (pair[0].ceil() as isize).max(0) as usize;
-                let ex = (pair[1].floor() as isize).min(tw as isize - 1);
-                if ex >= sx as isize {
-                    let ex = ex as usize;
-                    for xx in sx..=ex {
-                        row[xx] = alpha_blend_over(row[xx], fill_col);
+        let y0_i = (min_y.floor() as isize).max(0);
+        let y1_i = (max_y.ceil() as isize).min(th as isize - 1);
+        if y1_i >= y0_i {
+            let y0 = y0_i as usize;
+            let y1 = y1_i as usize;
+            let y_first = y0 as f32 + 0.5;
+            let y_last = y1 as f32 + 0.5;
+
+            if n_v <= 64 {
+                let mut stack_edges = [ScanEdge {
+                    y_min: 0.0,
+                    y_max: 0.0,
+                    x_at_ymin: 0.0,
+                    dx_dy: 0.0,
+                }; 64];
+                let mut e_count = 0usize;
+                let mut j = n_v - 1;
+                for i in 0..n_v {
+                    let yi = ys_buf[i];
+                    let yj = ys_buf[j];
+                    let (y_min, y_max, x0, x1) = if yi < yj {
+                        (yi, yj, xs_buf[i], xs_buf[j])
+                    } else {
+                        (yj, yi, xs_buf[j], xs_buf[i])
+                    };
+                    if y_min < y_max && y_max >= y_first && y_min <= y_last {
+                        stack_edges[e_count] = ScanEdge {
+                            y_min,
+                            y_max,
+                            x_at_ymin: x0,
+                            dx_dy: (x1 - x0) / (y_max - y_min),
+                        };
+                        e_count += 1;
                     }
+                    j = i;
                 }
+                fill_scanlines(out, tw, y0, y1, &stack_edges[..e_count], nodes, fill_col, fill_alpha);
+            } else {
+                let mut heap_edges = Vec::with_capacity(n_v);
+                let mut j = n_v - 1;
+                for i in 0..n_v {
+                    let yi = ys_buf[i];
+                    let yj = ys_buf[j];
+                    let (y_min, y_max, x0, x1) = if yi < yj {
+                        (yi, yj, xs_buf[i], xs_buf[j])
+                    } else {
+                        (yj, yi, xs_buf[j], xs_buf[i])
+                    };
+                    if y_min < y_max && y_max >= y_first && y_min <= y_last {
+                        heap_edges.push(ScanEdge {
+                            y_min,
+                            y_max,
+                            x_at_ymin: x0,
+                            dx_dy: (x1 - x0) / (y_max - y_min),
+                        });
+                    }
+                    j = i;
+                }
+                fill_scanlines(out, tw, y0, y1, &heap_edges, nodes, fill_col, fill_alpha);
             }
         }
     }
@@ -515,31 +626,25 @@ pub(crate) fn rasterize_polygon_verts(
     }
 }
 
-#[inline]
+#[inline(always)]
 pub(crate) fn alpha_blend_over(dst: u32, src: u32) -> u32 {
-    let sa = (src >> 24) & 0xFF;
+    let sa = src >> 24;
     if sa == 255 {
         return src;
     }
     if sa == 0 {
         return dst;
     }
-    let da = (dst >> 24) & 0xFF;
-    if da == 0 {
+    if dst == 0 || (dst >> 24) == 0 {
         return src;
     }
     let inv_sa = 255 - sa;
-    let sr = (src >> 16) & 0xFF;
-    let sg = (src >> 8) & 0xFF;
-    let sb = src & 0xFF;
-    let dr = (dst >> 16) & 0xFF;
-    let dg = (dst >> 8) & 0xFF;
-    let db = dst & 0xFF;
-    let out_a = sa + ((da * inv_sa) / 255);
-    let out_r = (sr * sa + dr * inv_sa) / 255;
-    let out_g = (sg * sa + dg * inv_sa) / 255;
-    let out_b = (sb * sa + db * inv_sa) / 255;
-    (out_a.min(255) << 24) | (out_r.min(255) << 16) | (out_g.min(255) << 8) | out_b.min(255)
+    // Exact division by 255 via SWAR: ((v + 128) + ((v + 128) >> 8)) >> 8 == round(v / 255) for all v in 0..=65025
+    let rb = (src & 0x00FF00FF) * sa + (dst & 0x00FF00FF) * inv_sa + 0x00800080;
+    let out_rb = ((rb + ((rb >> 8) & 0x00FF00FF)) >> 8) & 0x00FF00FF;
+    let ag = (0x00FF0000 | ((src >> 8) & 0x00FF)) * sa + ((dst >> 8) & 0x00FF00FF) * inv_sa + 0x00800080;
+    let out_ag = (ag + ((ag >> 8) & 0x00FF00FF)) & 0xFF00FF00;
+    out_ag | out_rb
 }
 
 #[inline]
@@ -576,5 +681,104 @@ fn draw_line_bresenham(
             err += dx;
             y0 += sy;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spatial_has_any_matches_filters_and_missing_handle() {
+        assert_eq!(qupath_spatial_has_any(0, 0.0, 0.0, 10.0, 10.0, 0, 0, 0), -1);
+        assert_eq!(qupath_spatial_has_any(999_999_999, 0.0, 0.0, 10.0, 10.0, 0, 0, 0), -1);
+
+        let ids: [u32; 2] = [10, 20];
+        let kinds: [u8; 2] = [3, 1]; // cell=3, annotation=1
+        let zs: [i32; 2] = [0, 2];
+        let ts: [i32; 2] = [0, 1];
+        let bounds: [f32; 8] = [
+            10.0, 10.0, 20.0, 20.0,
+            100.0, 100.0, 120.0, 120.0,
+        ];
+        let h = unsafe {
+            qupath_spatial_build(
+                2,
+                ids.as_ptr(),
+                kinds.as_ptr(),
+                zs.as_ptr(),
+                ts.as_ptr(),
+                bounds.as_ptr(),
+            )
+        };
+        assert!(h > 0);
+        let hi = h as i64;
+
+        // Hit cell on (0, 0)
+        assert_eq!(qupath_spatial_has_any(hi, 15.0, 15.0, 25.0, 25.0, 0, 0, 1 << 3), 1);
+        // Miss wrong kind
+        assert_eq!(qupath_spatial_has_any(hi, 15.0, 15.0, 25.0, 25.0, 0, 0, 1 << 1), 0);
+        // Miss wrong z/t
+        assert_eq!(qupath_spatial_has_any(hi, 15.0, 15.0, 25.0, 25.0, 1, 0, 0), 0);
+        assert_eq!(qupath_spatial_has_any(hi, 15.0, 15.0, 25.0, 25.0, 0, 1, 0), 0);
+        // Wildcard z/t (-1)
+        assert_eq!(qupath_spatial_has_any(hi, 105.0, 105.0, 110.0, 110.0, -1, -1, 1 << 1), 1);
+        // Empty region
+        assert_eq!(qupath_spatial_has_any(hi, 50.0, 50.0, 60.0, 60.0, -1, -1, 0), 0);
+
+        qupath_spatial_free(h);
+        assert_eq!(qupath_spatial_has_any(hi, 15.0, 15.0, 25.0, 25.0, 0, 0, 0), -1);
+    }
+
+    #[test]
+    fn alpha_blend_over_swar_is_exact() {
+        assert_eq!(alpha_blend_over(0, 0x60112233), 0x60112233);
+        assert_eq!(alpha_blend_over(0xFF445566, 0x00112233), 0xFF445566);
+        assert_eq!(alpha_blend_over(0xFF445566, 0xFF112233), 0xFF112233);
+
+        for sa in [1u32, 64, 96, 127, 128, 200, 254] {
+            let inv = 255 - sa;
+            for (da, dr, dg, db) in [(96u32, 10u32, 128u32, 255u32), (255, 255, 0, 173)] {
+                let dst = (da << 24) | (dr << 16) | (dg << 8) | db;
+                let (sr, sg, sb) = (210u32, 45u32, 99u32);
+                let src = (sa << 24) | (sr << 16) | (sg << 8) | sb;
+                let got = alpha_blend_over(dst, src);
+                let exp_a = sa + ((da * inv + 128) * 257 >> 16);
+                let exp_r = (sr * sa + dr * inv + 128) * 257 >> 16;
+                let exp_g = (sg * sa + dg * inv + 128) * 257 >> 16;
+                let exp_b = (sb * sa + db * inv + 128) * 257 >> 16;
+                let exp = (exp_a << 24) | (exp_r << 16) | (exp_g << 8) | exp_b;
+                assert_eq!(got, exp, "mismatch for sa={sa}, da={da}");
+            }
+        }
+    }
+
+    #[test]
+    fn rasterize_polygon_scanline_and_small_box() {
+        let mut buf = vec![0u32; 32 * 32];
+        let mut xs = Vec::new();
+        let mut ys = Vec::new();
+        let mut nodes = Vec::new();
+
+        // Larger square [4..20, 4..20] -> scanline fill + stroke
+        let sq = [4.0f32, 4.0, 20.0, 4.0, 20.0, 20.0, 4.0, 20.0];
+        rasterize_polygon_verts(
+            &mut buf, 32, 32, 0.0, 0.0, 1.0,
+            &sq, 0xFF00FF00, true, true, 96,
+            &mut xs, &mut ys, &mut nodes,
+        );
+        assert_eq!(buf[12 * 32 + 12], 0x6000FF00);
+        assert_eq!(buf[4 * 32 + 12], 0xFF00FF00);
+        assert_eq!(buf[0], 0);
+
+        // Small box [26..29, 26..29] (3px <= 3.5px) -> fast small-box stamp
+        let tiny = [26.0f32, 26.0, 29.0, 26.0, 29.0, 29.0, 26.0, 29.0];
+        rasterize_polygon_verts(
+            &mut buf, 32, 32, 0.0, 0.0, 1.0,
+            &tiny, 0xFFFF0000, true, true, 96,
+            &mut xs, &mut ys, &mut nodes,
+        );
+        assert_eq!(buf[26 * 32 + 26], 0xFFFF0000);
+        assert_eq!(buf[27 * 32 + 27], 0x60FF0000);
     }
 }
