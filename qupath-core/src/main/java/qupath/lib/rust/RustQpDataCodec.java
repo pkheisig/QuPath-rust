@@ -100,12 +100,14 @@ public final class RustQpDataCodec {
         return t;
     });
 
-    private static final ExecutorService RTREE_WARM_POOL = Executors.newSingleThreadExecutor(r -> {
-        Thread t = new Thread(r, "qupath-qprust-rtree-warm");
-        t.setDaemon(true);
-        t.setPriority(Thread.NORM_PRIORITY);
-        return t;
-    });
+    private static final int RTREE_WARM_THREADS = 2;
+    private static final Object RTREE_WARM_LOCK = new Object();
+    private static final java.util.ArrayDeque<WarmRtreeTask> RTREE_WARM_DEQUE = new java.util.ArrayDeque<>();
+    private static final Map<Long, WarmRtreeTask> RTREE_WARM_QUEUED = new HashMap<>();
+    private static final java.util.Set<Long> RTREE_WARM_ACTIVE = new java.util.HashSet<>();
+    private static boolean rtreeWarmWorkersStarted = false;
+
+    private record WarmRtreeTask(long handle, java.lang.ref.WeakReference<StoreSession> ref) {}
 
     private static final int MAX_PENDING_ASYNC_WRITES = 2;
     private static final double ASYNC_WRITE_HEAP_LIMIT_RATIO = 0.70;
@@ -114,18 +116,117 @@ public final class RustQpDataCodec {
     private static final java.util.ArrayDeque<PendingAsyncWrite> PENDING_WRITES = new java.util.ArrayDeque<>(MAX_PENDING_ASYNC_WRITES + 1);
     private static boolean writerDrainActive = false;
 
-    private static void scheduleWarmRtree(StoreSession session) {
-        java.lang.ref.WeakReference<StoreSession> ref = new java.lang.ref.WeakReference<>(session);
-        RTREE_WARM_POOL.execute(() -> {
-            StoreSession s = ref.get();
-            if (s == null)
-                return;
-            try {
-                RustCore.storeWarmRtree(s.handle);
-            } finally {
-                java.lang.ref.Reference.reachabilityFence(s);
+    private static void ensureRtreeWarmWorkersLocked() {
+        if (rtreeWarmWorkersStarted)
+            return;
+        rtreeWarmWorkersStarted = true;
+        for (int i = 1; i <= RTREE_WARM_THREADS; i++) {
+            Thread t = new Thread(RustQpDataCodec::runRtreeWarmWorkerLoop, "qupath-qprust-rtree-warm-" + i);
+            t.setDaemon(true);
+            t.setPriority(Thread.NORM_PRIORITY);
+            t.start();
+        }
+    }
+
+    private static void runRtreeWarmWorkerLoop() {
+        while (true) {
+            WarmRtreeTask task;
+            synchronized (RTREE_WARM_LOCK) {
+                while (RTREE_WARM_DEQUE.isEmpty()) {
+                    try {
+                        RTREE_WARM_LOCK.wait();
+                    } catch (InterruptedException ignored) {
+                        Thread.currentThread().interrupt();
+                        return;
+                    }
+                }
+                task = RTREE_WARM_DEQUE.removeFirst();
+                RTREE_WARM_QUEUED.remove(task.handle());
+                if (!RTREE_WARM_ACTIVE.add(task.handle())) {
+                    continue;
+                }
             }
-        });
+            try {
+                StoreSession s = task.ref().get();
+                if (s != null) {
+                    try {
+                        if (RustCore.storeIsRtreeReadyStatus(s.handle) <= 0) {
+                            RustCore.storeWarmRtree(s.handle);
+                        }
+                    } finally {
+                        Reference.reachabilityFence(s);
+                    }
+                }
+            } catch (Throwable t) {
+                logger.debug("Async R*-tree warm failed for handle {}: {}", task.handle(), t.toString());
+            } finally {
+                synchronized (RTREE_WARM_LOCK) {
+                    RTREE_WARM_ACTIVE.remove(task.handle());
+                }
+            }
+        }
+    }
+
+    /**
+     * Asynchronously warm the native 16-shard R*-tree for {@code session}.
+     * When {@code highPriority} is {@code true}, pushes to the front (LIFO) of the warming deque so
+     * rapid slide stepping A-&gt;B-&gt;C-&gt;D warms D immediately instead of queuing behind A, B, C.
+     */
+    public static void warmRtreeAsync(StoreSession session, boolean highPriority) {
+        if (!RustCore.isAvailable() || session == null || session.handle == 0L)
+            return;
+        if (RustCore.storeIsRtreeReadyStatus(session.handle) > 0)
+            return;
+        long handle = session.handle;
+        synchronized (RTREE_WARM_LOCK) {
+            if (RTREE_WARM_ACTIVE.contains(handle))
+                return;
+            WarmRtreeTask existing = RTREE_WARM_QUEUED.get(handle);
+            if (existing != null) {
+                if (highPriority) {
+                    RTREE_WARM_DEQUE.remove(existing);
+                    RTREE_WARM_DEQUE.addFirst(existing);
+                    RTREE_WARM_LOCK.notify();
+                }
+                return;
+            }
+            WarmRtreeTask task = new WarmRtreeTask(handle, new java.lang.ref.WeakReference<>(session));
+            RTREE_WARM_QUEUED.put(handle, task);
+            if (highPriority) {
+                RTREE_WARM_DEQUE.addFirst(task);
+            } else {
+                RTREE_WARM_DEQUE.addLast(task);
+            }
+            ensureRtreeWarmWorkersLocked();
+            RTREE_WARM_LOCK.notify();
+        }
+    }
+
+    /**
+     * Asynchronously warm the native R*-tree for {@code session} at high (LIFO) priority.
+     */
+    public static void warmRtreeAsync(StoreSession session) {
+        warmRtreeAsync(session, true);
+    }
+
+    /**
+     * Asynchronously warm the native R*-tree for a lazy hierarchy backing.
+     */
+    public static void warmRtreeAsync(RustLazyHierarchyBacking backing, boolean highPriority) {
+        if (backing == null || backing.isMaterialized())
+            return;
+        warmRtreeAsync(backing.session, highPriority);
+    }
+
+    /**
+     * Asynchronously warm the native R*-tree for a lazy hierarchy backing at high (LIFO) priority.
+     */
+    public static void warmRtreeAsync(RustLazyHierarchyBacking backing) {
+        warmRtreeAsync(backing, true);
+    }
+
+    private static void scheduleWarmRtree(StoreSession session) {
+        warmRtreeAsync(session, true);
     }
 
     // Kind constants matching src/qpdata.rs

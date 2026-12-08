@@ -190,6 +190,14 @@ public class PathHierarchyImageServer extends AbstractTileableImageServer implem
 	 */
 	@Override
 	public boolean isEmptyRegion(RegionRequest request) {
+		var lazy = hierarchy.getLazyRustBacking();
+		if (lazy != null && !lazy.isMaterialized()
+				&& javafx.application.Platform.isFxApplicationThread()
+				&& !lazy.isRtreeReady()) {
+			RustQpDataCodec.warmRtreeAsync(lazy, true);
+			// Never block FX waiting for R*-tree build; allow async tile workers to render once ready
+			return false;
+		}
 		// We have detections in the region
 		if (hierarchy.hasObjectsForRegion(PathDetectionObject.class, request))
 			return false;
@@ -647,16 +655,21 @@ public class PathHierarchyImageServer extends AbstractTileableImageServer implem
 			RustLazyHierarchyBacking lazy, ImageRegion region, int maxObjects, OverlayOptions options) {
 		if (lazy == null || lazy.isMaterialized() || region == null)
 			return null;
+		if (javafx.application.Platform.isFxApplicationThread() && !lazy.isRtreeReady()) {
+			RustQpDataCodec.warmRtreeAsync(lazy, true);
+			return null;
+		}
 		long handle = lazy.getStoreHandle();
 		if (handle == 0L)
 			return null;
 		try {
-			int[] hits = RustCore.storeQuery(
+			int[] hits = RustCore.storeQueryCapped(
 					handle,
 					(float) region.getMinX(), (float) region.getMinY(),
 					(float) region.getMaxX(), (float) region.getMaxY(),
 					region.getZ(), region.getT(),
-					LAZY_DET_KIND_MASK);
+					LAZY_DET_KIND_MASK,
+					maxObjects);
 			if (hits == null)
 				return null;
 			if (hits.length == 0)

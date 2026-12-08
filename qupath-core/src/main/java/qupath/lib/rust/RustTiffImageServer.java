@@ -350,15 +350,17 @@ public class RustTiffImageServer extends AbstractTileableImageServer {
     }
 
     /**
-     * Lightweight O(1) check whether the overview for {@code (z, t)} is already resident in memory
-     * (either in Rust off-heap overview RAM or the Java overview cache).
+     * Lightweight O(1) check whether the overview for {@code (z, t)} is currently resident in Rust's
+     * off-heap {@code OVERVIEW_RAM} cache. Never touches disk or SMB.
+     * Queries Rust directly so evicted overviews never trigger synchronous FX-thread re-decompression.
      */
     public boolean hasCachedOverview(int z, int t) {
-        if (WARMED_OVERVIEWS.containsKey(warmedKey(z, t))) {
-            return true;
+        int status = RustCore.tiffIsOverviewInRamStatus(handle, z, t);
+        if (status >= 0) {
+            return status > 0;
         }
-        int lastLvl = nResolutions() - 1;
-        return overviewCache.containsKey(lastLvl + ":" + z + ":" + t);
+        // Fallback only when running against an older dylib without qupath_tiff_is_overview_in_ram
+        return WARMED_OVERVIEWS.containsKey(warmedKey(z, t));
     }
 
     /**
@@ -395,6 +397,32 @@ public class RustTiffImageServer extends AbstractTileableImageServer {
             return out;
         }
         return null;
+    }
+
+    /**
+     * Non-blocking zero-copy direct composite of a pyramid level region {@code (level, x, y, w, h, z, t)}
+     * strictly from Rust's off-heap {@code TILE_RAM} cache into an RGB {@link BufferedImage}.
+     * <p>
+     * Returns {@code null} immediately on any cache miss ({@code -5}) without touching disk, SMB, or decoding.
+     */
+    public BufferedImage compositeTileDirectCached(
+            int level, int x, int y, int w, int h, int z, int t,
+            int[] chIndices, float[] mins, float[] maxs, int[] colors,
+            boolean invert, float gamma, int dstW, int dstH,
+            BufferedImage reuse) {
+        if (!RustCore.isTiffCompositeTileCachedAvailable() || w <= 0 || h <= 0 || dstW <= 0 || dstH <= 0)
+            return null;
+        if (level < 0 || level >= nResolutions())
+            return null;
+        BufferedImage out = (reuse != null && reuse.getType() == BufferedImage.TYPE_INT_RGB
+                && reuse.getWidth() == dstW && reuse.getHeight() == dstH)
+                ? reuse
+                : new BufferedImage(dstW, dstH, BufferedImage.TYPE_INT_RGB);
+        int[] dstPixels = ((DataBufferInt) out.getRaster().getDataBuffer()).getData();
+        boolean ok = RustCore.tiffCompositeTileCached(
+                handle, level, x, y, w, h, z, t,
+                chIndices, mins, maxs, colors, invert, gamma, dstW, dstH, dstPixels);
+        return ok ? out : null;
     }
 
     /**

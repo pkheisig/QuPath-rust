@@ -66,7 +66,8 @@ public final class RustSlideCache {
     private static final int MAX_PROJECT_PRELOAD = Integer.getInteger(
             "qupath.rust.maxProjectPreload",
             MAX_HEAP_MB <= 4200L ? 8 : (MAX_HEAP_MB <= 8400L ? 24 : 64));
-    private static final long USER_IDLE_YIELD_MS = 2000L;
+    private static final long PREFETCH_IDLE_YIELD_MS = 1500L;
+    private static final long PROJECT_PRELOAD_IDLE_YIELD_MS = 3000L;
     private static final long LOW_RAM_TRANSCODE_MAX_BYTES = 512L * 1024L * 1024L;
     public static final long MAX_OVERVIEW_PIXELS = 16_000_000L;
 
@@ -84,9 +85,6 @@ public final class RustSlideCache {
     }
 
     private static int computeMaxHeavyEntries() {
-        if (MAX_HEAP_MB >= 24L * 1024L) {
-            return 16;
-        }
         if (MAX_HEAP_MB >= 12L * 1024L) {
             return 8;
         }
@@ -106,16 +104,12 @@ public final class RustSlideCache {
 
     private static final AtomicInteger THREAD_ID = new AtomicInteger(1);
 
-    private static final ExecutorService PREFETCH_POOL = Executors.newFixedThreadPool(
-            MAX_HEAP_MB <= 4200L
-                    ? 1
-                    : Math.max(1, Math.min(2, Runtime.getRuntime().availableProcessors() / 4)),
-            r -> {
-                Thread t = new Thread(r, "qupath-slide-prefetch-" + THREAD_ID.getAndIncrement());
-                t.setDaemon(true);
-                t.setPriority(Thread.NORM_PRIORITY - 1);
-                return t;
-            });
+    private static final ExecutorService PREFETCH_POOL = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "qupath-slide-prefetch-" + THREAD_ID.getAndIncrement());
+        t.setDaemon(true);
+        t.setPriority(Thread.NORM_PRIORITY - 1);
+        return t;
+    });
 
     private static final ExecutorService PROJECT_PRELOAD_POOL = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "qupath-project-preload");
@@ -127,9 +121,11 @@ public final class RustSlideCache {
     private static volatile long lastUserInteractionNanos = 0L;
     private static final AtomicLong PROJECT_EPOCH = new AtomicLong(0L);
     private static final AtomicInteger FOREGROUND_ACTIVE_LOADS = new AtomicInteger(0);
+    private static final AtomicInteger FOREGROUND_IO_ACTIVE = new AtomicInteger(0);
     private static final AtomicInteger PREFETCH_ACTIVE = new AtomicInteger(0);
     private static final AtomicLong PREFETCH_GEN = new AtomicLong(0L);
     private static final Object FOREGROUND_IDLE_LOCK = new Object();
+    private static boolean lastRustForegroundBusy = false;
     private static final Set<String> WARMED_COLD_OVERVIEWS = ConcurrentHashMap.newKeySet();
 
     private static final class CachedSlide {
@@ -176,6 +172,19 @@ public final class RustSlideCache {
         lastUserInteractionNanos = System.nanoTime();
     }
 
+    private static void syncForegroundBusyState(boolean wakeIfIdle) {
+        synchronized (FOREGROUND_IDLE_LOCK) {
+            boolean busy = (FOREGROUND_ACTIVE_LOADS.get() + FOREGROUND_IO_ACTIVE.get()) > 0;
+            if (busy != lastRustForegroundBusy) {
+                lastRustForegroundBusy = busy;
+                RustCore.setForegroundBusy(busy);
+            }
+            if (!busy && wakeIfIdle) {
+                FOREGROUND_IDLE_LOCK.notifyAll();
+            }
+        }
+    }
+
     /**
      * Mark that a foreground slide open is actively using SMB/disk bandwidth.
      * All background preloading and neighbor prefetching pauses immediately until balanced by {@link #endForegroundLoad()}.
@@ -183,18 +192,33 @@ public final class RustSlideCache {
     public static void beginForegroundLoad() {
         FOREGROUND_ACTIVE_LOADS.incrementAndGet();
         noteUserInteraction();
+        syncForegroundBusyState(false);
     }
 
     /**
      * Mark completion of a foreground slide open and wake paused background workers once all foreground loads finish.
      */
     public static void endForegroundLoad() {
-        int remaining = FOREGROUND_ACTIVE_LOADS.updateAndGet(v -> Math.max(0, v - 1));
-        if (remaining == 0) {
-            synchronized (FOREGROUND_IDLE_LOCK) {
-                FOREGROUND_IDLE_LOCK.notifyAll();
-            }
-        }
+        FOREGROUND_ACTIVE_LOADS.updateAndGet(v -> Math.max(0, v - 1));
+        syncForegroundBusyState(true);
+    }
+
+    /**
+     * Mark that an interactive foreground tile read (pan/zoom) is actively using SMB/disk bandwidth.
+     * Background prefetch/preload and Rust background I/O yield until balanced by {@link #endForegroundIo()}.
+     */
+    public static void beginForegroundIo() {
+        FOREGROUND_IO_ACTIVE.incrementAndGet();
+        noteUserInteraction();
+        syncForegroundBusyState(false);
+    }
+
+    /**
+     * Mark completion of an interactive foreground tile read.
+     */
+    public static void endForegroundIo() {
+        FOREGROUND_IO_ACTIVE.updateAndGet(v -> Math.max(0, v - 1));
+        syncForegroundBusyState(true);
     }
 
     /**
@@ -202,6 +226,28 @@ public final class RustSlideCache {
      */
     public static boolean isForegroundLoadActive() {
         return FOREGROUND_ACTIVE_LOADS.get() > 0;
+    }
+
+    /**
+     * Returns {@code true} while any foreground slide open OR interactive tile I/O read is actively executing.
+     */
+    public static boolean isForegroundBusy() {
+        return FOREGROUND_ACTIVE_LOADS.get() > 0 || FOREGROUND_IO_ACTIVE.get() > 0;
+    }
+
+    /**
+     * Asynchronously warm the Rust R*-tree spatial index for a lazy-backed {@link ImageData}.
+     */
+    public static void warmLazyRtreeAsync(ImageData<?> data, boolean highPriority) {
+        if (!RustCore.isAvailable() || data == null)
+            return;
+        var hierarchy = data.getHierarchy();
+        if (hierarchy == null)
+            return;
+        var lazy = hierarchy.getLazyRustBacking();
+        if (lazy != null && !lazy.isMaterialized()) {
+            RustQpDataCodec.warmRtreeAsync(lazy, highPriority);
+        }
     }
 
     /**
@@ -239,9 +285,13 @@ public final class RustSlideCache {
         return h != null && h.getLazyRustBacking() != null;
     }
 
-    private static String entryKey(ProjectImageEntry<BufferedImage> entry) {
+    static String entryKey(ProjectImageEntry<BufferedImage> entry) {
         Path p = entry.getEntryPath();
         return p != null ? p.toAbsolutePath().toString() : ("id:" + entry.getID());
+    }
+
+    static long currentEpoch() {
+        return PROJECT_EPOCH.get();
     }
 
     private static long[] fileStamp(ProjectImageEntry<BufferedImage> entry) {
@@ -391,6 +441,8 @@ public final class RustSlideCache {
         try {
             ImageData<BufferedImage> loaded = entry.readImageData();
             if (loaded != null) {
+                // Always schedule R*-tree warming upon load so an unwarmed slide never sits in LRU even if superseded
+                warmLazyRtreeAsync(loaded, true);
                 CachedSlide cs = new CachedSlide(loaded, stamp[0], stamp[1], isLazyRustBacked(loaded), myEpoch);
                 if (PROJECT_EPOCH.get() == myEpoch) {
                     putInLru(key, cs);
@@ -407,6 +459,9 @@ public final class RustSlideCache {
             myFuture.complete(null);
             throw t;
         } finally {
+            if (!myFuture.isDone()) {
+                myFuture.complete(null);
+            }
             IN_FLIGHT.remove(key, myFuture);
         }
     }
@@ -524,10 +579,10 @@ public final class RustSlideCache {
 
     private static boolean waitWhileForegroundBusy(long expectedEpoch) {
         while (PROJECT_EPOCH.get() == expectedEpoch) {
-            if (FOREGROUND_ACTIVE_LOADS.get() <= 0)
+            if (!isForegroundBusy())
                 return true;
             synchronized (FOREGROUND_IDLE_LOCK) {
-                if (FOREGROUND_ACTIVE_LOADS.get() <= 0 || PROJECT_EPOCH.get() != expectedEpoch)
+                if (!isForegroundBusy() || PROJECT_EPOCH.get() != expectedEpoch)
                     return PROJECT_EPOCH.get() == expectedEpoch;
                 try {
                     FOREGROUND_IDLE_LOCK.wait(100L);
@@ -542,21 +597,41 @@ public final class RustSlideCache {
 
     private static boolean waitWhileForegroundBusyForPrefetch(long expectedEpoch, long expectedGen) {
         while (PROJECT_EPOCH.get() == expectedEpoch && PREFETCH_GEN.get() == expectedGen) {
-            if (FOREGROUND_ACTIVE_LOADS.get() <= 0)
-                return true;
-            synchronized (FOREGROUND_IDLE_LOCK) {
-                if (FOREGROUND_ACTIVE_LOADS.get() <= 0
-                        || PROJECT_EPOCH.get() != expectedEpoch
-                        || PREFETCH_GEN.get() != expectedGen) {
-                    return PROJECT_EPOCH.get() == expectedEpoch && PREFETCH_GEN.get() == expectedGen;
+            if (isForegroundBusy()) {
+                synchronized (FOREGROUND_IDLE_LOCK) {
+                    if (isForegroundBusy()
+                            && PROJECT_EPOCH.get() == expectedEpoch
+                            && PREFETCH_GEN.get() == expectedGen) {
+                        try {
+                            FOREGROUND_IDLE_LOCK.wait(100L);
+                        } catch (InterruptedException ignored) {
+                            Thread.currentThread().interrupt();
+                            return false;
+                        }
+                    }
                 }
-                try {
-                    FOREGROUND_IDLE_LOCK.wait(100L);
-                } catch (InterruptedException ignored) {
-                    Thread.currentThread().interrupt();
-                    return false;
+                continue;
+            }
+            long last = lastUserInteractionNanos;
+            if (last != 0L) {
+                long sinceUserMs = (System.nanoTime() - last) / 1_000_000L;
+                if (sinceUserMs < PREFETCH_IDLE_YIELD_MS) {
+                    long waitMs = Math.min(200L, PREFETCH_IDLE_YIELD_MS - sinceUserMs);
+                    synchronized (FOREGROUND_IDLE_LOCK) {
+                        if (PROJECT_EPOCH.get() != expectedEpoch || PREFETCH_GEN.get() != expectedGen)
+                            return false;
+                        try {
+                            FOREGROUND_IDLE_LOCK.wait(Math.max(10L, waitMs));
+                        } catch (InterruptedException ignored) {
+                            Thread.currentThread().interrupt();
+                            return false;
+                        }
+                    }
+                    continue;
                 }
             }
+            if (!isForegroundBusy())
+                return true;
         }
         return false;
     }
@@ -580,17 +655,17 @@ public final class RustSlideCache {
             }
             long last = lastUserInteractionNanos;
             if (last == 0L) {
-                if (FOREGROUND_ACTIVE_LOADS.get() <= 0 && PREFETCH_ACTIVE.get() <= 0)
+                if (!isForegroundBusy() && PREFETCH_ACTIVE.get() <= 0)
                     return true;
                 continue;
             }
             long sinceUserMs = (System.nanoTime() - last) / 1_000_000L;
-            if (sinceUserMs >= USER_IDLE_YIELD_MS) {
-                if (FOREGROUND_ACTIVE_LOADS.get() <= 0 && PREFETCH_ACTIVE.get() <= 0)
+            if (sinceUserMs >= PROJECT_PRELOAD_IDLE_YIELD_MS) {
+                if (!isForegroundBusy() && PREFETCH_ACTIVE.get() <= 0)
                     return true;
                 continue;
             }
-            long sleepMs = Math.min(200L, USER_IDLE_YIELD_MS - sinceUserMs);
+            long sleepMs = Math.min(200L, PROJECT_PRELOAD_IDLE_YIELD_MS - sinceUserMs);
             try {
                 Thread.sleep(Math.max(10L, sleepMs));
             } catch (InterruptedException ignored) {
@@ -719,8 +794,13 @@ public final class RustSlideCache {
 
     /**
      * Load a warm-sidecar slide into LRU while registering it in {@code IN_FLIGHT} ONLY for the duration of active execution.
+     * <p>
+     * INVARIANT (prevents AB-BA deadlock with {@link #getOrLoad(ProjectImageEntry)}):
+     * Any wait on foreground-busy state MUST happen strictly BEFORE publishing {@code myFuture} to {@code IN_FLIGHT}.
+     * Once published in {@code IN_FLIGHT}, this method runs straight to completion without blocking on
+     * {@code FOREGROUND_ACTIVE_LOADS} or {@code FOREGROUND_IO_ACTIVE}.
      */
-    private static boolean loadActiveSlide(
+    static boolean loadActiveSlide(
             ProjectImageEntry<BufferedImage> entry,
             String key,
             long[] stamp,
@@ -737,7 +817,7 @@ public final class RustSlideCache {
         }
 
         try {
-            if (!waitWhileForegroundBusy(myEpoch)) {
+            if (PROJECT_EPOCH.get() != myEpoch) {
                 myFuture.complete(null);
                 return false;
             }
@@ -792,6 +872,9 @@ public final class RustSlideCache {
             logger.warn("Background slide load failed for {}: {}", entry.getImageName(), t.toString());
             return false;
         } finally {
+            if (!myFuture.isDone()) {
+                myFuture.complete(null);
+            }
             IN_FLIGHT.remove(key, myFuture);
         }
     }

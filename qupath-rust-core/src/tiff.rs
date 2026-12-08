@@ -209,12 +209,19 @@ impl TiffFileReader {
 }
 
 #[cfg(windows)]
-const WIN_HANDLE_POOL_MAX: usize = 8;
+const WIN_HANDLE_POOL_MAX: usize = 4;
+
+#[cfg(windows)]
+const WIN_ACTIVE_HANDLE_POOL_LIMIT: usize = 12;
+
+#[cfg(windows)]
+static WIN_HANDLE_USE_TICK: AtomicU64 = AtomicU64::new(1);
 
 #[cfg(windows)]
 struct TiffFileReader {
     file_path: PathBuf,
     pool: Mutex<Vec<File>>,
+    last_used: AtomicU64,
 }
 
 #[cfg(windows)]
@@ -227,10 +234,17 @@ struct PooledFileGuard<'a> {
 impl Drop for PooledFileGuard<'_> {
     fn drop(&mut self) {
         if let Some(f) = self.file.take() {
-            let mut guard = self.pool.lock();
-            if guard.len() < WIN_HANDLE_POOL_MAX {
-                guard.push(f);
+            let mut overflow = None;
+            {
+                let mut guard = self.pool.lock();
+                if guard.len() < WIN_HANDLE_POOL_MAX {
+                    guard.push(f);
+                } else {
+                    overflow = Some(f);
+                }
             }
+            // Close overflow SMB handle outside pool lock
+            drop(overflow);
         }
     }
 }
@@ -240,13 +254,35 @@ impl TiffFileReader {
     fn new(initial_file: File, os_path: PathBuf) -> Self {
         let mut handles = Vec::with_capacity(WIN_HANDLE_POOL_MAX);
         handles.push(initial_file);
+        let tick = WIN_HANDLE_USE_TICK.fetch_add(1, Ordering::Relaxed);
         Self {
             file_path: os_path,
             pool: Mutex::new(handles),
+            last_used: AtomicU64::new(tick),
         }
     }
 
+    fn touch(&self) {
+        let tick = WIN_HANDLE_USE_TICK.fetch_add(1, Ordering::Relaxed);
+        self.last_used.store(tick, Ordering::Relaxed);
+    }
+
+    fn last_used_tick(&self) -> u64 {
+        self.last_used.load(Ordering::Relaxed)
+    }
+
+    fn drain_pool(&self) {
+        let mut drained = Vec::new();
+        {
+            let mut guard = self.pool.lock();
+            std::mem::swap(&mut *guard, &mut drained);
+        }
+        // Close SMB handles outside the lock
+        drop(drained);
+    }
+
     fn lease(&self) -> std::io::Result<PooledFileGuard<'_>> {
+        self.touch();
         let existing = self.pool.lock().pop();
         let file = match existing {
             Some(f) => f,
@@ -1439,6 +1475,23 @@ impl TiffHandle {
         channels: &[u32],
         out: &mut [u8],
     ) -> Result<(), String> {
+        self.read_level_region_inner(level, x, y, w, h, z, t, channels, out, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn read_level_region_inner(
+        &self,
+        level: usize,
+        x: u32,
+        y: u32,
+        w: u32,
+        h: u32,
+        z: u32,
+        t: u32,
+        channels: &[u32],
+        out: &mut [u8],
+        background: bool,
+    ) -> Result<(), String> {
         let lvl = self
             .levels
             .get(level)
@@ -1461,7 +1514,7 @@ impl TiffHandle {
             let p_idx = self.plane_index(z, 0, t);
             let ifd = &lvl.planes[p_idx];
             let spp = ifd.samples_per_pixel as usize;
-            let raw = self.read_single_ifd_region_decoupled(ifd, x, y, w, h, spp)?;
+            let raw = self.read_single_ifd_region_decoupled_inner(ifd, x, y, w, h, spp, background)?;
             let npix = (w as usize) * (h as usize);
             if ifd.planar_config == 1 {
                 let ch_planes: Vec<(usize, &mut [u8])> = channels
@@ -1471,20 +1524,38 @@ impl TiffHandle {
                     .collect();
                 ch_planes.into_par_iter().for_each(|(ch, dst)| {
                     if bps == 4 {
-                        let raw_u32: &[u32] = bytemuck::cast_slice(&raw);
-                        let dst_u32: &mut [u32] = bytemuck::cast_slice_mut(dst);
-                        let mut src_i = ch;
-                        for d in dst_u32.iter_mut() {
-                            *d = raw_u32[src_i];
-                            src_i += spp;
+                        if let (Ok(raw_u32), Ok(dst_u32)) = (
+                            bytemuck::try_cast_slice::<u8, u32>(&raw),
+                            bytemuck::try_cast_slice_mut::<u8, u32>(dst),
+                        ) {
+                            let mut src_i = ch;
+                            for d in dst_u32.iter_mut() {
+                                *d = raw_u32[src_i];
+                                src_i += spp;
+                            }
+                        } else {
+                            for i in 0..npix {
+                                let s0 = (i * spp + ch) * 4;
+                                let d0 = i * 4;
+                                dst[d0..d0 + 4].copy_from_slice(&raw[s0..s0 + 4]);
+                            }
                         }
                     } else if bps == 2 {
-                        let raw_u16: &[u16] = bytemuck::cast_slice(&raw);
-                        let dst_u16: &mut [u16] = bytemuck::cast_slice_mut(dst);
-                        let mut src_i = ch;
-                        for d in dst_u16.iter_mut() {
-                            *d = raw_u16[src_i];
-                            src_i += spp;
+                        if let (Ok(raw_u16), Ok(dst_u16)) = (
+                            bytemuck::try_cast_slice::<u8, u16>(&raw),
+                            bytemuck::try_cast_slice_mut::<u8, u16>(dst),
+                        ) {
+                            let mut src_i = ch;
+                            for d in dst_u16.iter_mut() {
+                                *d = raw_u16[src_i];
+                                src_i += spp;
+                            }
+                        } else {
+                            for i in 0..npix {
+                                let s0 = (i * spp + ch) * 2;
+                                let d0 = i * 2;
+                                dst[d0..d0 + 2].copy_from_slice(&raw[s0..s0 + 2]);
+                            }
                         }
                     } else if bps == 1 {
                         let mut src_i = ch;
@@ -1648,9 +1719,9 @@ impl TiffHandle {
             return Ok(());
         }
 
-        // Phase 1: Coalesced SMB/file I/O exclusively on `io_pool()`
+        // Phase 1: Coalesced SMB/file I/O on foreground `io_pool()` or background `bg_io_pool()`
         let chunks = coalesce_channel_blocks(&mut reqs);
-        let chunk_bufs = self.read_coalesced_chunks_on_io_pool(&chunks)?;
+        let chunk_bufs = self.read_coalesced_chunks(&chunks, background)?;
 
         // Build flat (chunk_idx, req_idx) task list for global Rayon decompression across all CPU cores
         let mut tasks: Vec<(usize, usize)> = Vec::with_capacity(reqs.len());
@@ -1782,12 +1853,21 @@ impl TiffHandle {
         }
     }
 
-    fn read_coalesced_chunks_on_io_pool(
+    fn read_coalesced_chunks(
         &self,
         chunks: &[CoalescedChunk],
+        background: bool,
     ) -> Result<Vec<Vec<u8>>, String> {
-        crate::cache::io_pool().install(|| {
+        let pool = if background {
+            crate::cache::bg_io_pool()
+        } else {
+            crate::cache::io_pool()
+        };
+        pool.install(|| {
             let read_one = |chunk: &CoalescedChunk| -> Result<Vec<u8>, String> {
+                if background {
+                    crate::cache::yield_if_foreground_busy(500);
+                }
                 let mut buf = vec![0u8; (chunk.end_off - chunk.start_off) as usize];
                 self.reader
                     .read_at_exact(chunk.start_off, &mut buf)
@@ -1802,7 +1882,8 @@ impl TiffHandle {
         })
     }
 
-    fn read_single_ifd_region_decoupled(
+    #[allow(clippy::too_many_arguments)]
+    fn read_single_ifd_region_decoupled_inner(
         &self,
         ifd: &Ifd,
         x: u32,
@@ -1810,6 +1891,7 @@ impl TiffHandle {
         w: u32,
         h: u32,
         samples: usize,
+        background: bool,
     ) -> Result<Vec<u8>, String> {
         let bps = (ifd.bits_per_sample / 8) as usize;
         let px_bytes = samples * bps;
@@ -1873,7 +1955,7 @@ impl TiffHandle {
                 return Ok(dst);
             }
             let chunks = coalesce_blocks(&mut reqs);
-            let chunk_bufs = self.read_coalesced_chunks_on_io_pool(&chunks)?;
+            let chunk_bufs = self.read_coalesced_chunks(&chunks, background)?;
 
             if exact_full_tile {
                 let req = &reqs[0];
@@ -2000,7 +2082,7 @@ impl TiffHandle {
                 return Ok(dst);
             }
             let chunks = coalesce_blocks(&mut reqs);
-            let chunk_bufs = self.read_coalesced_chunks_on_io_pool(&chunks)?;
+            let chunk_bufs = self.read_coalesced_chunks(&chunks, background)?;
             let mut tasks: Vec<(usize, usize)> = Vec::with_capacity(reqs.len());
             for (ci, chunk) in chunks.iter().enumerate() {
                 for ri in chunk.block_range.clone() {
@@ -2081,16 +2163,64 @@ impl TiffHandle {
         dst_h: u32,
         out: &mut [u32],
     ) -> Result<(), String> {
+        self.composite_tile_region_inner(
+            handle_id,
+            level,
+            x,
+            y,
+            w,
+            h,
+            z,
+            t,
+            ch_indices,
+            mins,
+            maxs,
+            colors,
+            invert,
+            gamma,
+            dst_w,
+            dst_h,
+            out,
+            false,
+        )
+        .map_err(|e| match e {
+            CompositeTileError::CacheMiss => "tile cache miss".to_string(),
+            CompositeTileError::Error(msg) => msg,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn composite_tile_region_inner(
+        &self,
+        handle_id: u64,
+        level: usize,
+        x: u32,
+        y: u32,
+        w: u32,
+        h: u32,
+        z: u32,
+        t: u32,
+        ch_indices: &[u32],
+        mins: &[f32],
+        maxs: &[f32],
+        colors: &[u32],
+        invert: bool,
+        gamma: f32,
+        dst_w: u32,
+        dst_h: u32,
+        out: &mut [u32],
+        cache_only: bool,
+    ) -> Result<(), CompositeTileError> {
         let lvl = self
             .levels
             .get(level)
-            .ok_or_else(|| format!("Invalid pyramid level {level}"))?;
+            .ok_or_else(|| CompositeTileError::Error(format!("Invalid pyramid level {level}")))?;
         if z >= self.meta.size_z || t >= self.meta.size_t {
-            return Err(format!("z={z}/t={t} out of range"));
+            return Err(CompositeTileError::Error(format!("z={z}/t={t} out of range")));
         }
         let n_out = (dst_w as usize) * (dst_h as usize);
         if out.len() < n_out {
-            return Err("output buffer too small".into());
+            return Err(CompositeTileError::Error("output buffer too small".into()));
         }
         let out = &mut out[..n_out];
         let bg = if invert { 0xFFFFFFFF } else { 0xFF000000 };
@@ -2100,7 +2230,10 @@ impl TiffHandle {
         }
         for &c in ch_indices {
             if c >= self.meta.size_c {
-                return Err(format!("channel index {c} out of bounds ({})", self.meta.size_c));
+                return Err(CompositeTileError::Error(format!(
+                    "channel index {c} out of bounds ({})",
+                    self.meta.size_c
+                )));
             }
         }
 
@@ -2114,7 +2247,8 @@ impl TiffHandle {
             if let Some(ov) = crate::cache::get_overview_ram(handle_id, z, t) {
                 return crate::compositor::composite_overview_planes(
                     &ov, ch_indices, mins, maxs, colors, invert, gamma, dst_w, dst_h, out,
-                );
+                )
+                .map_err(CompositeTileError::Error);
             }
         }
 
@@ -2143,42 +2277,64 @@ impl TiffHandle {
             }
         }
 
-        // Probe off-heap TILE_RAM for all overlapping tiles
+        // Single batched lock acquisition to probe off-heap TILE_RAM across all overlapping tiles!
         let mut cached_tiles: Vec<Option<Arc<DecodedTilePlanes>>> = Vec::with_capacity(n_grid);
         let mut missing_specs: Vec<(usize, u32, u32, Vec<u32>)> = Vec::new();
-        for gy in 0..grid_h {
-            let ty = ty0 + gy as u32;
-            for gx in 0..grid_w {
-                let tx = tx0 + gx as u32;
-                let key = TileCacheKey {
-                    handle_id,
-                    level: level as u32,
-                    tx,
-                    ty,
-                    z,
-                    t,
-                };
-                let existing = get_tile_ram(key);
-                let mut missing = Vec::new();
-                if let Some(ref tile) = existing {
-                    for &c in &unique_ch {
-                        if tile.channels.get(c as usize).and_then(|o| o.as_ref()).is_none() {
-                            missing.push(c);
+        {
+            let mut guard = tile_ram().lock();
+            guard.tick += 1;
+            let tk = guard.tick;
+            for gy in 0..grid_h {
+                let ty = ty0 + gy as u32;
+                let tile_y0 = ty * th;
+                let expected_h = lvl.meta.height.saturating_sub(tile_y0).min(th);
+                for gx in 0..grid_w {
+                    let tx = tx0 + gx as u32;
+                    let tile_x0 = tx * tw;
+                    let expected_w = lvl.meta.width.saturating_sub(tile_x0).min(tw);
+                    let key = TileCacheKey {
+                        handle_id,
+                        level: level as u32,
+                        tx,
+                        ty,
+                        z,
+                        t,
+                    };
+                    let existing = if let Some((last_tick, arc)) = guard.map.get_mut(&key) {
+                        if arc.width >= expected_w && arc.height >= expected_h {
+                            *last_tick = tk;
+                            Some(Arc::clone(arc))
+                        } else {
+                            None
                         }
+                    } else {
+                        None
+                    };
+                    let mut missing = Vec::new();
+                    if let Some(ref tile) = existing {
+                        for &c in &unique_ch {
+                            if tile.channels.get(c as usize).and_then(|o| o.as_ref()).is_none() {
+                                missing.push(c);
+                            }
+                        }
+                    } else {
+                        missing.extend_from_slice(&unique_ch);
                     }
-                } else {
-                    missing.extend_from_slice(&unique_ch);
+                    let grid_idx = gy * grid_w + gx;
+                    if !missing.is_empty() {
+                        if cache_only {
+                            return Err(CompositeTileError::CacheMiss);
+                        }
+                        missing_specs.push((grid_idx, tx, ty, missing));
+                    }
+                    cached_tiles.push(existing);
                 }
-                let grid_idx = gy * grid_w + gx;
-                if !missing.is_empty() {
-                    missing_specs.push((grid_idx, tx, ty, missing));
-                }
-                cached_tiles.push(existing);
             }
         }
 
         // Decode ONLY missing (tile, channel) pairs via decoupled io_pool -> global Rayon pool
         if !missing_specs.is_empty() {
+            debug_assert!(!cache_only);
             let bps = self.meta.bytes_per_sample as usize;
             let ptype = self.meta.pixel_type_code;
             let size_c = self.meta.size_c;
@@ -2200,18 +2356,32 @@ impl TiffHandle {
                     count: u64,
                 }
 
-                let tile_plane_bytes = (tw as usize) * (th as usize) * bps;
+                // Preserve existing edge-tile dimensions if already present in TILE_RAM so merging
+                // newly requested channels retains previously cached channels cleanly.
+                let spec_dims: Vec<(u32, u32)> = missing_specs
+                    .iter()
+                    .map(|&(grid_idx, _, _, _)| {
+                        if let Some(ref ex) = cached_tiles[grid_idx] {
+                            (ex.width, ex.height)
+                        } else {
+                            (tw, th)
+                        }
+                    })
+                    .collect();
+
+                let full_tile_plane_bytes = (tw as usize) * (th as usize) * bps;
                 let mut per_spec_decoded: Vec<Vec<(u32, Arc<Vec<u8>>)>> =
                     (0..missing_specs.len()).map(|_| Vec::new()).collect();
                 let mut io_reqs: Vec<MissingTileBlock> = Vec::new();
 
                 for (si, &(_, tx, ty, ref missing)) in missing_specs.iter().enumerate() {
+                    let (target_w, target_h) = spec_dims[si];
+                    let target_bytes = (target_w as usize) * (target_h as usize) * bps;
                     for &c in missing {
                         let p_idx = self.plane_index(z, c, t);
-                        let ifd = lvl
-                            .planes
-                            .get(p_idx)
-                            .ok_or_else(|| format!("Plane index {p_idx} out of range"))?;
+                        let ifd = lvl.planes.get(p_idx).ok_or_else(|| {
+                            CompositeTileError::Error(format!("Plane index {p_idx} out of range"))
+                        })?;
                         let tiles_x = ifd.width.div_ceil(tw);
                         let b_idx = (ty * tiles_x + tx) as usize;
                         let (off, count) =
@@ -2221,11 +2391,13 @@ impl TiffHandle {
                                 (0, 0)
                             };
                         if off == 0 || count == 0 {
-                            per_spec_decoded[si].push((c, Arc::new(vec![0u8; tile_plane_bytes])));
+                            per_spec_decoded[si].push((c, Arc::new(vec![0u8; target_bytes])));
                             continue;
                         }
                         if off.saturating_add(count) > self.file_len {
-                            return Err(format!("TIFF tile out of bounds: off={off} count={count}"));
+                            return Err(CompositeTileError::Error(format!(
+                                "TIFF tile out of bounds: off={off} count={count}"
+                            )));
                         }
                         io_reqs.push(MissingTileBlock {
                             spec_idx: si,
@@ -2260,8 +2432,10 @@ impl TiffHandle {
                         });
                     }
 
-                    // Phase 1: SMB I/O on io_pool()
-                    let chunk_bufs = self.read_coalesced_chunks_on_io_pool(&chunks)?;
+                    // Phase 1: Foreground SMB I/O on io_pool()
+                    let chunk_bufs = self
+                        .read_coalesced_chunks(&chunks, false)
+                        .map_err(CompositeTileError::Error)?;
 
                     let mut tasks: Vec<(usize, usize)> = Vec::with_capacity(io_reqs.len());
                     for (ci, chunk) in chunks.iter().enumerate() {
@@ -2278,7 +2452,7 @@ impl TiffHandle {
                             let ifd = &lvl.planes[req.plane_idx];
                             let rel = (req.off - chunk.start_off) as usize;
                             let comp = &chunk_bufs[ci][rel..rel + req.count as usize];
-                            let mut buf = vec![0u8; tile_plane_bytes];
+                            let mut buf = vec![0u8; full_tile_plane_bytes];
                             self.decompress_block_into(
                                 ifd,
                                 req.block_idx,
@@ -2288,19 +2462,35 @@ impl TiffHandle {
                                 1,
                                 &mut buf,
                             )?;
-                            Ok((req.spec_idx, req.ch, Arc::new(buf)))
+                            let (target_w, target_h) = spec_dims[req.spec_idx];
+                            if target_w == tw && target_h == th {
+                                Ok((req.spec_idx, req.ch, Arc::new(buf)))
+                            } else {
+                                let src_stride = (tw as usize) * bps;
+                                let dst_stride = (target_w as usize) * bps;
+                                let mut cropped = vec![0u8; dst_stride * (target_h as usize)];
+                                for ry in 0..(target_h as usize) {
+                                    let s0 = ry * src_stride;
+                                    let d0 = ry * dst_stride;
+                                    cropped[d0..d0 + dst_stride]
+                                        .copy_from_slice(&buf[s0..s0 + dst_stride]);
+                                }
+                                Ok((req.spec_idx, req.ch, Arc::new(cropped)))
+                            }
                         };
 
                     let decoded: Vec<(usize, u32, Arc<Vec<u8>>)> = if tasks.len() > 1 {
                         tasks
                             .par_iter()
                             .map(decode_one)
-                            .collect::<Result<Vec<_>, String>>()?
+                            .collect::<Result<Vec<_>, String>>()
+                            .map_err(CompositeTileError::Error)?
                     } else {
                         tasks
                             .iter()
                             .map(decode_one)
-                            .collect::<Result<Vec<_>, String>>()?
+                            .collect::<Result<Vec<_>, String>>()
+                            .map_err(CompositeTileError::Error)?
                     };
 
                     for (si, c, plane_arc) in decoded {
@@ -2309,6 +2499,7 @@ impl TiffHandle {
                 }
 
                 for (si, (grid_idx, tx, ty, _)) in missing_specs.into_iter().enumerate() {
+                    let (target_w, target_h) = spec_dims[si];
                     let key = TileCacheKey {
                         handle_id,
                         level: level as u32,
@@ -2319,8 +2510,8 @@ impl TiffHandle {
                     };
                     let updated = merge_tile_ram(
                         key,
-                        tw,
-                        th,
+                        target_w,
+                        target_h,
                         ptype,
                         size_c,
                         std::mem::take(&mut per_spec_decoded[si]),
@@ -2343,7 +2534,8 @@ impl TiffHandle {
                     let mut raw = vec![0u8; plane_bytes * fetch_ch.len()];
                     self.read_level_region(
                         level, tile_x0, tile_y0, tile_w, tile_h, z, t, &fetch_ch, &mut raw,
-                    )?;
+                    )
+                    .map_err(CompositeTileError::Error)?;
                     let mut decoded_pairs = Vec::with_capacity(fetch_ch.len());
                     for (ci, &c) in fetch_ch.iter().enumerate() {
                         let slice = raw[ci * plane_bytes..(ci + 1) * plane_bytes].to_vec();
@@ -2374,7 +2566,7 @@ impl TiffHandle {
         if n_grid == 1 && dst_w == w && dst_h == h {
             let tile = cached_tiles[0]
                 .as_ref()
-                .ok_or_else(|| "missing cached tile".to_string())?;
+                .ok_or_else(|| CompositeTileError::Error("missing cached tile".to_string()))?;
             let tile_x0 = tx0 * tw;
             let tile_y0 = ty0 * th;
             let valid_w = (lvl.meta.width - tile_x0).min(tile.width);
@@ -2391,7 +2583,9 @@ impl TiffHandle {
                     for (i, &c) in ch_indices.iter().enumerate() {
                         stack_slices[i] = tile.channels[c as usize]
                             .as_deref()
-                            .ok_or_else(|| format!("missing decoded channel {c}"))?
+                            .ok_or_else(|| {
+                                CompositeTileError::Error(format!("missing decoded channel {c}"))
+                            })?
                             .as_slice();
                     }
                     return crate::compositor::composite_planar_bytes_1to1(
@@ -2404,14 +2598,19 @@ impl TiffHandle {
                         invert,
                         gamma,
                         out,
-                    );
+                    )
+                    .map_err(CompositeTileError::Error);
                 } else {
                     let mut heap_slices: Vec<&[u8]> = Vec::with_capacity(ch_indices.len());
                     for &c in ch_indices {
                         heap_slices.push(
                             tile.channels[c as usize]
                                 .as_deref()
-                                .ok_or_else(|| format!("missing decoded channel {c}"))?
+                                .ok_or_else(|| {
+                                    CompositeTileError::Error(format!(
+                                        "missing decoded channel {c}"
+                                    ))
+                                })?
                                 .as_slice(),
                         );
                     }
@@ -2425,7 +2624,8 @@ impl TiffHandle {
                         invert,
                         gamma,
                         out,
-                    );
+                    )
+                    .map_err(CompositeTileError::Error);
                 }
             }
         }
@@ -2439,7 +2639,7 @@ impl TiffHandle {
                 let tx = tx0 + gx as u32;
                 let tile = cached_tiles[gy * grid_w + gx]
                     .as_ref()
-                    .ok_or_else(|| "missing cached tile".to_string())?;
+                    .ok_or_else(|| CompositeTileError::Error("missing cached tile".to_string()))?;
                 let tile_x0 = tx * tw;
                 let tile_y0 = ty * th;
                 let valid_w = (lvl.meta.width - tile_x0).min(tile.width);
@@ -2449,7 +2649,9 @@ impl TiffHandle {
                     ch_planes.push(
                         tile.channels[c as usize]
                             .as_deref()
-                            .ok_or_else(|| format!("missing decoded channel {c}"))?
+                            .ok_or_else(|| {
+                                CompositeTileError::Error(format!("missing decoded channel {c}"))
+                            })?
                             .as_slice(),
                     );
                 }
@@ -2483,6 +2685,7 @@ impl TiffHandle {
                 gamma,
                 out,
             )
+            .map_err(CompositeTileError::Error)
         } else {
             crate::compositor::composite_tile_grid_resampled(
                 &grid_entries,
@@ -2508,6 +2711,7 @@ impl TiffHandle {
                 dst_h,
                 out,
             )
+            .map_err(CompositeTileError::Error)
         }
     }
 
@@ -2532,6 +2736,27 @@ impl TiffHandle {
         handle_id: u64,
         z: u32,
         t: u32,
+    ) -> Result<Arc<crate::cache::OverviewData>, String> {
+        self.get_or_load_overview_inner(handle_id, z, t, false)
+    }
+
+    /// Background variant of `get_or_load_overview` that routes SMB reads through the dedicated
+    /// 2-thread `bg_io_pool()` and yields between chunks when foreground interaction is active.
+    pub fn get_or_load_overview_bg(
+        &self,
+        handle_id: u64,
+        z: u32,
+        t: u32,
+    ) -> Result<Arc<crate::cache::OverviewData>, String> {
+        self.get_or_load_overview_inner(handle_id, z, t, true)
+    }
+
+    fn get_or_load_overview_inner(
+        &self,
+        handle_id: u64,
+        z: u32,
+        t: u32,
+        background: bool,
     ) -> Result<Arc<crate::cache::OverviewData>, String> {
         let level = self.preferred_overview_level();
         let lvl = &self.levels[level];
@@ -2601,7 +2826,7 @@ impl TiffHandle {
         let channels: Vec<u32> = (0..nc as u32).collect();
         let plane_bytes = (w as usize) * (h as usize) * bps;
         let mut buf = vec![0u8; plane_bytes * nc];
-        self.read_level_region(level, 0, 0, w, h, z, t, &channels, &mut buf)?;
+        self.read_level_region_inner(level, 0, 0, w, h, z, t, &channels, &mut buf, background)?;
 
         let ptype = self.meta.pixel_type_code;
         let stats: Vec<ChannelStatsJson> = (0..nc)
@@ -3433,7 +3658,24 @@ struct TileRamCache {
     tick: u64,
 }
 
+enum CompositeTileError {
+    CacheMiss,
+    Error(String),
+}
+
 static TILE_RAM: OnceLock<Mutex<TileRamCache>> = OnceLock::new();
+
+fn tile_ram_cap_for_total_bytes(total: Option<u64>) -> usize {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    const MIB: usize = 1024 * 1024;
+    match total {
+        Some(t) if t > 36 * GIB => 2048 * MIB,
+        Some(t) if t >= 16 * GIB => 1024 * MIB,
+        Some(t) if t >= 8 * GIB => 384 * MIB,
+        Some(_) => 192 * MIB,
+        None => 512 * MIB,
+    }
+}
 
 fn tile_ram_cap_bytes() -> usize {
     const MIB: usize = 1024 * 1024;
@@ -3444,18 +3686,7 @@ fn tile_ram_cap_bytes() -> usize {
     {
         return mb * MIB;
     }
-    // Scale cleanly with detected system RAM (derived from cache::ram_cap_bytes tiers):
-    // <= 10 GB RAM (overview cap 384 MB) -> 256 MB tile cache
-    // 16–32 GB RAM (overview cap 1–2 GB) -> 512 MB tile cache
-    // 48–64+ GB RAM (overview cap 4 GB)  -> 1 GiB tile cache
-    let ov_cap = crate::cache::ram_cap_bytes();
-    if ov_cap <= 512 * MIB {
-        256 * MIB
-    } else if ov_cap <= 2048 * MIB {
-        512 * MIB
-    } else {
-        1024 * MIB
-    }
+    tile_ram_cap_for_total_bytes(crate::cache::detect_system_ram_bytes())
 }
 
 fn tile_ram() -> &'static Mutex<TileRamCache> {
@@ -3637,6 +3868,7 @@ pub unsafe extern "C" fn qupath_tiff_open(
     series: u32,
     err_out: *mut *mut c_char,
 ) -> u64 {
+    crate::init_rayon_once();
     let Some(path_str) = (unsafe { cstr_to_str(path) }) else {
         return 0;
     };
@@ -3669,13 +3901,42 @@ pub unsafe extern "C" fn qupath_tiff_open(
         Ok(handle) => {
             neg_cache().lock().remove(&key);
             let arc = Arc::new(handle);
-            let mut reg = registry().write();
-            if let Some((id, _)) = reg.by_key.get(&key) {
-                return *id;
+            let mut dropped_dup: Option<Arc<TiffHandle>> = None;
+            #[cfg(windows)]
+            let mut to_drain: Vec<Arc<TiffHandle>> = Vec::new();
+            let id = {
+                let mut reg = registry().write();
+                if let Some((existing_id, _)) = reg.by_key.get(&key) {
+                    let eid = *existing_id;
+                    dropped_dup = Some(arc);
+                    eid
+                } else {
+                    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+                    reg.by_id.insert(id, Arc::clone(&arc));
+                    reg.by_key.insert(key, (id, arc));
+                    #[cfg(windows)]
+                    if reg.by_id.len() > WIN_ACTIVE_HANDLE_POOL_LIMIT {
+                        let mut candidates: Vec<(u64, Arc<TiffHandle>)> = reg
+                            .by_id
+                            .iter()
+                            .filter(|&(&hid, _)| hid != id)
+                            .map(|(_, h)| (h.reader.last_used_tick(), Arc::clone(h)))
+                            .collect();
+                        candidates.sort_by_key(|(tk, _)| *tk);
+                        let excess = reg.by_id.len().saturating_sub(WIN_ACTIVE_HANDLE_POOL_LIMIT);
+                        for (_, h) in candidates.into_iter().take(excess) {
+                            to_drain.push(h);
+                        }
+                    }
+                    id
+                }
+            };
+            // Drop duplicate or drain idle Windows SMB handles strictly outside `registry().write()`!
+            drop(dropped_dup);
+            #[cfg(windows)]
+            for h in to_drain {
+                h.reader.drain_pool();
             }
-            let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-            reg.by_id.insert(id, Arc::clone(&arc));
-            reg.by_key.insert(key, (id, arc));
             id
         }
         Err(e) => {
@@ -3742,6 +4003,7 @@ pub unsafe extern "C" fn qupath_tiff_read_region(
     out_ptr: *mut u8,
     out_len: usize,
 ) -> i32 {
+    crate::init_rayon_once();
     if out_ptr.is_null() || w == 0 || h == 0 {
         return -1;
     }
@@ -3775,51 +4037,92 @@ pub unsafe extern "C" fn qupath_tiff_read_region(
             }
         }
     }
-    // Fast path: if reading an exact full single tile on a tiled level, hit or warm off-heap TILE_RAM!
+    // Fast path: if reading a valid full OR edge tile on a tiled level, hit or warm off-heap TILE_RAM!
     let exact_tile_key: Option<(TileCacheKey, u32, u32)> = handle.levels.get(level as usize).and_then(|lvl| {
         let tw = lvl.meta.tile_width;
         let th = lvl.meta.tile_height;
         if tw > 0
             && th > 0
-            && w == tw
-            && h == th
+            && x < lvl.meta.width
+            && y < lvl.meta.height
             && x % tw == 0
             && y % th == 0
+            && w > 0
+            && h > 0
+            && w <= tw
+            && h <= th
             && lvl.planes.first().is_some_and(|ifd| ifd.is_tiled && ifd.tile_width == tw && ifd.tile_height == th)
         {
-            Some((
-                TileCacheKey {
-                    handle_id,
-                    level,
-                    tx: x / tw,
-                    ty: y / th,
-                    z,
-                    t,
-                },
-                tw,
-                th,
-            ))
+            let edge_w = (lvl.meta.width - x).min(tw);
+            let edge_h = (lvl.meta.height - y).min(th);
+            if w >= edge_w && h >= edge_h {
+                Some((
+                    TileCacheKey {
+                        handle_id,
+                        level,
+                        tx: x / tw,
+                        ty: y / th,
+                        z,
+                        t,
+                    },
+                    w,
+                    h,
+                ))
+            } else {
+                None
+            }
         } else {
             None
         }
     });
 
-    let plane_bytes = (w as usize) * (h as usize) * (handle.meta.bytes_per_sample as usize);
-    if let Some((key, tw, th)) = exact_tile_key {
+    let bps = handle.meta.bytes_per_sample as usize;
+    let plane_bytes = (w as usize) * (h as usize) * bps;
+    if let Some((key, cache_w, cache_h)) = exact_tile_key {
         if out.len() >= plane_bytes * channels.len() {
             if let Some(cached) = get_tile_ram(key) {
-                if cached.width == tw
-                    && cached.height == th
+                if cached.width >= cache_w
+                    && cached.height >= cache_h
                     && channels
                         .iter()
                         .all(|&c| cached.channels.get(c as usize).and_then(|o| o.as_ref()).is_some())
                 {
-                    for (ci, &c) in channels.iter().enumerate() {
-                        let src = cached.channels[c as usize].as_ref().unwrap();
-                        out[ci * plane_bytes..(ci + 1) * plane_bytes]
-                            .copy_from_slice(&src[..plane_bytes]);
+                    if cached.width == cache_w && cached.height == cache_h {
+                        let ok = channels.iter().all(|&c| {
+                            cached.channels[c as usize]
+                                .as_ref()
+                                .is_some_and(|src| src.len() >= plane_bytes)
+                        });
+                        if ok {
+                            for (ci, &c) in channels.iter().enumerate() {
+                                let src = cached.channels[c as usize].as_ref().unwrap();
+                                out[ci * plane_bytes..(ci + 1) * plane_bytes]
+                                    .copy_from_slice(&src[..plane_bytes]);
+                            }
+                            return 0;
+                        }
+                    } else {
+                        let src_stride = (cached.width as usize) * bps;
+                        let dst_stride = (cache_w as usize) * bps;
+                        let ok = channels.iter().all(|&c| {
+                            cached.channels[c as usize]
+                                .as_ref()
+                                .is_some_and(|src| src.len() >= (cache_h as usize) * src_stride)
+                        });
+                        if ok {
+                            for (ci, &c) in channels.iter().enumerate() {
+                                let src = cached.channels[c as usize].as_ref().unwrap();
+                                let dst_plane = &mut out[ci * plane_bytes..(ci + 1) * plane_bytes];
+                                for ry in 0..(cache_h as usize) {
+                                    let s0 = ry * src_stride;
+                                    let d0 = ry * dst_stride;
+                                    dst_plane[d0..d0 + dst_stride]
+                                        .copy_from_slice(&src[s0..s0 + dst_stride]);
+                                }
+                            }
+                            return 0;
+                        }
                     }
-                    return 0;
                 }
             }
         }
@@ -3827,7 +4130,7 @@ pub unsafe extern "C" fn qupath_tiff_read_region(
 
     match handle.read_level_region(level as usize, x, y, w, h, z, t, &channels, out) {
         Ok(()) => {
-            if let Some((key, tw, th)) = exact_tile_key {
+            if let Some((key, cache_w, cache_h)) = exact_tile_key {
                 let total_tile_bytes = plane_bytes.saturating_mul(channels.len());
                 if total_tile_bytes > 0 && total_tile_bytes <= tile_ram_cap_bytes() / 4 {
                     let mut pairs = Vec::with_capacity(channels.len());
@@ -3837,8 +4140,8 @@ pub unsafe extern "C" fn qupath_tiff_read_region(
                     }
                     let _ = merge_tile_ram(
                         key,
-                        tw,
-                        th,
+                        cache_w,
+                        cache_h,
                         handle.meta.pixel_type_code,
                         handle.meta.size_c,
                         pairs,
@@ -3863,6 +4166,7 @@ pub extern "C" fn qupath_tiff_channel_stats_json(
     t: u32,
     saturation: f64,
 ) -> *mut c_char {
+    crate::init_rayon_once();
     let handle = {
         let reg = registry().read();
         reg.by_id.get(&handle_id).cloned()
@@ -3884,10 +4188,19 @@ pub extern "C" fn qupath_tiff_channel_stats_json(
     }
 }
 
-/// Warm the overview planes + channel stats into Rust off-heap RAM and local NVMe cache.
+/// Non-blocking RAM-only check whether `(handle_id, z, t)` overview is currently resident in `OVERVIEW_RAM`.
+/// Returns `1` if resident, `0` otherwise. NEVER performs disk or SMB I/O!
+#[unsafe(no_mangle)]
+pub extern "C" fn qupath_tiff_is_overview_in_ram(handle_id: u64, z: u32, t: u32) -> i32 {
+    if crate::cache::is_overview_in_ram(handle_id, z, t) { 1 } else { 0 }
+}
+
+/// Warm the overview planes + channel stats into Rust off-heap RAM and local NVMe cache using the
+/// dedicated background I/O pool (never blocking foreground tile reads on `io_pool()`).
 /// Returns 0 on success, non-zero on error.
 #[unsafe(no_mangle)]
 pub extern "C" fn qupath_tiff_preload_overview(handle_id: u64, z: u32, t: u32) -> i32 {
+    crate::init_rayon_once();
     let handle = {
         let reg = registry().read();
         reg.by_id.get(&handle_id).cloned()
@@ -3895,7 +4208,7 @@ pub extern "C" fn qupath_tiff_preload_overview(handle_id: u64, z: u32, t: u32) -
     let Some(handle) = handle else {
         return -2;
     };
-    match handle.get_or_load_overview(handle_id, z, t) {
+    match handle.get_or_load_overview_bg(handle_id, z, t) {
         Ok(_) => 0,
         Err(e) => {
             set_last_error(e);
@@ -3944,6 +4257,7 @@ pub unsafe extern "C" fn qupath_tiff_composite_overview(
     dst_h: u32,
     out_rgb_ptr: *mut u32,
 ) -> i32 {
+    crate::init_rayon_once();
     if out_rgb_ptr.is_null() || dst_w == 0 || dst_h == 0 {
         return -1;
     }
@@ -4003,11 +4317,8 @@ pub unsafe extern "C" fn qupath_tiff_composite_overview(
     }
 }
 
-/// Zero-copy direct tile/region compositor backed by Rust's off-heap LRU decoded tile plane cache!
-/// Decodes ONLY requested `ch_indices` on cache miss (skipping unused channels completely) and
-/// recomposites zoomed-in B&C slider drags from off-heap RAM in `< 2 ms` with zero Java GC pressure.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn qupath_tiff_composite_tile(
+#[allow(clippy::too_many_arguments)]
+unsafe fn qupath_tiff_composite_tile_impl(
     handle_id: i64,
     level: i32,
     x: i32,
@@ -4026,7 +4337,9 @@ pub unsafe extern "C" fn qupath_tiff_composite_tile(
     dst_w: i32,
     dst_h: i32,
     out_argb: *mut i32,
+    cache_only: bool,
 ) -> i32 {
+    crate::init_rayon_once();
     if out_argb.is_null()
         || handle_id <= 0
         || level < 0
@@ -4093,7 +4406,7 @@ pub unsafe extern "C" fn qupath_tiff_composite_tile(
         &heap_ch
     };
 
-    match handle.composite_tile_region(
+    match handle.composite_tile_region_inner(
         hid,
         level as usize,
         x as u32,
@@ -4111,12 +4424,78 @@ pub unsafe extern "C" fn qupath_tiff_composite_tile(
         dst_w as u32,
         dst_h as u32,
         out_u32,
+        cache_only,
     ) {
         Ok(()) => 0,
-        Err(e) => {
+        Err(CompositeTileError::CacheMiss) => -5,
+        Err(CompositeTileError::Error(e)) => {
             set_last_error(e);
             -4
         }
+    }
+}
+
+/// Zero-copy direct tile/region compositor backed by Rust's off-heap LRU decoded tile plane cache!
+/// Decodes ONLY requested `ch_indices` on cache miss (skipping unused channels completely) and
+/// recomposites zoomed-in B&C slider drags from off-heap RAM in `< 2 ms` with zero Java GC pressure.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn qupath_tiff_composite_tile(
+    handle_id: i64,
+    level: i32,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    z: i32,
+    t: i32,
+    ch_indices: *const i32,
+    n_ch: i32,
+    mins: *const f32,
+    maxs: *const f32,
+    colors: *const i32,
+    invert: i32,
+    gamma: f32,
+    dst_w: i32,
+    dst_h: i32,
+    out_argb: *mut i32,
+) -> i32 {
+    unsafe {
+        qupath_tiff_composite_tile_impl(
+            handle_id, level, x, y, w, h, z, t, ch_indices, n_ch, mins, maxs, colors, invert,
+            gamma, dst_w, dst_h, out_argb, false,
+        )
+    }
+}
+
+/// Pure RAM-only tile/region compositor backed strictly by `TILE_RAM` / `OVERVIEW_RAM`.
+/// NEVER touches `io_pool()`, `bg_io_pool()`, disk, SMB, or TIFF decompression!
+/// Returns `0` on full cache hit (including edge tiles), or `-5` immediately if ANY tile/channel is missing.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn qupath_tiff_composite_tile_cached(
+    handle_id: i64,
+    level: i32,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    z: i32,
+    t: i32,
+    ch_indices: *const i32,
+    n_ch: i32,
+    mins: *const f32,
+    maxs: *const f32,
+    colors: *const i32,
+    invert: i32,
+    gamma: f32,
+    dst_w: i32,
+    dst_h: i32,
+    out_argb: *mut i32,
+) -> i32 {
+    unsafe {
+        qupath_tiff_composite_tile_impl(
+            handle_id, level, x, y, w, h, z, t, ch_indices, n_ch, mins, maxs, colors, invert,
+            gamma, dst_w, dst_h, out_argb, true,
+        )
     }
 }
 
@@ -4125,10 +4504,27 @@ pub unsafe extern "C" fn qupath_tiff_composite_tile(
 pub extern "C" fn qupath_tiff_close(handle_id: u64) {
     crate::cache::evict_handle_ram(handle_id);
     evict_handle_tile_ram(handle_id);
-    let mut reg = registry().write();
-    if reg.by_id.remove(&handle_id).is_some() {
-        reg.by_key.retain(|_, (id, _)| *id != handle_id);
-    }
+    let (removed_id, removed_keys) = {
+        let mut reg = registry().write();
+        let r1 = reg.by_id.remove(&handle_id);
+        let mut r2 = Vec::new();
+        if r1.is_some() {
+            let keys: Vec<(String, usize)> = reg
+                .by_key
+                .iter()
+                .filter_map(|(k, (id, _))| if *id == handle_id { Some(k.clone()) } else { None })
+                .collect();
+            for k in keys {
+                if let Some(entry) = reg.by_key.remove(&k) {
+                    r2.push(entry);
+                }
+            }
+        }
+        (r1, r2)
+    };
+    // Drop TiffHandle (and close OS/SMB File handles) strictly outside global RwLock::write()!
+    drop(removed_id);
+    drop(removed_keys);
 }
 
 #[cfg(test)]
@@ -4825,6 +5221,272 @@ mod tests {
         // Step 3: Close handle -> TILE_RAM entries for handle must be evicted!
         qupath_tiff_close(hid);
         assert!(get_tile_ram(key00).is_none(), "qupath_tiff_close must evict TILE_RAM");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn composite_tile_cached_edge_tiles_and_no_io_on_miss() {
+        let pid = std::process::id();
+        let path = std::env::temp_dir().join(format!("qupath_test_cached_edge_{pid}.tif"));
+
+        // Non-multiple dimensions: 50x45 with 32x32 tiles -> right edge 18x32, bottom edge 32x13, corner 18x13
+        let img_w = 50u32;
+        let img_h = 45u32;
+        let tw = 32u32;
+        let th = 32u32;
+
+        let mut f32_full: [Vec<u8>; 2] = [
+            vec![0u8; (img_w * img_h * 4) as usize],
+            vec![0u8; (img_w * img_h * 4) as usize],
+        ];
+        for ch in 0..2 {
+            for y in 0..img_h as usize {
+                for x in 0..img_w as usize {
+                    let val = if ch == 0 { (x * 5) as f32 } else { (y * 5) as f32 };
+                    let off = (y * img_w as usize + x) * 4;
+                    f32_full[ch][off..off + 4].copy_from_slice(&val.to_ne_bytes());
+                }
+            }
+        }
+        let mut tiles: [Vec<Vec<u8>>; 2] = [Vec::new(), Vec::new()];
+        for ch in 0..2 {
+            for ty in 0..2usize {
+                for tx in 0..2usize {
+                    let mut tile_raw = vec![0u8; (tw * th * 4) as usize];
+                    for ry in 0..th as usize {
+                        let gy = ty * th as usize + ry;
+                        if gy >= img_h as usize {
+                            continue;
+                        }
+                        for rx in 0..tw as usize {
+                            let gx = tx * tw as usize + rx;
+                            if gx >= img_w as usize {
+                                continue;
+                            }
+                            let s = (gy * img_w as usize + gx) * 4;
+                            let d = (ry * tw as usize + rx) * 4;
+                            tile_raw[d..d + 4].copy_from_slice(&f32_full[ch][s..s + 4]);
+                        }
+                    }
+                    tiles[ch].push(tile_raw);
+                }
+            }
+        }
+        write_tiled_2ch_tiff(&path, img_w, img_h, tw, th, 32, 3, 1, 1, &tiles);
+
+        let path_c = CString::new(path.to_string_lossy().as_bytes()).unwrap();
+        let hid = unsafe { qupath_tiff_open(path_c.as_ptr(), 0, std::ptr::null_mut()) };
+        assert!(hid > 0);
+
+        let ch0 = [0i32];
+        let mins0 = [0.0f32];
+        let maxs0 = [255.0f32];
+        let cols0 = [0x00FF0000u32 as i32];
+        let ch01 = [0i32, 1i32];
+        let mins01 = [0.0f32, 0.0f32];
+        let maxs01 = [255.0f32, 255.0f32];
+        let cols01 = [0x00FF0000u32 as i32, 0x0000FF00u32 as i32];
+
+        // 1. Cold cache: qupath_tiff_composite_tile_cached MUST return -5 without populating TILE_RAM
+        let mut out_edge = vec![0i32; 18 * 32];
+        let rc_miss = unsafe {
+            qupath_tiff_composite_tile_cached(
+                hid as i64, 0, 32, 0, 18, 32, 0, 0,
+                ch0.as_ptr(), 1, mins0.as_ptr(), maxs0.as_ptr(), cols0.as_ptr(),
+                0, 1.0, 18, 32, out_edge.as_mut_ptr(),
+            )
+        };
+        assert_eq!(rc_miss, -5, "uncached edge tile must return -5");
+        let key10 = TileCacheKey { handle_id: hid, level: 0, tx: 1, ty: 0, z: 0, t: 0 };
+        assert!(get_tile_ram(key10).is_none(), "cached-only miss must not trigger I/O or populate TILE_RAM");
+
+        // 2. Warm right edge tile (32, 0, 18, 32) ch0 via qupath_tiff_read_region -> MUST insert into TILE_RAM!
+        let mut raw_edge = vec![0u8; 18 * 32 * 4];
+        let ch0_u32 = [0u32];
+        let rc_rr = unsafe {
+            qupath_tiff_read_region(
+                hid, 0, 32, 0, 18, 32, 0, 0,
+                ch0_u32.as_ptr(), 1, raw_edge.as_mut_ptr(), raw_edge.len(),
+            )
+        };
+        assert_eq!(rc_rr, 0);
+        let cached_edge = get_tile_ram(key10).expect("qupath_tiff_read_region must cache valid edge tile in TILE_RAM");
+        assert_eq!((cached_edge.width, cached_edge.height), (18, 32));
+
+        // 3. Now qupath_tiff_composite_tile_cached hits ch0 on right edge tile and returns 0!
+        let rc_hit = unsafe {
+            qupath_tiff_composite_tile_cached(
+                hid as i64, 0, 32, 0, 18, 32, 0, 0,
+                ch0.as_ptr(), 1, mins0.as_ptr(), maxs0.as_ptr(), cols0.as_ptr(),
+                0, 1.0, 18, 32, out_edge.as_mut_ptr(),
+            )
+        };
+        assert_eq!(rc_hit, 0, "cached edge tile ch0 must return 0");
+        assert_ne!(out_edge[0], 0xFF000000u32 as i32, "edge tile x=32 ch0 pixel should be non-black");
+
+        // 4. Requesting [0, 1] on same edge tile misses ch1 -> returns -5 without I/O
+        let rc_miss_ch1 = unsafe {
+            qupath_tiff_composite_tile_cached(
+                hid as i64, 0, 32, 0, 18, 32, 0, 0,
+                ch01.as_ptr(), 2, mins01.as_ptr(), maxs01.as_ptr(), cols01.as_ptr(),
+                0, 1.0, 18, 32, out_edge.as_mut_ptr(),
+            )
+        };
+        assert_eq!(rc_miss_ch1, -5, "missing ch1 on cached edge tile must return -5");
+
+        // 5. Non-cached composite merges ch1 cleanly into the existing 18x32 edge tile, preserving ch0!
+        let mut out_edge_01_ref = vec![0i32; 18 * 32];
+        let rc_fill = unsafe {
+            qupath_tiff_composite_tile(
+                hid as i64, 0, 32, 0, 18, 32, 0, 0,
+                ch01.as_ptr(), 2, mins01.as_ptr(), maxs01.as_ptr(), cols01.as_ptr(),
+                0, 1.0, 18, 32, out_edge_01_ref.as_mut_ptr(),
+            )
+        };
+        assert_eq!(rc_fill, 0);
+        let mut out_edge_01_cached = vec![0i32; 18 * 32];
+        let rc_hit_01 = unsafe {
+            qupath_tiff_composite_tile_cached(
+                hid as i64, 0, 32, 0, 18, 32, 0, 0,
+                ch01.as_ptr(), 2, mins01.as_ptr(), maxs01.as_ptr(), cols01.as_ptr(),
+                0, 1.0, 18, 32, out_edge_01_cached.as_mut_ptr(),
+            )
+        };
+        assert_eq!(rc_hit_01, 0);
+        assert_eq!(out_edge_01_cached, out_edge_01_ref);
+
+        // 6. Warm remaining 3 tiles (interior + bottom edge + corner edge) via read_region and test full 50x45 cached composite!
+        for &(rx, ry, rw, rh) in &[(0u32, 0u32, 32u32, 32u32), (0, 32, 32, 13), (32, 32, 18, 13)] {
+            let mut rbuf = vec![0u8; (rw * rh * 4 * 2) as usize];
+            assert_eq!(
+                unsafe { qupath_tiff_read_region(hid, 0, rx, ry, rw, rh, 0, 0, std::ptr::null(), 0, rbuf.as_mut_ptr(), rbuf.len()) },
+                0
+            );
+        }
+        let mut out_full_cached = vec![0i32; (img_w * img_h) as usize];
+        let rc_full = unsafe {
+            qupath_tiff_composite_tile_cached(
+                hid as i64, 0, 0, 0, img_w as i32, img_h as i32, 0, 0,
+                ch01.as_ptr(), 2, mins01.as_ptr(), maxs01.as_ptr(), cols01.as_ptr(),
+                0, 1.0, img_w as i32, img_h as i32, out_full_cached.as_mut_ptr(),
+            )
+        };
+        assert_eq!(rc_full, 0, "all 4 tiles including 3 edge tiles should hit TILE_RAM");
+
+        let mut out_res_cached = vec![0i32; 33 * 29];
+        let rc_res = unsafe {
+            qupath_tiff_composite_tile_cached(
+                hid as i64, 0, 0, 0, img_w as i32, img_h as i32, 0, 0,
+                ch01.as_ptr(), 2, mins01.as_ptr(), maxs01.as_ptr(), cols01.as_ptr(),
+                0, 1.0, 33, 29, out_res_cached.as_mut_ptr(),
+            )
+        };
+        assert_eq!(rc_res, 0, "resampled composite across cached edge tiles must hit TILE_RAM");
+
+        qupath_tiff_close(hid);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn overview_is_in_ram_lifecycle_and_tile_ram_cap_tiers() {
+        let pid = std::process::id();
+        let path = std::env::temp_dir().join(format!("qupath_test_ov_ram_{pid}.tif"));
+        let tiles: [Vec<Vec<u8>>; 2] = [vec![vec![10u8; 32 * 32]; 4], vec![vec![20u8; 32 * 32]; 4]];
+        write_tiled_2ch_tiff(&path, 64, 64, 32, 32, 8, 1, 1, 1, &tiles);
+
+        let path_c = CString::new(path.to_string_lossy().as_bytes()).unwrap();
+        let hid = unsafe { qupath_tiff_open(path_c.as_ptr(), 0, std::ptr::null_mut()) };
+        assert!(hid > 0);
+
+        // Before preload -> 0 (non-blocking)
+        assert_eq!(qupath_tiff_is_overview_in_ram(hid, 0, 0), 0);
+
+        // Preload via bg_io_pool -> 1
+        assert_eq!(qupath_tiff_preload_overview(hid, 0, 0), 0);
+        assert_eq!(qupath_tiff_is_overview_in_ram(hid, 0, 0), 1);
+
+        // Evict -> 0
+        crate::cache::evict_handle_ram(hid);
+        assert_eq!(qupath_tiff_is_overview_in_ram(hid, 0, 0), 0);
+
+        // Reload and close -> 0
+        assert_eq!(qupath_tiff_preload_overview(hid, 0, 0), 0);
+        assert_eq!(qupath_tiff_is_overview_in_ram(hid, 0, 0), 1);
+        qupath_tiff_close(hid);
+        assert_eq!(qupath_tiff_is_overview_in_ram(hid, 0, 0), 0);
+        let _ = std::fs::remove_file(&path);
+
+        // Verify TILE_RAM scaling tiers
+        const GIB: u64 = 1024 * 1024 * 1024;
+        const MIB: usize = 1024 * 1024;
+        assert_eq!(tile_ram_cap_for_total_bytes(Some(4 * GIB)), 192 * MIB);
+        assert_eq!(tile_ram_cap_for_total_bytes(Some(8 * GIB)), 384 * MIB);
+        assert_eq!(tile_ram_cap_for_total_bytes(Some(12 * GIB)), 384 * MIB);
+        assert_eq!(tile_ram_cap_for_total_bytes(Some(16 * GIB)), 1024 * MIB);
+        assert_eq!(tile_ram_cap_for_total_bytes(Some(36 * GIB)), 1024 * MIB);
+        assert_eq!(tile_ram_cap_for_total_bytes(Some(48 * GIB)), 2048 * MIB);
+    }
+
+    #[test]
+    fn interleaved_u16_read_handles_unaligned_output_slice() {
+        let pid = std::process::id();
+        let path = std::env::temp_dir().join(format!("qupath_test_unaligned_u16_{pid}.tif"));
+        // Minimal stripped 4x4 3-sample interleaved UINT16 TIFF
+        let w = 4u32;
+        let h = 4u32;
+        let spp = 3u32;
+        let mut pixels = Vec::with_capacity((w * h * spp * 2) as usize);
+        for i in 0..(w * h) {
+            for c in 0..spp {
+                let v = ((i * 10 + c + 1) as u16).to_le_bytes();
+                pixels.extend_from_slice(&v);
+            }
+        }
+        let mut buf: Vec<u8> = Vec::new();
+        buf.extend_from_slice(b"II");
+        buf.extend_from_slice(&42u16.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes()); // patched IFD offset
+        let data_off = buf.len() as u32;
+        buf.extend_from_slice(&pixels);
+        let bps_off = buf.len() as u32;
+        for _ in 0..spp {
+            buf.extend_from_slice(&16u16.to_le_bytes());
+        }
+        let ifd_off = buf.len() as u32;
+        buf[4..8].copy_from_slice(&ifd_off.to_le_bytes());
+        let n_entries = 9u16;
+        buf.extend_from_slice(&n_entries.to_le_bytes());
+        let push_e = |b: &mut Vec<u8>, tag: u16, ty: u16, cnt: u32, val: u32| {
+            b.extend_from_slice(&tag.to_le_bytes());
+            b.extend_from_slice(&ty.to_le_bytes());
+            b.extend_from_slice(&cnt.to_le_bytes());
+            b.extend_from_slice(&val.to_le_bytes());
+        };
+        push_e(&mut buf, TAG_IMAGE_WIDTH, 4, 1, w);
+        push_e(&mut buf, TAG_IMAGE_LENGTH, 4, 1, h);
+        push_e(&mut buf, TAG_BITS_PER_SAMPLE, 3, spp, bps_off);
+        push_e(&mut buf, TAG_COMPRESSION, 3, 1, 1);
+        push_e(&mut buf, TAG_STRIP_OFFSETS, 4, 1, data_off);
+        push_e(&mut buf, TAG_SAMPLES_PER_PIXEL, 3, 1, spp);
+        push_e(&mut buf, TAG_ROWS_PER_STRIP, 4, 1, h);
+        push_e(&mut buf, TAG_STRIP_BYTE_COUNTS, 4, 1, pixels.len() as u32);
+        push_e(&mut buf, TAG_PLANAR_CONFIG, 3, 1, 1);
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        std::fs::write(&path, &buf).unwrap();
+
+        let handle = TiffHandle::open(path.to_str().unwrap(), 0).unwrap();
+        // Force a 1-byte misaligned destination slice (guaranteed misaligned for u16!)
+        let mut backing = vec![0u8; pixels.len() + 1];
+        let unaligned_out = &mut backing[1..];
+        handle
+            .read_level_region(0, 0, 0, w, h, 0, 0, &[0, 1, 2], unaligned_out)
+            .unwrap();
+        // Verify ch 1, pixel 3 -> 3 * 10 + 1 + 1 = 32
+        let plane_bytes = (w * h * 2) as usize;
+        let off = plane_bytes + 3 * 2;
+        let got = u16::from_ne_bytes([unaligned_out[off], unaligned_out[off + 1]]);
+        assert_eq!(got, 32);
+
         let _ = std::fs::remove_file(&path);
     }
 }

@@ -91,6 +91,19 @@ public final class RustLazyHierarchyBacking {
         return session.handle;
     }
 
+    /**
+     * Non-blocking check whether the native 16-shard R*-tree spatial index is built and ready for queries.
+     */
+    public boolean isRtreeReady() {
+        if (materialized || nLazyDetections == 0)
+            return true;
+        try {
+            return RustCore.storeIsRtreeReady(session.handle);
+        } finally {
+            java.lang.ref.Reference.reachabilityFence(session);
+        }
+    }
+
     public boolean hasDetectionsForRegion(ImageRegion region) {
         if (materialized || nLazyDetections == 0)
             return false;
@@ -101,6 +114,10 @@ public final class RustLazyHierarchyBacking {
         int z = region != null ? region.getZ() : -1;
         int t = region != null ? region.getT() : -1;
         try {
+            int any = RustCore.storeHasAny(session.handle, minX, minY, maxX, maxY, z, t, DET_KIND_MASK);
+            if (any >= 0) {
+                return any > 0;
+            }
             int[] hits = RustCore.storeQuery(session.handle, minX, minY, maxX, maxY, z, t, DET_KIND_MASK);
             return hits != null && hits.length > 0;
         } finally {

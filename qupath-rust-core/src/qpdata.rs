@@ -14,13 +14,13 @@ use memmap2::Mmap;
 use parking_lot::RwLock;
 use rayon::prelude::*;
 use rstar::{RTree, RTreeObject, AABB};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::Write;
 use std::os::raw::c_char;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
 
 use crate::{cstr_to_str, string_to_c};
 
@@ -314,6 +314,31 @@ impl ShardedRTree {
     }
 
     #[inline]
+    fn try_for_each_intersecting<F: FnMut(&StoreBox) -> bool>(
+        &self,
+        min_x: f32,
+        min_y: f32,
+        max_x: f32,
+        max_y: f32,
+        mut cb: F,
+    ) -> bool {
+        let qx1 = max_x.max(min_x);
+        let qy1 = max_y.max(min_y);
+        let env = AABB::from_corners([min_x, min_y], [qx1, qy1]);
+        for shard in &self.shards {
+            if shard.max_x < min_x || shard.min_x > qx1 || shard.max_y < min_y || shard.min_y > qy1 {
+                continue;
+            }
+            for item in shard.tree.locate_in_envelope_intersecting(&env) {
+                if !cb(item) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    #[inline]
     fn any_intersecting<F: FnMut(&StoreBox) -> bool>(
         &self,
         min_x: f32,
@@ -342,6 +367,8 @@ impl ShardedRTree {
 pub struct QpRustStore {
     mmap: Mmap,
     header: FileHeader,
+    raw_path: PathBuf,
+    canonical_path: PathBuf,
     rtree: OnceLock<ShardedRTree>,
     global_bounds: OnceLock<[f32; 4]>,
 }
@@ -349,13 +376,15 @@ pub struct QpRustStore {
 impl QpRustStore {
     pub fn open(path: &Path, expected_src_size: u64, expected_src_mtime_ms: u64) -> Result<Self, String> {
         let os_path = crate::cache::normalize_os_path(path);
+        let canonical_path = fs::canonicalize(&os_path).unwrap_or_else(|_| os_path.clone());
         let file = File::open(&os_path).map_err(|e| format!("open .qprust failed: {e}"))?;
         let mmap = unsafe { Mmap::map(&file).map_err(|e| format!("mmap .qprust failed: {e}"))? };
         let hdr_size = std::mem::size_of::<FileHeader>();
         if mmap.len() < hdr_size {
             return Err("truncated .qprust header".into());
         }
-        let header: FileHeader = *bytemuck::from_bytes(&mmap[..hdr_size]);
+        let header: FileHeader = *bytemuck::try_from_bytes(&mmap[..hdr_size])
+            .map_err(|e| format!("unaligned .qprust header: {e}"))?;
         if header.magic != MAGIC || header.version != VERSION {
             return Err("invalid .qprust magic/version".into());
         }
@@ -365,28 +394,50 @@ impl QpRustStore {
             return Err("stale .qprust cache".into());
         }
 
-        // Validate section bounds
-        let obj_bytes = (header.n_objects as usize) * std::mem::size_of::<CompactObject>();
-        let vert_bytes = (header.n_verts_f32 as usize) * 4;
-        let wkb_bytes = header.n_wkb_bytes as usize;
-        let meas_bytes = (header.n_meas_f32 as usize) * 4;
+        // Validate section bounds & alignment safely (never panic on corrupt/unaligned `.qprust`)
+        let obj_bytes = usize::try_from(header.n_objects)
+            .ok()
+            .and_then(|n| n.checked_mul(std::mem::size_of::<CompactObject>()))
+            .ok_or_else(|| "objects section size overflow".to_string())?;
+        let vert_bytes = usize::try_from(header.n_verts_f32)
+            .ok()
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| "verts section size overflow".to_string())?;
+        let wkb_bytes = usize::try_from(header.n_wkb_bytes)
+            .map_err(|_| "wkb section size overflow".to_string())?;
+        let meas_bytes = usize::try_from(header.n_meas_f32)
+            .ok()
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| "meas section size overflow".to_string())?;
+        let meta_len = usize::try_from(header.meta_json_len)
+            .map_err(|_| "meta section size overflow".to_string())?;
 
-        let check = |off: u64, len: usize| -> Result<(), String> {
-            let end = (off as usize).checked_add(len).ok_or("section overflow")?;
+        let check = |off: u64, len: usize| -> Result<usize, String> {
+            let off_u = usize::try_from(off).map_err(|_| "section offset overflow".to_string())?;
+            let end = off_u.checked_add(len).ok_or("section overflow")?;
             if end > mmap.len() {
                 return Err(format!("section out of bounds: {off}+{len} > {}", mmap.len()));
             }
-            Ok(())
+            Ok(off_u)
         };
-        check(header.meta_json_off, header.meta_json_len as usize)?;
-        check(header.objects_off, obj_bytes)?;
-        check(header.verts_off, vert_bytes)?;
-        check(header.wkb_off, wkb_bytes)?;
-        check(header.meas_off, meas_bytes)?;
+        let _ = check(header.meta_json_off, meta_len)?;
+        let obj_off = check(header.objects_off, obj_bytes)?;
+        let verts_off = check(header.verts_off, vert_bytes)?;
+        let _ = check(header.wkb_off, wkb_bytes)?;
+        let meas_off = check(header.meas_off, meas_bytes)?;
+
+        bytemuck::try_cast_slice::<u8, CompactObject>(&mmap[obj_off..obj_off + obj_bytes])
+            .map_err(|e| format!("unaligned objects section: {e}"))?;
+        bytemuck::try_cast_slice::<u8, f32>(&mmap[verts_off..verts_off + vert_bytes])
+            .map_err(|e| format!("unaligned verts section: {e}"))?;
+        bytemuck::try_cast_slice::<u8, f32>(&mmap[meas_off..meas_off + meas_bytes])
+            .map_err(|e| format!("unaligned meas section: {e}"))?;
 
         Ok(Self {
             mmap,
             header,
+            raw_path: os_path,
+            canonical_path,
             rtree: OnceLock::new(),
             global_bounds: OnceLock::new(),
         })
@@ -403,14 +454,14 @@ impl QpRustStore {
     pub fn objects(&self) -> &[CompactObject] {
         let off = self.header.objects_off as usize;
         let len = (self.header.n_objects as usize) * std::mem::size_of::<CompactObject>();
-        bytemuck::cast_slice(&self.mmap[off..off + len])
+        bytemuck::try_cast_slice(&self.mmap[off..off + len]).unwrap_or(&[])
     }
 
     #[inline]
     pub fn verts(&self) -> &[f32] {
         let off = self.header.verts_off as usize;
         let len = (self.header.n_verts_f32 as usize) * 4;
-        bytemuck::cast_slice(&self.mmap[off..off + len])
+        bytemuck::try_cast_slice(&self.mmap[off..off + len]).unwrap_or(&[])
     }
 
     #[inline]
@@ -424,7 +475,7 @@ impl QpRustStore {
     pub fn meas(&self) -> &[f32] {
         let off = self.header.meas_off as usize;
         let len = (self.header.n_meas_f32 as usize) * 4;
-        bytemuck::cast_slice(&self.mmap[off..off + len])
+        bytemuck::try_cast_slice(&self.mmap[off..off + len]).unwrap_or(&[])
     }
 
     pub(crate) fn rtree(&self) -> &ShardedRTree {
@@ -445,6 +496,7 @@ impl QpRustStore {
                         let mut b = ident();
                         for o in chunk {
                             if o.roi_kind != ROI_NONE
+                                && o.kind < 32
                                 && (det_mask & (1u32 << o.kind)) != 0
                                 && o.min_x.is_finite()
                                 && o.min_y.is_finite()
@@ -464,6 +516,7 @@ impl QpRustStore {
                 let mut b = ident();
                 for o in objs {
                     if o.roi_kind != ROI_NONE
+                        && o.kind < 32
                         && (det_mask & (1u32 << o.kind)) != 0
                         && o.min_x.is_finite()
                         && o.min_y.is_finite()
@@ -490,12 +543,34 @@ pub(crate) fn align8(x: usize) -> usize {
 // Handle registry & atomic .qprust writer
 // ============================================================================
 
+type StoreDedupKey = (PathBuf, u64, u128);
+
 static STORE_REG: OnceLock<RwLock<HashMap<u64, Arc<QpRustStore>>>> = OnceLock::new();
+static STORE_DEDUP: OnceLock<RwLock<HashMap<StoreDedupKey, Weak<QpRustStore>>>> = OnceLock::new();
 static STORE_NEXT_ID: AtomicU64 = AtomicU64::new(1);
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn store_reg() -> &'static RwLock<HashMap<u64, Arc<QpRustStore>>> {
     STORE_REG.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn store_dedup() -> &'static RwLock<HashMap<StoreDedupKey, Weak<QpRustStore>>> {
+    STORE_DEDUP.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+/// Return all currently open/memory-mapped `.qprust` paths in `STORE_REG` so the local disk cache
+/// pruner never deletes a live memory-mapped store (preventing Windows NTFS `STATUS_DELETE_PENDING`).
+pub(crate) fn open_store_paths() -> HashSet<PathBuf> {
+    let Some(lock) = STORE_REG.get() else {
+        return HashSet::new();
+    };
+    let reg = lock.read();
+    let mut paths = HashSet::with_capacity(reg.len() * 2);
+    for store in reg.values() {
+        paths.insert(store.raw_path.clone());
+        paths.insert(store.canonical_path.clone());
+    }
+    paths
 }
 
 pub(crate) fn get_store(handle_id: u64) -> Option<Arc<QpRustStore>> {
@@ -667,13 +742,57 @@ pub unsafe extern "C" fn qupath_store_open(
     expected_src_size: u64,
     expected_src_mtime_ms: u64,
 ) -> u64 {
+    crate::init_rayon_once();
     let Some(path_str) = (unsafe { cstr_to_str(path) }) else {
         return 0;
     };
-    match QpRustStore::open(Path::new(path_str), expected_src_size, expected_src_mtime_ms) {
-        Ok(store) => {
+    let p = Path::new(path_str);
+    let os_path = crate::cache::normalize_os_path(p);
+    let dedup_key: Option<StoreDedupKey> = fs::metadata(&os_path).ok().map(|meta| {
+        let canon = fs::canonicalize(&os_path).unwrap_or_else(|_| os_path.clone());
+        (canon, meta.len(), crate::cache::file_mtime_nanos(&meta))
+    });
+
+    if let Some(ref key) = dedup_key {
+        let existing = store_dedup()
+            .read()
+            .get(key)
+            .and_then(|w| w.upgrade());
+        if let Some(store) = existing {
+            if expected_src_size > 0
+                && (store.header.src_size != expected_src_size
+                    || store.header.src_mtime_ms != expected_src_mtime_ms)
+            {
+                return 0;
+            }
             let id = STORE_NEXT_ID.fetch_add(1, Ordering::Relaxed);
-            store_reg().write().insert(id, Arc::new(store));
+            store_reg().write().insert(id, store);
+            return id;
+        }
+    }
+
+    match QpRustStore::open(p, expected_src_size, expected_src_mtime_ms) {
+        Ok(store) => {
+            let new_arc = Arc::new(store);
+            let mut dropped_dup: Option<Arc<QpRustStore>> = None;
+            let final_arc = if let Some(key) = dedup_key {
+                let mut dedup = store_dedup().write();
+                if dedup.len() >= 64 {
+                    dedup.retain(|_, w| w.strong_count() > 0);
+                }
+                if let Some(existing) = dedup.get(&key).and_then(|w| w.upgrade()) {
+                    dropped_dup = Some(new_arc);
+                    existing
+                } else {
+                    dedup.insert(key, Arc::downgrade(&new_arc));
+                    new_arc
+                }
+            } else {
+                new_arc
+            };
+            drop(dropped_dup);
+            let id = STORE_NEXT_ID.fetch_add(1, Ordering::Relaxed);
+            store_reg().write().insert(id, final_arc);
             id
         }
         Err(_) => 0,
@@ -728,11 +847,22 @@ pub extern "C" fn qupath_store_meta_json(handle_id: u64) -> *mut c_char {
 /// Pre-warm the 16-shard off-heap R*-tree on a background thread.
 #[unsafe(no_mangle)]
 pub extern "C" fn qupath_store_warm_rtree(handle_id: u64) -> i32 {
+    crate::init_rayon_once();
     let Some(s) = get_store(handle_id) else {
         return -1;
     };
     let _ = s.rtree();
     0
+}
+
+/// Non-blocking check whether the store's 16-shard R*-tree is already initialized.
+/// Returns `1` if ready, `0` otherwise. NEVER blocks!
+#[unsafe(no_mangle)]
+pub extern "C" fn qupath_store_is_rtree_ready(handle_id: u64) -> i32 {
+    let Some(s) = get_store(handle_id) else {
+        return 0;
+    };
+    if s.rtree.get().is_some() { 1 } else { 0 }
 }
 
 /// Fast existence check for objects intersecting `[min_x, min_y, max_x, max_y]` matching `z`/`t`/`type_mask`.
@@ -754,6 +884,9 @@ pub extern "C" fn qupath_store_has_any(
     let Some(s) = get_store(handle_id as u64) else {
         return -1;
     };
+    if !min_x.is_finite() || !min_y.is_finite() || !max_x.is_finite() || !max_y.is_finite() {
+        return 0;
+    }
     let kind_mask = type_mask as u32;
     let tree = s.rtree();
     let found = tree.any_intersecting(min_x, min_y, max_x, max_y, |item| {
@@ -763,7 +896,7 @@ pub extern "C" fn qupath_store_has_any(
         if t >= 0 && item.t != t {
             return false;
         }
-        if kind_mask != 0 && (kind_mask & (1u32 << item.kind)) == 0 {
+        if kind_mask != 0 && (item.kind >= 32 || (kind_mask & (1u32 << item.kind)) == 0) {
             return false;
         }
         true
@@ -788,6 +921,9 @@ pub unsafe extern "C" fn qupath_store_query(
     let Some(s) = get_store(handle_id) else {
         return 0;
     };
+    if !min_x.is_finite() || !min_y.is_finite() || !max_x.is_finite() || !max_y.is_finite() {
+        return 0;
+    }
     let tree = s.rtree();
     let out = if out_ids_ptr.is_null() || out_cap == 0 {
         &mut [][..]
@@ -802,7 +938,7 @@ pub unsafe extern "C" fn qupath_store_query(
         if t >= 0 && item.t != t {
             return;
         }
-        if kind_mask != 0 && (kind_mask & (1u32 << item.kind)) == 0 {
+        if kind_mask != 0 && (item.kind >= 32 || (kind_mask & (1u32 << item.kind)) == 0) {
             return;
         }
         if total < out.len() {
@@ -811,6 +947,64 @@ pub unsafe extern "C" fn qupath_store_query(
         total += 1;
     });
     total
+}
+
+/// Query objects in a `.qprust` store with an early-exit hit cap across all 16 R*-tree shards.
+/// - Returns `-1` on invalid handle or non-finite bounds.
+/// - Returns `>= 0` (exact total count `<= max_hits`, writing `min(count, out_cap)` IDs to `out_ids_ptr`).
+/// - Returns `-100` immediately as soon as matching count exceeds `max_hits` (`max_hits <= 0` treated as 0).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn qupath_store_query_capped(
+    handle_id: u64,
+    min_x: f32,
+    min_y: f32,
+    max_x: f32,
+    max_y: f32,
+    z: i32,
+    t: i32,
+    kind_mask: u32,
+    max_hits: i32,
+    out_ids_ptr: *mut u32,
+    out_cap: usize,
+) -> i64 {
+    if !min_x.is_finite() || !min_y.is_finite() || !max_x.is_finite() || !max_y.is_finite() {
+        return -1;
+    }
+    let Some(s) = get_store(handle_id) else {
+        return -1;
+    };
+    let limit = if max_hits <= 0 { 0usize } else { max_hits as usize };
+    let out = if out_ids_ptr.is_null() || out_cap == 0 {
+        &mut [][..]
+    } else {
+        unsafe { std::slice::from_raw_parts_mut(out_ids_ptr, out_cap) }
+    };
+    let tree = s.rtree();
+    let mut total = 0usize;
+    let completed = tree.try_for_each_intersecting(min_x, min_y, max_x, max_y, |item| {
+        if z >= 0 && item.z != z {
+            return true;
+        }
+        if t >= 0 && item.t != t {
+            return true;
+        }
+        if kind_mask != 0 && (item.kind >= 32 || (kind_mask & (1u32 << item.kind)) == 0) {
+            return true;
+        }
+        if total >= limit {
+            return false;
+        }
+        if total < out.len() {
+            out[total] = item.idx;
+        }
+        total += 1;
+        true
+    });
+    if !completed {
+        -100
+    } else {
+        total as i64
+    }
 }
 
 /// Query objects in a `.qprust` store whose centroids fall inside a polygon `[x0, y0, x1, y1, ...]`.
@@ -841,13 +1035,16 @@ pub unsafe extern "C" fn qupath_store_filter_polygon(
     while i + 1 < poly_verts.len() {
         let vx = poly_verts[i];
         let vy = poly_verts[i + 1];
+        if !vx.is_finite() || !vy.is_finite() {
+            return 0;
+        }
         if vx < min_x { min_x = vx; }
         if vx > max_x { max_x = vx; }
         if vy < min_y { min_y = vy; }
         if vy > max_y { max_y = vy; }
         i += 2;
     }
-    if !min_x.is_finite() || !min_y.is_finite() {
+    if !min_x.is_finite() || !min_y.is_finite() || !max_x.is_finite() || !max_y.is_finite() {
         return 0;
     }
 
@@ -862,7 +1059,7 @@ pub unsafe extern "C" fn qupath_store_filter_polygon(
         if t >= 0 && item.t != t {
             return;
         }
-        if kind_mask != 0 && (kind_mask & (1u32 << item.kind)) == 0 {
+        if kind_mask != 0 && (item.kind >= 32 || (kind_mask & (1u32 << item.kind)) == 0) {
             return;
         }
         candidates.push(item.idx);
@@ -914,8 +1111,14 @@ fn rasterize_wkb_rings<F: FnMut(&[f32])>(wkb: &[u8], mut cb: F) -> bool {
         *pos += 8;
         Some(if le { f64::from_le_bytes(s) } else { f64::from_be_bytes(s) })
     }
-    fn parse_poly<F: FnMut(&[f32])>(b: &[u8], pos: &mut usize, ring_buf: &mut Vec<f32>, cb: &mut F) -> bool {
-        if *pos >= b.len() { return false; }
+    fn parse_poly<F: FnMut(&[f32])>(
+        b: &[u8],
+        pos: &mut usize,
+        ring_buf: &mut Vec<f32>,
+        depth: usize,
+        cb: &mut F,
+    ) -> bool {
+        if depth > 16 || *pos >= b.len() { return false; }
         let le = b[*pos] == 1;
         *pos += 1;
         let Some(gtype_raw) = read_u32(b, pos, le) else { return false; };
@@ -927,13 +1130,24 @@ fn rasterize_wkb_rings<F: FnMut(&[f32])>(wkb: &[u8], mut cb: F) -> bool {
         }
         // Bug #6a fix: preserve full 16-bit ISO WKB type before `% 1000` (e.g. 1003 -> 3)
         let gtype = (gtype_raw & 0xFFFF) % 1000;
-        let extra_doubles = (if has_z { 1 } else { 0 }) + (if has_m { 1 } else { 0 });
+        let extra_doubles = (if has_z { 1usize } else { 0 }) + (if has_m { 1usize } else { 0 });
+        let bytes_per_pt = (2 + extra_doubles) * 8;
         match gtype {
             3 => {
                 // Polygon
                 let Some(n_rings) = read_u32(b, pos, le) else { return false; };
+                if (n_rings as usize).saturating_mul(4) > b.len().saturating_sub(*pos) {
+                    return false;
+                }
                 for r in 0..n_rings {
                     let Some(n_pts) = read_u32(b, pos, le) else { return false; };
+                    let remaining = b.len().saturating_sub(*pos);
+                    let Some(needed_bytes) = (n_pts as usize).checked_mul(bytes_per_pt) else {
+                        return false;
+                    };
+                    if needed_bytes > remaining {
+                        return false;
+                    }
                     if r == 0 {
                         ring_buf.clear();
                         ring_buf.reserve((n_pts as usize) * 2);
@@ -949,9 +1163,7 @@ fn rasterize_wkb_rings<F: FnMut(&[f32])>(wkb: &[u8], mut cb: F) -> bool {
                             cb(ring_buf);
                         }
                     } else {
-                        let skip = (n_pts as usize) * (2 + extra_doubles) * 8;
-                        if *pos + skip > b.len() { return false; }
-                        *pos += skip;
+                        *pos += needed_bytes;
                     }
                 }
                 true
@@ -959,8 +1171,11 @@ fn rasterize_wkb_rings<F: FnMut(&[f32])>(wkb: &[u8], mut cb: F) -> bool {
             6 => {
                 // MultiPolygon
                 let Some(n_geoms) = read_u32(b, pos, le) else { return false; };
+                if (n_geoms as usize).saturating_mul(5) > b.len().saturating_sub(*pos) {
+                    return false;
+                }
                 for _ in 0..n_geoms {
-                    if !parse_poly(b, pos, ring_buf, cb) {
+                    if !parse_poly(b, pos, ring_buf, depth + 1, cb) {
                         return false;
                     }
                 }
@@ -970,7 +1185,7 @@ fn rasterize_wkb_rings<F: FnMut(&[f32])>(wkb: &[u8], mut cb: F) -> bool {
         }
     }
     let mut ring_buf = Vec::with_capacity(128);
-    parse_poly(wkb, &mut pos, &mut ring_buf, &mut cb)
+    parse_poly(wkb, &mut pos, &mut ring_buf, 0, &mut cb)
 }
 
 #[derive(serde::Serialize)]
@@ -1101,32 +1316,55 @@ impl RasterScratch {
 }
 
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn draw_line_bresenham_strip(
     strip_buf: &mut [u32],
     tw: usize,
+    th: usize,
     strip_y0: usize,
     strip_y1: usize,
-    mut x0: i32,
-    mut y0: i32,
-    x1: i32,
-    y1: i32,
+    fx0: f64,
+    fy0: f64,
+    fx1: f64,
+    fy1: f64,
     color: u32,
 ) {
-    let sy0 = strip_y0 as i32;
-    let sy1 = strip_y1 as i32;
+    if !fx0.is_finite() || !fy0.is_finite() || !fx1.is_finite() || !fy1.is_finite() {
+        return;
+    }
+    let sy0_f = strip_y0 as f64;
+    let sy1_f = strip_y1 as f64;
+    if (fy0 < sy0_f - 1.0 && fy1 < sy0_f - 1.0) || (fy0 > sy1_f && fy1 > sy1_f) {
+        return;
+    }
+    // Clip against the full tile `[0, tw] x [0, th]` using exact `f64` Liang-Barsky BEFORE
+    // integer conversion so both single-threaded and strip-parallel paths produce pixel-identical
+    // Bresenham steps across strip seams and overflow/infinite-loops are mathematically impossible.
+    let Some((cx0, cy0, cx1, cy1)) =
+        crate::spatial::clip_line_liang_barsky(fx0, fy0, fx1, fy1, 0.0, 0.0, tw as f64, th as f64)
+    else {
+        return;
+    };
+    let mut x0 = cx0.round() as i64;
+    let mut y0 = cy0.round() as i64;
+    let x1 = cx1.round() as i64;
+    let y1 = cy1.round() as i64;
+    let sy0 = strip_y0 as i64;
+    let sy1 = strip_y1 as i64;
     if (y0 < sy0 && y1 < sy0) || (y0 >= sy1 && y1 >= sy1) {
         return;
     }
-    let wi = tw as i32;
+    let wi = tw as i64;
     if (x0 < 0 && x1 < 0) || (x0 >= wi && x1 >= wi) {
         return;
     }
     let dx = (x1 - x0).abs();
-    let sx = if x0 < x1 { 1 } else { -1 };
+    let sx = if x0 < x1 { 1i64 } else { -1i64 };
     let dy = -(y1 - y0).abs();
-    let sy = if y0 < y1 { 1 } else { -1 };
+    let sy = if y0 < y1 { 1i64 } else { -1i64 };
     let mut err = dx + dy;
-    loop {
+    let max_steps = (tw + th).saturating_mul(2).saturating_add(8);
+    for _ in 0..max_steps {
         if x0 >= 0 && x0 < wi && y0 >= sy0 && y0 < sy1 {
             strip_buf[((y0 - sy0) as usize) * tw + (x0 as usize)] = color;
         }
@@ -1146,9 +1384,11 @@ fn draw_line_bresenham_strip(
 }
 
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn rasterize_polygon_verts_strip(
     strip_buf: &mut [u32],
     tw: usize,
+    th: usize,
     strip_y0: usize,
     strip_y1: usize,
     origin_x: f32,
@@ -1177,8 +1417,16 @@ fn rasterize_polygon_verts_strip(
     let mut max_y = f32::NEG_INFINITY;
 
     for i in 0..n_v {
-        let x = (verts[i * 2] - origin_x) * inv_ds;
-        let y = (verts[i * 2 + 1] - origin_y) * inv_ds;
+        let vx = verts[i * 2];
+        let vy = verts[i * 2 + 1];
+        if !vx.is_finite() || !vy.is_finite() {
+            return;
+        }
+        let x = (vx - origin_x) * inv_ds;
+        let y = (vy - origin_y) * inv_ds;
+        if !x.is_finite() || !y.is_finite() {
+            return;
+        }
         scratch.xs.push(x);
         scratch.ys.push(y);
         if x < min_x { min_x = x; }
@@ -1303,12 +1551,13 @@ fn rasterize_polygon_verts_strip(
             draw_line_bresenham_strip(
                 strip_buf,
                 tw,
+                th,
                 strip_y0,
                 strip_y1,
-                scratch.xs[i].round() as i32,
-                scratch.ys[i].round() as i32,
-                scratch.xs[j].round() as i32,
-                scratch.ys[j].round() as i32,
+                scratch.xs[i] as f64,
+                scratch.ys[i] as f64,
+                scratch.xs[j] as f64,
+                scratch.ys[j] as f64,
                 stroke_col,
             );
         }
@@ -1317,6 +1566,7 @@ fn rasterize_polygon_verts_strip(
 
 struct RasterParams<'a> {
     tw: usize,
+    th: usize,
     origin_x: f32,
     origin_y: f32,
     downsample: f32,
@@ -1448,7 +1698,7 @@ fn rasterize_one_object_strip(
                 let l0 = len as usize;
                 if l0 >= 4 && o0 + l0 <= p.verts.len() {
                     rasterize_polygon_verts_strip(
-                        buf, p.tw, strip_y0, strip_y1, p.origin_x, p.origin_y, p.inv_ds,
+                        buf, p.tw, p.th, strip_y0, strip_y1, p.origin_x, p.origin_y, p.inv_ds,
                         &p.verts[o0..o0 + l0], argb, p.do_fill, p.do_stroke, p.fill_alpha, sc,
                     );
                 }
@@ -1461,7 +1711,7 @@ fn rasterize_one_object_strip(
                 sc.rect_verts[6] = min_x; sc.rect_verts[7] = max_y;
                 let rv = sc.rect_verts;
                 rasterize_polygon_verts_strip(
-                    buf, p.tw, strip_y0, strip_y1, p.origin_x, p.origin_y, p.inv_ds,
+                    buf, p.tw, p.th, strip_y0, strip_y1, p.origin_x, p.origin_y, p.inv_ds,
                     &rv, argb, p.do_fill, p.do_stroke, p.fill_alpha, sc,
                 );
                 true
@@ -1478,7 +1728,7 @@ fn rasterize_one_object_strip(
                     ev[k * 2 + 1] = cy + ry * ang.sin();
                 }
                 rasterize_polygon_verts_strip(
-                    buf, p.tw, strip_y0, strip_y1, p.origin_x, p.origin_y, p.inv_ds,
+                    buf, p.tw, p.th, strip_y0, strip_y1, p.origin_x, p.origin_y, p.inv_ds,
                     &ev, argb, p.do_fill, p.do_stroke, p.fill_alpha, sc,
                 );
                 true
@@ -1489,7 +1739,7 @@ fn rasterize_one_object_strip(
                 if l0 > 0 && o0 + l0 <= p.wkb_all.len() {
                     rasterize_wkb_rings(&p.wkb_all[o0..o0 + l0], |ring| {
                         rasterize_polygon_verts_strip(
-                            buf, p.tw, strip_y0, strip_y1, p.origin_x, p.origin_y, p.inv_ds,
+                            buf, p.tw, p.th, strip_y0, strip_y1, p.origin_x, p.origin_y, p.inv_ds,
                             ring, argb, p.do_fill, p.do_stroke, p.fill_alpha, sc,
                         );
                     })
@@ -1547,9 +1797,103 @@ fn rasterize_one_object_strip(
     }
 }
 
+/// Parallelize strip rasterization over pre-binned per-strip object buckets (1x scan instead of 32x).
+fn rasterize_binned_strips(
+    out: &mut [u32],
+    objs: &[CompactObject],
+    params: &RasterParams<'_>,
+    strip_rows: usize,
+    buckets: &[Vec<u32>],
+) -> i32 {
+    let tw = params.tw;
+    let origin_y = params.origin_y;
+    let downsample = params.downsample;
+    let unsupported = AtomicBool::new(false);
+
+    let total_drawn: i32 = out
+        .par_chunks_mut(strip_rows * tw)
+        .enumerate()
+        .map(|(si, strip_buf)| {
+            let strip_y0 = si * strip_rows;
+            let actual_rows = strip_buf.len() / tw;
+            let strip_y1 = strip_y0 + actual_rows;
+            let strip_img_y0 = origin_y + (strip_y0 as f32) * downsample;
+            let strip_img_y1 = origin_y + (strip_y1 as f32) * downsample;
+            let bucket = &buckets[si];
+            if bucket.is_empty() {
+                return 0;
+            }
+
+            let mut scratch = RasterScratch::new();
+            let mut local_drawn: i32 = 0;
+
+            for &idx in bucket {
+                if unsupported.load(Ordering::Relaxed) {
+                    return 0;
+                }
+                let o = &objs[idx as usize];
+                match rasterize_one_object_strip(o, params, strip_buf, strip_y0, strip_y1, &mut scratch) {
+                    Ok(true) => {
+                        let ref_y = if params.centroids_only { o.centroid_y } else { o.min_y };
+                        if (strip_y0 == 0 && ref_y < strip_img_y1)
+                            || (ref_y >= strip_img_y0 && ref_y < strip_img_y1)
+                        {
+                            local_drawn += 1;
+                        }
+                    }
+                    Ok(false) => {}
+                    Err(()) => {
+                        unsupported.store(true, Ordering::Relaxed);
+                        return 0;
+                    }
+                }
+            }
+            local_drawn
+        })
+        .sum();
+
+    if unsupported.load(Ordering::Relaxed) {
+        -9
+    } else {
+        total_drawn
+    }
+}
+
+#[inline]
+fn bin_object_into_strips(
+    idx: u32,
+    o: &CompactObject,
+    params: &RasterParams<'_>,
+    strip_rows: usize,
+    actual_strips: usize,
+    buckets: &mut [Vec<u32>],
+) {
+    let (oy_min, oy_max) = if params.centroids_only {
+        if !o.centroid_y.is_finite() {
+            return;
+        }
+        (o.centroid_y, o.centroid_y)
+    } else {
+        if !o.min_y.is_finite() || !o.max_y.is_finite() {
+            return;
+        }
+        (o.min_y, o.max_y)
+    };
+    let ty_min = (oy_min - params.origin_y) * params.inv_ds - 2.0;
+    let ty_max = (oy_max - params.origin_y) * params.inv_ds + 2.0;
+    if !ty_min.is_finite() || !ty_max.is_finite() || ty_max < 0.0 || ty_min >= params.th as f32 {
+        return;
+    }
+    let s_lo = ((ty_min.floor().max(0.0) as usize) / strip_rows).min(actual_strips - 1);
+    let s_hi = ((ty_max.ceil().max(0.0) as usize) / strip_rows).min(actual_strips - 1);
+    for b in &mut buckets[s_lo..=s_hi] {
+        b.push(idx);
+    }
+}
+
 /// Zero-copy direct-from-mmap detection overlay tile rasterizer!
 /// Supports:
-/// - Parallel overview bypass when viewport covers >50% of slide or >32k cells hit (disjoint horizontal strips).
+/// - Parallel overview bypass when viewport covers >50% of slide or >32k cells hit (single-pass strip binning).
 /// - Fast SWAR alpha blend + precomputed edge slopes + inline insertion sort.
 /// - `flags`: bit 0=fill, bit 1=stroke, bit 2=show_boundaries, bit 3=show_nuclei, bit 4=hide_unclassified, bit 5=CENTROIDS.
 ///
@@ -1574,7 +1918,15 @@ pub unsafe extern "C" fn qupath_store_rasterize_tile(
     n_classes: u32,
     out_argb_ptr: *mut u32,
 ) -> i32 {
-    if out_argb_ptr.is_null() || tile_w == 0 || tile_h == 0 || downsample <= 0.0 {
+    crate::init_rayon_once();
+    if out_argb_ptr.is_null()
+        || tile_w == 0
+        || tile_h == 0
+        || !origin_x.is_finite()
+        || !origin_y.is_finite()
+        || !downsample.is_finite()
+        || downsample <= 0.0
+    {
         return -1;
     }
     let Some(s) = get_store(handle_id) else {
@@ -1583,7 +1935,10 @@ pub unsafe extern "C" fn qupath_store_rasterize_tile(
 
     let tw = tile_w as usize;
     let th = tile_h as usize;
-    let out = unsafe { std::slice::from_raw_parts_mut(out_argb_ptr, tw * th) };
+    let Some(n_out) = tw.checked_mul(th) else {
+        return -1;
+    };
+    let out = unsafe { std::slice::from_raw_parts_mut(out_argb_ptr, n_out) };
 
     let nc = n_classes as usize;
     let class_colors: &[u32] = if nc > 0 && !class_colors_ptr.is_null() {
@@ -1600,10 +1955,14 @@ pub unsafe extern "C" fn qupath_store_rasterize_tile(
     let inv_ds = 1.0f32 / downsample;
     let max_x_img = origin_x + (tile_w as f32) * downsample;
     let max_y_img = origin_y + (tile_h as f32) * downsample;
+    if !inv_ds.is_finite() || !max_x_img.is_finite() || !max_y_img.is_finite() {
+        return -1;
+    }
 
     let objs = s.objects();
     let params = RasterParams {
         tw,
+        th,
         origin_x,
         origin_y,
         downsample,
@@ -1627,7 +1986,7 @@ pub unsafe extern "C" fn qupath_store_rasterize_tile(
 
     let det_mask: u32 = (1u32 << KIND_DETECTION) | (1u32 << KIND_CELL) | (1u32 << KIND_TILE);
 
-    // Check if viewport covers >50% of slide: bypass R*-tree pointer-chasing and scan flat `objs` in parallel strips!
+    // Check if viewport covers >50% of slide: single-pass strip bin flat `objs`, then parallelize across strips!
     let gb = s.global_bounds();
     let slide_area = (gb[2] - gb[0]).max(0.0) * (gb[3] - gb[1]).max(0.0);
     let covers_half_slide = objs.len() >= 4096 && slide_area > 0.0 && {
@@ -1639,66 +1998,29 @@ pub unsafe extern "C" fn qupath_store_rasterize_tile(
     if covers_half_slide && th >= 32 {
         let n_strips = (rayon::current_num_threads() * 2).min(th / 16).max(1);
         let strip_rows = th.div_ceil(n_strips);
-        let unsupported = AtomicBool::new(false);
+        let actual_strips = th.div_ceil(strip_rows);
+        let cap_hint = (objs.len() / actual_strips).max(64);
+        let mut buckets: Vec<Vec<u32>> = (0..actual_strips)
+            .map(|_| Vec::with_capacity(cap_hint))
+            .collect();
 
-        let total_drawn: i32 = out
-            .par_chunks_mut(strip_rows * tw)
-            .enumerate()
-            .map(|(si, strip_buf)| {
-                let strip_y0 = si * strip_rows;
-                let actual_rows = strip_buf.len() / tw;
-                let strip_y1 = strip_y0 + actual_rows;
-                let strip_img_y0 = origin_y + (strip_y0 as f32) * downsample;
-                let strip_img_y1 = origin_y + (strip_y1 as f32) * downsample;
-                // Pad vertical bounds slightly for 1-px stroke / 3x3 centroid bleed across strip edges
-                let pad_y = 2.0 * downsample;
-                let qy0 = strip_img_y0 - pad_y;
-                let qy1 = strip_img_y1 + pad_y;
-
-                let mut scratch = RasterScratch::new();
-                let mut local_drawn: i32 = 0;
-
-                for o in objs {
-                    if unsupported.load(Ordering::Relaxed) {
-                        return 0;
-                    }
-                    if o.roi_kind == ROI_NONE || (det_mask & (1u32 << o.kind)) == 0 {
-                        continue;
-                    }
-                    if params.z >= 0 && o.z != params.z {
-                        continue;
-                    }
-                    if params.t >= 0 && o.t != params.t {
-                        continue;
-                    }
-                    if o.max_x < origin_x || o.min_x > max_x_img || o.max_y < qy0 || o.min_y > qy1 {
-                        continue;
-                    }
-                    match rasterize_one_object_strip(o, &params, strip_buf, strip_y0, strip_y1, &mut scratch) {
-                        Ok(true) => {
-                            // Count each visible object exactly once in the strip containing its top edge
-                            let ref_y = if params.centroids_only { o.centroid_y } else { o.min_y };
-                            if (strip_y0 == 0 && ref_y < strip_img_y1)
-                                || (ref_y >= strip_img_y0 && ref_y < strip_img_y1)
-                            {
-                                local_drawn += 1;
-                            }
-                        }
-                        Ok(false) => {}
-                        Err(()) => {
-                            unsupported.store(true, Ordering::Relaxed);
-                            return 0;
-                        }
-                    }
-                }
-                local_drawn
-            })
-            .sum();
-
-        if unsupported.load(Ordering::Relaxed) {
-            return -9;
+        for (idx, o) in objs.iter().enumerate() {
+            if o.roi_kind == ROI_NONE || o.kind >= 32 || (det_mask & (1u32 << o.kind)) == 0 {
+                continue;
+            }
+            if params.z >= 0 && o.z != params.z {
+                continue;
+            }
+            if params.t >= 0 && o.t != params.t {
+                continue;
+            }
+            if !o.min_x.is_finite() || !o.max_x.is_finite() || o.max_x < origin_x || o.min_x > max_x_img {
+                continue;
+            }
+            bin_object_into_strips(idx as u32, o, &params, strip_rows, actual_strips, &mut buckets);
         }
-        return total_drawn;
+
+        return rasterize_binned_strips(out, objs, &params, strip_rows, &buckets);
     }
 
     // Standard R*-tree query path
@@ -1711,66 +2033,28 @@ pub unsafe extern "C" fn qupath_store_rasterize_tile(
         if t >= 0 && item.t != t {
             return;
         }
-        if (det_mask & (1u32 << item.kind)) == 0 {
+        if item.kind >= 32 || (det_mask & (1u32 << item.kind)) == 0 {
             return;
         }
         hits.push(item.idx);
     });
 
-    // If >32k cells hit, parallelize across disjoint horizontal strips with Rayon!
+    // If >32k cells hit, single-pass strip bin `hits`, then parallelize across disjoint horizontal strips!
     if hits.len() > 32_768 && th >= 32 {
         let n_strips = (rayon::current_num_threads() * 2).min(th / 16).max(1);
         let strip_rows = th.div_ceil(n_strips);
-        let unsupported = AtomicBool::new(false);
+        let actual_strips = th.div_ceil(strip_rows);
+        let cap_hint = (hits.len() / actual_strips).max(64);
+        let mut buckets: Vec<Vec<u32>> = (0..actual_strips)
+            .map(|_| Vec::with_capacity(cap_hint))
+            .collect();
 
-        let total_drawn: i32 = out
-            .par_chunks_mut(strip_rows * tw)
-            .enumerate()
-            .map(|(si, strip_buf)| {
-                let strip_y0 = si * strip_rows;
-                let actual_rows = strip_buf.len() / tw;
-                let strip_y1 = strip_y0 + actual_rows;
-                let strip_img_y0 = origin_y + (strip_y0 as f32) * downsample;
-                let strip_img_y1 = origin_y + (strip_y1 as f32) * downsample;
-                let pad_y = 2.0 * downsample;
-                let qy0 = strip_img_y0 - pad_y;
-                let qy1 = strip_img_y1 + pad_y;
-
-                let mut scratch = RasterScratch::new();
-                let mut local_drawn: i32 = 0;
-
-                for &idx in &hits {
-                    if unsupported.load(Ordering::Relaxed) {
-                        return 0;
-                    }
-                    let o = &objs[idx as usize];
-                    if o.max_y < qy0 || o.min_y > qy1 {
-                        continue;
-                    }
-                    match rasterize_one_object_strip(o, &params, strip_buf, strip_y0, strip_y1, &mut scratch) {
-                        Ok(true) => {
-                            let ref_y = if params.centroids_only { o.centroid_y } else { o.min_y };
-                            if (strip_y0 == 0 && ref_y < strip_img_y1)
-                                || (ref_y >= strip_img_y0 && ref_y < strip_img_y1)
-                            {
-                                local_drawn += 1;
-                            }
-                        }
-                        Ok(false) => {}
-                        Err(()) => {
-                            unsupported.store(true, Ordering::Relaxed);
-                            return 0;
-                        }
-                    }
-                }
-                local_drawn
-            })
-            .sum();
-
-        if unsupported.load(Ordering::Relaxed) {
-            return -9;
+        for &idx in &hits {
+            let o = &objs[idx as usize];
+            bin_object_into_strips(idx, o, &params, strip_rows, actual_strips, &mut buckets);
         }
-        return total_drawn;
+
+        return rasterize_binned_strips(out, objs, &params, strip_rows, &buckets);
     }
 
     // Sequential fast path for <= 32k hits (zero thread-spawn overhead)
@@ -1790,7 +2074,13 @@ pub unsafe extern "C" fn qupath_store_rasterize_tile(
 
 #[unsafe(no_mangle)]
 pub extern "C" fn qupath_store_close(handle_id: u64) {
-    store_reg().write().remove(&handle_id);
+    let removed = store_reg().write().remove(&handle_id);
+    // Drop Mmap + 16-shard R*-tree outside global RwLock::write()!
+    drop(removed);
+    if let Some(lock) = STORE_DEDUP.get() {
+        let mut dedup = lock.write();
+        dedup.retain(|_, w| w.strong_count() > 0);
+    }
 }
 
 #[cfg(test)]
@@ -2060,6 +2350,432 @@ mod tests {
         assert_eq!(buf[10 * 100 + 50], 0, "cell top edge must NOT be painted as nucleus");
 
         qupath_store_close(handle);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn rtree_ready_and_query_capped_early_exit() {
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!("qupath_test_capped_{}.qprust", std::process::id()));
+        let path_c = CString::new(path.to_string_lossy().as_bytes()).unwrap();
+
+        let mut objs = Vec::with_capacity(6000);
+        let mut verts = Vec::with_capacity(6000 * 4);
+        for i in 0..6000u32 {
+            let x = (i % 100) as f32 * 10.0;
+            let y = (i / 100) as f32 * 10.0;
+            let off = verts.len() as u32;
+            verts.extend_from_slice(&[x, y, 4.0, 4.0]);
+            objs.push(CompactObject {
+                parent_idx: -1,
+                class_idx: -1,
+                kind: KIND_CELL,
+                roi_kind: ROI_RECTANGLE,
+                roi_off: off,
+                roi_len: 4,
+                min_x: x,
+                min_y: y,
+                max_x: x + 4.0,
+                max_y: y + 4.0,
+                centroid_x: x + 2.0,
+                centroid_y: y + 2.0,
+                name_idx: -1,
+                metadata_idx: -1,
+                meas_schema_idx: -1,
+                ..Zeroable::zeroed()
+            });
+        }
+
+        assert_eq!(write_store_file(path.to_str().unwrap(), 11, 22, b"{}", &objs, &verts, &[], &[]), 0);
+        let h = unsafe { qupath_store_open(path_c.as_ptr(), 11, 22) };
+        assert!(h > 0);
+
+        // Not built yet -> non-blocking check returns 0
+        assert_eq!(qupath_store_is_rtree_ready(h), 0);
+        assert_eq!(qupath_store_is_rtree_ready(999_999_999), 0);
+
+        // Warm -> now returns 1
+        assert_eq!(qupath_store_warm_rtree(h), 0);
+        assert_eq!(qupath_store_is_rtree_ready(h), 1);
+
+        // Small box covering ~9 cells with max_hits = 50 -> exact count <= 50
+        let mut out_cap_buf = vec![0u32; 50];
+        let mut out_ref_buf = vec![0u32; 50];
+        let n_capped = unsafe {
+            qupath_store_query_capped(
+                h, 0.0, 0.0, 25.0, 25.0, 0, 0, 1 << KIND_CELL, 50,
+                out_cap_buf.as_mut_ptr(), out_cap_buf.len(),
+            )
+        };
+        let n_ref = unsafe {
+            qupath_store_query(
+                h, 0.0, 0.0, 25.0, 25.0, 0, 0, 1 << KIND_CELL,
+                out_ref_buf.as_mut_ptr(), out_ref_buf.len(),
+            )
+        };
+        assert_eq!(n_capped, n_ref as i64);
+        assert!(n_capped > 0 && n_capped <= 50);
+        assert_eq!(&out_cap_buf[..n_ref], &out_ref_buf[..n_ref]);
+
+        // Exact boundary: max_hits == n_ref -> returns n_ref; max_hits == n_ref - 1 -> returns -100
+        let exact = unsafe {
+            qupath_store_query_capped(
+                h, 0.0, 0.0, 25.0, 25.0, 0, 0, 1 << KIND_CELL, n_ref as i32,
+                out_cap_buf.as_mut_ptr(), 2, // smaller out_cap still returns exact count
+            )
+        };
+        assert_eq!(exact, n_ref as i64);
+
+        let over = unsafe {
+            qupath_store_query_capped(
+                h, 0.0, 0.0, 25.0, 25.0, 0, 0, 1 << KIND_CELL, (n_ref as i32) - 1,
+                out_cap_buf.as_mut_ptr(), out_cap_buf.len(),
+            )
+        };
+        assert_eq!(over, -100);
+
+        // Full slide with max_hits = 10 -> immediate -100 across 16 shards
+        let over_full = unsafe {
+            qupath_store_query_capped(
+                h, 0.0, 0.0, 2000.0, 2000.0, 0, 0, 0, 10,
+                out_cap_buf.as_mut_ptr(), out_cap_buf.len(),
+            )
+        };
+        assert_eq!(over_full, -100);
+
+        // max_hits <= 0: empty region -> 0, matching region -> -100
+        assert_eq!(
+            unsafe { qupath_store_query_capped(h, 5000.0, 5000.0, 5100.0, 5100.0, 0, 0, 0, 0, std::ptr::null_mut(), 0) },
+            0
+        );
+        assert_eq!(
+            unsafe { qupath_store_query_capped(h, 0.0, 0.0, 25.0, 25.0, 0, 0, 0, -5, std::ptr::null_mut(), 0) },
+            -100
+        );
+
+        // Invalid handle or non-finite bounds -> -1
+        assert_eq!(
+            unsafe { qupath_store_query_capped(999_999_999, 0.0, 0.0, 10.0, 10.0, 0, 0, 0, 10, std::ptr::null_mut(), 0) },
+            -1
+        );
+        assert_eq!(
+            unsafe { qupath_store_query_capped(h, f32::NAN, 0.0, 10.0, 10.0, 0, 0, 0, 10, std::ptr::null_mut(), 0) },
+            -1
+        );
+        assert_eq!(
+            unsafe { qupath_store_query_capped(h, 0.0, 0.0, f32::INFINITY, 10.0, 0, 0, 0, 10, std::ptr::null_mut(), 0) },
+            -1
+        );
+
+        qupath_store_close(h);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn strip_binned_rasterize_matches_single_threaded_pixel_for_pixel() {
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!("qupath_test_strip_parity_{}.qprust", std::process::id()));
+        let path_c = CString::new(path.to_string_lossy().as_bytes()).unwrap();
+
+        // Build 5000 mixed objects (polygons spanning strip seams, rectangles, ellipses, tiny cells)
+        // so `covers_half_slide` triggers the strip-binned parallel path!
+        let mut objs = Vec::with_capacity(5000);
+        let mut verts = Vec::new();
+        for i in 0..5000u32 {
+            let x = ((i * 37) % 240) as f32;
+            let y = ((i * 53) % 240) as f32;
+            let (roi_kind, roi_off, roi_len, w, h) = if i % 25 == 0 {
+                // Large diagonal polygon crossing multiple horizontal strip boundaries
+                let off = verts.len() as u32;
+                let w = 24.0f32;
+                let h = 40.0f32;
+                verts.extend_from_slice(&[
+                    x, y,
+                    x + w, y + 6.0,
+                    x + w - 4.0, y + h,
+                    x + 3.0, y + h - 5.0,
+                ]);
+                (ROI_POLYGON, off, 8u32, w, h)
+            } else if i % 7 == 0 {
+                (ROI_ELLIPSE, 0u32, 0u32, 11.0f32, 9.0f32)
+            } else {
+                // Mix of tiny (<=3.5px) and medium rectangles
+                let sz = if i % 2 == 0 { 2.5f32 } else { 8.0f32 };
+                (ROI_RECTANGLE, 0u32, 0u32, sz, sz)
+            };
+            let color = (0xFF00_0000u32 | ((i.wrapping_mul(2654435761)) & 0x00FF_FFFF)) as i32;
+            objs.push(CompactObject {
+                parent_idx: -1,
+                class_idx: -1,
+                color,
+                obj_flags: 2, // has_color
+                kind: KIND_CELL,
+                roi_kind,
+                roi_off,
+                roi_len,
+                min_x: x,
+                min_y: y,
+                max_x: x + w,
+                max_y: y + h,
+                centroid_x: x + w * 0.5,
+                centroid_y: y + h * 0.5,
+                name_idx: -1,
+                metadata_idx: -1,
+                meas_schema_idx: -1,
+                ..Zeroable::zeroed()
+            });
+        }
+
+        assert_eq!(write_store_file(path.to_str().unwrap(), 77, 88, b"{}", &objs, &verts, &[], &[]), 0);
+        let h = unsafe { qupath_store_open(path_c.as_ptr(), 77, 88) };
+        assert!(h > 0);
+        let store = get_store(h).unwrap();
+
+        let tw = 256usize;
+        let th = 256usize;
+        let flags = 1u32 | 2 | 4; // fill + stroke + show_boundaries
+        let fill_alpha = 110u8;
+
+        // 1. Parallel strip-binned output via FFI (`covers_half_slide` path)
+        let mut par_buf = vec![0u32; tw * th];
+        let par_drawn = unsafe {
+            qupath_store_rasterize_tile(
+                h, tw as u32, th as u32, 0.0, 0.0, 1.0, 0, 0,
+                flags, fill_alpha, 0x00FF0000, 0x0000FF00,
+                std::ptr::null(), std::ptr::null(), 0, par_buf.as_mut_ptr(),
+            )
+        };
+        assert_eq!(par_drawn, 5000);
+
+        // 2. Single-threaded ground truth over the exact same objects in exact order
+        let mut seq_buf = vec![0u32; tw * th];
+        let params = RasterParams {
+            tw,
+            th,
+            origin_x: 0.0,
+            origin_y: 0.0,
+            downsample: 1.0,
+            inv_ds: 1.0,
+            z: 0,
+            t: 0,
+            do_fill: true,
+            do_stroke: true,
+            show_boundaries: true,
+            show_nuclei: false,
+            hide_unclassified: false,
+            centroids_only: false,
+            fill_alpha,
+            default_color: 0x00FF0000,
+            tile_color: 0x0000FF00,
+            class_colors: &[],
+            class_hidden: &[],
+            verts: store.verts(),
+            wkb_all: store.wkb(),
+        };
+        let mut scratch = RasterScratch::new();
+        let mut seq_drawn = 0i32;
+        for o in store.objects() {
+            if rasterize_one_object_strip(o, &params, &mut seq_buf, 0, th, &mut scratch).unwrap() {
+                seq_drawn += 1;
+            }
+        }
+        assert_eq!(par_drawn, seq_drawn);
+        assert_eq!(par_buf, seq_buf, "strip-binned parallel output must match single-threaded pixel-for-pixel");
+        assert!(par_buf.iter().any(|&px| px != 0));
+
+        qupath_store_close(h);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn qpdata_overflow_polygon_and_ffi_safety_guards() {
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!("qupath_test_safety_{}.qprust", std::process::id()));
+        let path_c = CString::new(path.to_string_lossy().as_bytes()).unwrap();
+
+        let huge = 1e12f32;
+        let i32_over = (i32::MAX as f32) * 4.0;
+        let verts: [f32; 8] = [
+            -huge, -huge,
+            huge, huge,
+            i32_over, -i32_over,
+            -i32_over, i32_over,
+        ];
+        let objs = [
+            CompactObject {
+                parent_idx: -1,
+                class_idx: -1,
+                kind: KIND_CELL,
+                roi_kind: ROI_POLYGON,
+                roi_off: 0,
+                roi_len: 8,
+                min_x: -huge,
+                min_y: -huge,
+                max_x: huge,
+                max_y: huge,
+                centroid_x: 0.0,
+                centroid_y: 0.0,
+                name_idx: -1,
+                metadata_idx: -1,
+                meas_schema_idx: -1,
+                ..Zeroable::zeroed()
+            },
+            // Object with kind >= 32 (corrupt/unknown kind) must never panic on `1u32 << kind`
+            CompactObject {
+                parent_idx: -1,
+                class_idx: -1,
+                kind: 200,
+                roi_kind: ROI_RECTANGLE,
+                min_x: 5.0,
+                min_y: 5.0,
+                max_x: 15.0,
+                max_y: 15.0,
+                centroid_x: 10.0,
+                centroid_y: 10.0,
+                name_idx: -1,
+                metadata_idx: -1,
+                meas_schema_idx: -1,
+                ..Zeroable::zeroed()
+            },
+        ];
+
+        assert_eq!(write_store_file(path.to_str().unwrap(), 33, 44, b"{}", &objs, &verts, &[], &[]), 0);
+        let h = unsafe { qupath_store_open(path_c.as_ptr(), 33, 44) };
+        assert!(h > 0);
+
+        // 1. Huge ±1e12 / i32::MAX overflow polygon completes instantaneously & draws clipped edge
+        let mut buf = vec![0u32; 64 * 64];
+        let t0 = std::time::Instant::now();
+        let drawn = unsafe {
+            qupath_store_rasterize_tile(
+                h, 64, 64, 0.0, 0.0, 1.0, 0, 0,
+                1 | 2 | 4, 96, 0x0000FF00, 0x00FF0000,
+                std::ptr::null(), std::ptr::null(), 0, buf.as_mut_ptr(),
+            )
+        };
+        assert!(drawn >= 1);
+        assert!(t0.elapsed().as_millis() < 200, "clipped strip Bresenham must finish instantaneously");
+        assert_eq!(buf[32 * 64 + 32], 0xFF00FF00);
+
+        // 2. NaN / Inf guards in query, has_any, rasterize_tile
+        assert_eq!(qupath_store_has_any(h as i64, f32::NAN, 0.0, 100.0, 100.0, 0, 0, 1 << KIND_CELL), 0);
+        assert_eq!(qupath_store_has_any(h as i64, 0.0, 0.0, f32::INFINITY, 100.0, 0, 0, 0), 0);
+        assert_eq!(
+            unsafe { qupath_store_query(h, f32::NEG_INFINITY, 0.0, 100.0, 100.0, 0, 0, 1 << KIND_CELL, std::ptr::null_mut(), 0) },
+            0
+        );
+        assert_eq!(
+            unsafe {
+                qupath_store_rasterize_tile(
+                    h, 64, 64, f32::NAN, 0.0, 1.0, 0, 0,
+                    3, 96, 0x00FF0000, 0x0000FF00,
+                    std::ptr::null(), std::ptr::null(), 0, buf.as_mut_ptr(),
+                )
+            },
+            -1
+        );
+        assert_eq!(
+            unsafe {
+                qupath_store_rasterize_tile(
+                    h, 64, 64, 0.0, 0.0, f32::INFINITY, 0, 0,
+                    3, 96, 0x00FF0000, 0x0000FF00,
+                    std::ptr::null(), std::ptr::null(), 0, buf.as_mut_ptr(),
+                )
+            },
+            -1
+        );
+
+        // 3. Query with kind_mask skips kind=200 without shift overflow panic
+        let mut ids = [0u32; 8];
+        let n_q = unsafe { qupath_store_query(h, 0.0, 0.0, 20.0, 20.0, 0, 0, 1 << KIND_CELL, ids.as_mut_ptr(), 8) };
+        assert_eq!(n_q, 1);
+
+        // 4. Corrupt WKB with gigantic n_pts must return false cleanly without OOM/panic
+        let mut bad_wkb = Vec::new();
+        bad_wkb.push(1u8); // LE
+        bad_wkb.extend_from_slice(&3u32.to_le_bytes()); // Polygon
+        bad_wkb.extend_from_slice(&1u32.to_le_bytes()); // 1 ring
+        bad_wkb.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes()); // absurd n_pts
+        assert!(!rasterize_wkb_rings(&bad_wkb, |_| {}));
+
+        qupath_store_close(h);
+        let _ = fs::remove_file(&path);
+
+        // 5. Corrupt unaligned `.qprust` (objects_off misaligned by +1 byte) must fail open cleanly (handle == 0)
+        let bad_path = dir.join(format!("qupath_test_unaligned_{}.qprust", std::process::id()));
+        let bad_c = CString::new(bad_path.to_string_lossy().as_bytes()).unwrap();
+        let hdr_sz = std::mem::size_of::<FileHeader>();
+        let obj_sz = std::mem::size_of::<CompactObject>();
+        let bad_hdr = FileHeader {
+            magic: MAGIC,
+            version: VERSION,
+            flags: 0,
+            src_size: 1,
+            src_mtime_ms: 1,
+            n_objects: 1,
+            n_verts_f32: 0,
+            n_wkb_bytes: 0,
+            n_meas_f32: 0,
+            meta_json_off: hdr_sz as u64,
+            meta_json_len: 0,
+            objects_off: (hdr_sz + 1) as u64, // misaligned!
+            verts_off: (hdr_sz + 1 + obj_sz) as u64,
+            wkb_off: (hdr_sz + 1 + obj_sz) as u64,
+            meas_off: (hdr_sz + 1 + obj_sz) as u64,
+            reserved: [0; 2],
+        };
+        let mut raw = vec![0u8; hdr_sz + 1 + obj_sz + 16];
+        raw[..hdr_sz].copy_from_slice(bytemuck::bytes_of(&bad_hdr));
+        fs::write(&bad_path, &raw).unwrap();
+        let bad_h = unsafe { qupath_store_open(bad_c.as_ptr(), 1, 1) };
+        assert_eq!(bad_h, 0, "misaligned .qprust must fail open cleanly without panicking");
+        let _ = fs::remove_file(&bad_path);
+    }
+
+    #[test]
+    fn store_reg_deduplicates_arc_for_same_file() {
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!("qupath_test_dedup_{}.qprust", std::process::id()));
+        let path_c = CString::new(path.to_string_lossy().as_bytes()).unwrap();
+
+        let obj = CompactObject {
+            parent_idx: -1,
+            class_idx: -1,
+            kind: KIND_CELL,
+            roi_kind: ROI_RECTANGLE,
+            min_x: 0.0,
+            min_y: 0.0,
+            max_x: 10.0,
+            max_y: 10.0,
+            name_idx: -1,
+            metadata_idx: -1,
+            meas_schema_idx: -1,
+            ..Zeroable::zeroed()
+        };
+        assert_eq!(write_store_file(path.to_str().unwrap(), 55, 66, b"{}", &[obj], &[], &[], &[]), 0);
+
+        let h1 = unsafe { qupath_store_open(path_c.as_ptr(), 55, 66) };
+        let h2 = unsafe { qupath_store_open(path_c.as_ptr(), 55, 66) };
+        assert!(h1 > 0 && h2 > 0 && h1 != h2);
+
+        let s1 = get_store(h1).unwrap();
+        let s2 = get_store(h2).unwrap();
+        assert!(Arc::ptr_eq(&s1, &s2), "reopening same .qprust must share one Arc<QpRustStore>");
+        drop(s1);
+        drop(s2);
+
+        // Warming R*-tree via h1 immediately makes h2 ready because they share the OnceLock
+        assert_eq!(qupath_store_is_rtree_ready(h1), 0);
+        assert_eq!(qupath_store_warm_rtree(h1), 0);
+        assert_eq!(qupath_store_is_rtree_ready(h2), 1);
+
+        // Closing h1 leaves h2 alive
+        qupath_store_close(h1);
+        assert!(get_store(h1).is_none());
+        assert_eq!(qupath_store_is_rtree_ready(h2), 1);
+
+        qupath_store_close(h2);
+        assert!(get_store(h2).is_none());
         let _ = fs::remove_file(&path);
     }
 }

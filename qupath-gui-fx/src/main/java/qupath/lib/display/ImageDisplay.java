@@ -124,6 +124,14 @@ public class ImageDisplay extends AbstractImageRenderer {
 	private static final Map<String, HistogramManager> cachedHistograms = Collections.synchronizedMap(new HashMap<>());
 	private static final Map<String, Set<RegionRequest>> cachedHistogramRegions = Collections.synchronizedMap(new HashMap<>());
 	private static final Map<String, Set<String>> cachedHistogramChannelKeys = new ConcurrentHashMap<>();
+	private static final Set<String> ASYNC_HISTOGRAM_IN_FLIGHT = ConcurrentHashMap.newKeySet();
+	private static final java.util.concurrent.ExecutorService ASYNC_HISTOGRAM_POOL =
+			java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
+				Thread t = new Thread(r, "qupath-display-histogram");
+				t.setDaemon(true);
+				t.setPriority(Thread.NORM_PRIORITY - 1);
+				return t;
+			});
 	private static final BufferedImage DUMMY_HISTOGRAM_IMAGE = new BufferedImage(1, 1, BufferedImage.TYPE_INT_RGB);
 	private final Object histogramImageLock = new Object();
 	private HistogramManager histogramManager = null;
@@ -225,23 +233,39 @@ public class ImageDisplay extends AbstractImageRenderer {
 
 			updateChannelOptions(true);
 			ImageServer<BufferedImage> nextServer = imageData == null ? null : imageData.getServer();
+			boolean deferOversizedHistogramOnFx = nextServer != null
+					&& cachedHistograms.get(nextServer.getPath()) == null
+					&& javafx.application.Platform.isFxApplicationThread()
+					&& isLowestLevelOversized(nextServer);
 			if (nextServer == null) {
 				this.imagesForHistograms = Collections.emptyMap();
 			} else if (cachedHistograms.get(nextServer.getPath()) != null) {
 				// Histograms are already cached for this server: skip getImagesForHistogram(...) completely
 				// on warm slide switches to avoid synchronous SMB/pixel reads on the FX thread.
 				this.imagesForHistograms = buildCachedRegionPlaceholderMap(cachedHistogramRegions.get(nextServer.getPath()));
+			} else if (deferOversizedHistogramOnFx) {
+				// Shallow pyramid (>16M px at lowest level): never call readRealImagesForHistogram() synchronously on FX!
+				this.imagesForHistograms = Collections.emptyMap();
+				this.histogramManager = new HistogramManager();
 			} else {
 				this.imagesForHistograms = getImagesForHistogram(nextServer);
 			}
-			updateHistogramMap();
+			if (!deferOversizedHistogramOnFx) {
+				updateHistogramMap();
+			}
+			boolean hadSavedOrRetainedDisplay = false;
 			if (imageData != null) {
 				// Load any existing color properties
-				loadChannelColorProperties();
+				hadSavedOrRetainedDisplay = loadChannelColorProperties();
 				// Update from the last image, if required
 				if (lastDisplayJSON != null && !lastDisplayJSON.isEmpty()) {
-					updateFromJSON(lastDisplayJSON);
+					if (updateFromJSON(lastDisplayJSON)) {
+						hadSavedOrRetainedDisplay = true;
+					}
 				}
+			}
+			if (deferOversizedHistogramOnFx) {
+				scheduleAsyncOversizedHistogram(imageData, nextServer, !hadSavedOrRetainedDisplay);
 			}
 		} finally {
 			settingImageData = false;
@@ -789,6 +813,53 @@ public class ImageDisplay extends AbstractImageRenderer {
 	}
 
 	/**
+	 * Thread-safe non-blocking zero-copy composite strictly from a {@link qupath.lib.rust.RustTiffImageServer}'s
+	 * off-heap {@code TILE_RAM} cache using an immutable {@link DisplaySnapshot}.
+	 * Returns {@code null} immediately on any cache miss without touching disk, SMB, or decoding.
+	 */
+	public static BufferedImage compositeRegionFromSnapshotCached(
+			qupath.lib.rust.RustTiffImageServer rustServer,
+			int level, int x, int y, int w, int h, int z, int t,
+			int dstW, int dstH, float gamma, BufferedImage reuse, DisplaySnapshot snap) {
+		if (!qupath.lib.rust.RustCore.isTiffCompositeTileCachedAvailable()
+				|| rustServer == null || snap == null || w <= 0 || h <= 0 || dstW <= 0 || dstH <= 0)
+			return null;
+		int[] chIdx = snap.chIdx();
+		if (chIdx.length == 0) {
+			BufferedImage out = (reuse != null && reuse.getType() == BufferedImage.TYPE_INT_RGB
+					&& reuse.getWidth() == dstW && reuse.getHeight() == dstH)
+					? reuse : new BufferedImage(dstW, dstH, BufferedImage.TYPE_INT_RGB);
+			int fill = snap.invert() ? 0xFFFFFFFF : 0xFF000000;
+			java.util.Arrays.fill(((java.awt.image.DataBufferInt) out.getRaster().getDataBuffer()).getData(), fill);
+			return out;
+		}
+		int serverCh = rustServer.nChannels();
+		for (int c : chIdx) {
+			if (c < 0 || c >= serverCh)
+				return null;
+		}
+		return rustServer.compositeTileDirectCached(
+				level, x, y, w, h, z, t,
+				chIdx, snap.mins(), snap.maxs(), snap.colors(),
+				snap.invert(), gamma, dstW, dstH, reuse);
+	}
+
+	/**
+	 * Non-blocking zero-copy direct composite strictly from a {@link qupath.lib.rust.RustTiffImageServer}'s
+	 * off-heap {@code TILE_RAM} cache with an explicit fused {@code gamma}.
+	 * Never touches disk, SMB, or decodes on a miss.
+	 */
+	public BufferedImage tryCompositeRegionDirectCached(
+			qupath.lib.rust.RustTiffImageServer rustServer,
+			int level, int x, int y, int w, int h, int z, int t,
+			int dstW, int dstH, float gamma, BufferedImage reuse) {
+		if (!qupath.lib.rust.RustCore.isTiffCompositeTileCachedAvailable() || rustServer == null)
+			return null;
+		DisplaySnapshot snap = captureDirectSnapshot();
+		return compositeRegionFromSnapshotCached(rustServer, level, x, y, w, h, z, t, dstW, dstH, gamma, reuse, snap);
+	}
+
+	/**
 	 * Thread-safe zero-copy composite directly from a {@link qupath.lib.rust.RustTiffImageServer}'s off-heap
 	 * LRU decoded tile plane cache using an immutable {@link DisplaySnapshot}.
 	 */
@@ -886,10 +957,10 @@ public class ImageDisplay extends AbstractImageRenderer {
 	 */
 	@Override
 	public BufferedImage applyTransforms(BufferedImage imgInput, BufferedImage imgOutput) {
-		// Off-heap Rust tile compositor fast path: when transforming a RustTiffImageServer tile,
-		// recomposite directly from Rust's off-heap TILE_RAM in < 2 ms without copying Java
-		// DataBufferFloat banks across FFM or triggering tile re-decode during B&C slider dragging!
-		if (imgInput != null && qupath.lib.rust.RustTiffTileBridge.isAvailable()) {
+		// Non-blocking off-heap Rust tile compositor fast path: recomposite directly from Rust's
+		// off-heap TILE_RAM strictly on a cache hit (never triggers SMB/disk decode on miss!).
+		// On miss, falls straight through to tryRustComposite(imgInput, ...) using the already-in-RAM Java tile.
+		if (imgInput != null && qupath.lib.rust.RustCore.isTiffCompositeTileCachedAvailable()) {
 			var server = getServer();
 			if (server instanceof qupath.lib.rust.RustTiffImageServer rustServer
 					&& imgInput.getRaster().getParent() == null) {
@@ -898,7 +969,7 @@ public class ImageDisplay extends AbstractImageRenderer {
 						&& tag.server() == rustServer
 						&& tag.width() == imgInput.getWidth()
 						&& tag.height() == imgInput.getHeight()) {
-					BufferedImage direct = tryCompositeRegionDirect(
+					BufferedImage direct = tryCompositeRegionDirectCached(
 							rustServer,
 							tag.level(), tag.x(), tag.y(), tag.width(), tag.height(),
 							tag.z(), tag.t(),
@@ -1137,6 +1208,74 @@ public class ImageDisplay extends AbstractImageRenderer {
 	}
 
 
+
+	private static boolean isLowestLevelOversized(ImageServer<?> server) {
+		if (server == null || server.nResolutions() <= 0)
+			return false;
+		var lowest = server.getMetadata().getLevel(server.nResolutions() - 1);
+		return (long) lowest.getWidth() * (long) lowest.getHeight() > 16_000_000L;
+	}
+
+	private void scheduleAsyncOversizedHistogram(
+			final ImageData<BufferedImage> targetData,
+			final ImageServer<BufferedImage> targetServer,
+			final boolean applyAutoRanges) {
+		final String serverPath = targetServer.getPath();
+		final List<ChannelDisplayInfo> channelsSnapshot = new ArrayList<>(availableChannels);
+		if (!ASYNC_HISTOGRAM_IN_FLIGHT.add(serverPath)) {
+			return;
+		}
+		ASYNC_HISTOGRAM_POOL.execute(() -> {
+			try {
+				if (this.imageData != targetData)
+					return;
+				int z = targetServer.nZSlices() / 2;
+				int t = targetServer.nTimepoints() / 2;
+				int level = getPreferredHistogramPyramidLevel(targetServer);
+				var levelInfo = targetServer.getMetadata().getLevel(level);
+				long levelPixels = (long) levelInfo.getWidth() * levelInfo.getHeight();
+				Map<RegionRequest, BufferedImage> realImages =
+						readRealImagesForHistogram(targetServer, z, t, level, levelPixels);
+				if (realImages == null || realImages.isEmpty())
+					return;
+				HistogramManager computed = new HistogramManager();
+				computed.updateChannels(targetServer, channelsSnapshot, realImages);
+				cachedHistogramRegions.put(serverPath, Set.copyOf(realImages.keySet()));
+				for (ChannelDisplayInfo ch : channelsSnapshot) {
+					recordCachedHistogramChannel(serverPath, ch);
+				}
+				cachedHistograms.put(serverPath, computed);
+				javafx.application.Platform.runLater(() -> {
+					if (this.imageData != targetData)
+						return;
+					this.imagesForHistograms = realImages;
+					this.histogramManager = computed;
+					if (applyAutoRanges) {
+						if (targetServer.getPixelType() == PixelType.UINT8) {
+							availableChannels.stream()
+									.filter(c -> !(c instanceof DirectServerChannelInfo))
+									.forEach(this::autoSetDisplayRangeWithoutUpdate);
+							if (!targetServer.isRGB()) {
+								availableChannels.stream()
+										.filter(c -> c instanceof DirectServerChannelInfo)
+										.forEach(c -> autoSetDisplayRange(c, computed.getHistogram(targetServer, c, realImages), 0, false));
+							}
+						} else {
+							availableChannels.stream()
+									.forEach(this::autoSetDisplayRangeWithoutUpdate);
+						}
+						saveChannelColorProperties();
+					} else {
+						incrementEventCount();
+					}
+				});
+			} catch (Throwable ex) {
+				logger.warn("Async histogram computation failed for {}: {}", serverPath, ex.getMessage());
+			} finally {
+				ASYNC_HISTOGRAM_IN_FLIGHT.remove(serverPath);
+			}
+		});
+	}
 
 	private void updateHistogramMap() {
 		ImageServer<BufferedImage> server = imageData == null ? null : imageData.getServer();
@@ -1383,6 +1522,11 @@ public class ImageDisplay extends AbstractImageRenderer {
 			return null;
 		var server = getServer();
 		if (server != null) {
+			if (javafx.application.Platform.isFxApplicationThread()
+					&& ASYNC_HISTOGRAM_IN_FLIGHT.contains(server.getPath())
+					&& cachedHistograms.get(server.getPath()) == null) {
+				return null;
+			}
 			Map<RegionRequest, BufferedImage> currentMap = imagesForHistograms;
 			boolean isPlaceholder = isPlaceholderHistogramMap(currentMap);
 			boolean isMutable = channel instanceof SingleChannelDisplayInfo sc && sc.isMutable();

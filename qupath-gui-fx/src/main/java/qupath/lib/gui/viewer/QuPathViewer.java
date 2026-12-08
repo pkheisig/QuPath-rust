@@ -98,6 +98,7 @@ import qupath.lib.images.servers.ImageChannel;
 import qupath.lib.images.servers.ImageServer;
 import qupath.lib.images.servers.ImageServerMetadata;
 import qupath.lib.images.servers.PixelCalibration;
+import qupath.lib.images.servers.ServerTools;
 import qupath.lib.objects.PathDetectionObject;
 import qupath.lib.objects.PathObject;
 import qupath.lib.objects.PathObjectTools;
@@ -146,11 +147,15 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Collectors;
 
 
@@ -238,6 +243,26 @@ public class QuPathViewer implements TileListener<BufferedImage>, PathObjectHier
 	// Affine transform used to apply rotation
 	private AffineTransform transform = new AffineTransform();
 	private AffineTransform transformInverse = new AffineTransform();
+
+	// Thread-safe immutable viewport snapshot read by region-store-* worker threads in requiresTileRegion() and tileAvailable()
+	private record ViewerViewportSnapshot(
+			String serverPath,
+			int z,
+			int t,
+			double downsample,
+			double minRequiredDownsample,
+			double minX,
+			double minY,
+			double maxX,
+			double maxY,
+			boolean validBounds) {}
+
+	private volatile ViewerViewportSnapshot viewportSnapshot =
+			new ViewerViewportSnapshot(null, 0, 0, 1.0, 1.0, 0, 0, 0, 0, false);
+
+	// Coalesced FX-thread repaint scheduling for incoming tileAvailable() notifications
+	private final AtomicBoolean pendingTileRepaint = new AtomicBoolean(false);
+	private final AtomicBoolean pendingTileImageUpdate = new AtomicBoolean(false);
 
 	// Flag to indicate that repainting should occur faster if possible (less detail required)
 	// This can be useful when rapidly changing view, for example
@@ -872,6 +897,7 @@ public class QuPathViewer implements TileListener<BufferedImage>, PathObjectHier
 //			if (zPosition.get() == n)
 //				return;
 			imageUpdated = true;
+			updateViewportSnapshot();
 			updateThumbnail(false);
 			repaint();
 			fireVisibleRegionChangedEvent(getDisplayedRegionShape());
@@ -882,6 +908,7 @@ public class QuPathViewer implements TileListener<BufferedImage>, PathObjectHier
 //			if (zPosition.get() == n)
 //				return;
 			imageUpdated = true;
+			updateViewportSnapshot();
 			updateThumbnail(false);
 			repaint();
 			fireVisibleRegionChangedEvent(getDisplayedRegionShape());
@@ -1010,6 +1037,7 @@ public class QuPathViewer implements TileListener<BufferedImage>, PathObjectHier
 		if (server == null) {
 			zPosition.set(0);
 			tPosition.set(0);
+			updateViewportSnapshot();
 			return;
 		}
 		
@@ -1017,6 +1045,7 @@ public class QuPathViewer implements TileListener<BufferedImage>, PathObjectHier
 
 		zPosition.set(server.nZSlices() / 2);
 		tPosition.set(0);
+		updateViewportSnapshot();
 		if (imageDisplay != null)
 			lastDisplayChangeTimestamp = imageDisplay.getLastChangeTimestamp();
 		updateThumbnail();
@@ -1096,6 +1125,16 @@ public class QuPathViewer implements TileListener<BufferedImage>, PathObjectHier
 		t.setDaemon(true);
 		return t;
 	});
+
+	private static final int MAX_OVERVIEW_UNAVAILABLE_KEYS = 256;
+	private static final Map<String, Boolean> OVERVIEW_UNAVAILABLE_KEYS = Collections.synchronizedMap(
+			new LinkedHashMap<>(64, 0.75f, true) {
+				@Override
+				protected boolean removeEldestEntry(Map.Entry<String, Boolean> eldest) {
+					return size() > MAX_OVERVIEW_UNAVAILABLE_KEYS;
+				}
+			});
+	private final Set<String> asyncThumbnailInFlight = ConcurrentHashMap.newKeySet();
 
 	/**
 	 * Update colorOverlaySuggested from the entire (RGB, i.e. color-transformed) image thumbnail
@@ -1366,19 +1405,22 @@ public class QuPathViewer implements TileListener<BufferedImage>, PathObjectHier
 						dstH = Math.max(1, (int) Math.round(dstH / scale));
 					}
 				}
+				String thumbKey = server.getPath() + "|" + z + "|" + t;
 				String sig = display.getDisplaySignature();
 				BufferedImage precomp = qupath.lib.rust.RustSlideCache.getPrecompositedThumbnail(
 						server.getPath(), sig, z, t, dstW, dstH);
 				if (precomp == null) {
-					if (rustServer.hasCachedOverview(z, t)) {
+					boolean overviewUnavailable = OVERVIEW_UNAVAILABLE_KEYS.containsKey(thumbKey);
+					if (!overviewUnavailable && rustServer.hasCachedOverview(z, t)) {
 						precomp = display.tryCompositeOverviewDirect(rustServer, z, t, dstW, dstH, null);
 						if (precomp != null) {
 							qupath.lib.rust.RustSlideCache.putPrecompositedThumbnail(
 									server.getPath(), sig, z, t, dstW, dstH, precomp);
 						}
-					} else if (Platform.isFxApplicationThread()) {
-						// Overview not yet resident in memory: avoid synchronous FX-thread SMB decode;
-						// reuse cached regionStore thumbnail if present, else warm asynchronously and repaint when ready.
+					}
+					if (precomp == null && Platform.isFxApplicationThread()) {
+						// Overview not resident in Rust RAM: never block FX on SMB decode or NVMe decompression;
+						// reuse cached regionStore thumbnail if present, else fetch ONCE asynchronously off-FX.
 						BufferedImage cachedThumb = regionStore.getCachedThumbnail(server, z, t);
 						if (cachedThumb != null) {
 							imgThumbnailRGB = createThumbnailRGB(cachedThumb);
@@ -1392,33 +1434,80 @@ public class QuPathViewer implements TileListener<BufferedImage>, PathObjectHier
 						thumbnailIsFullImage = false;
 						if (updateOverlayColor)
 							colorOverlaySuggested = null;
+						if (overviewUnavailable) {
+							// Already attempted direct overview and fallback thumbnail for this (server, z, t); never spin-loop!
+							return;
+						}
+						if (!asyncThumbnailInFlight.add(thumbKey)) {
+							return;
+						}
 						final int targetW = dstW;
 						final int targetH = dstH;
 						final ImageDisplay.DisplaySnapshot snap = display.captureDirectSnapshot();
+						final boolean tryDirectOverview = snap != null
+								&& qupath.lib.rust.RustSlideCache.isOverviewWithinPixelLimit(rustServer);
 						ASYNC_THUMBNAIL_POOL.execute(() -> {
 							try {
-								if (snap != null) {
-									BufferedImage asyncComp = ImageDisplay.compositeOverviewFromSnapshot(
+								BufferedImage asyncComp = null;
+								if (tryDirectOverview) {
+									asyncComp = ImageDisplay.compositeOverviewFromSnapshot(
 											rustServer, z, t, targetW, targetH, null, snap);
 									if (asyncComp != null) {
 										qupath.lib.rust.RustSlideCache.putPrecompositedThumbnail(
 												server.getPath(), snap.signature(), z, t, targetW, targetH, asyncComp);
+										final BufferedImage readyComp = asyncComp;
+										Platform.runLater(() -> {
+											if (getServer() == server && getZPosition() == z && getTPosition() == t) {
+												if (getRenderer() instanceof ImageDisplay currentDisp
+														&& !Objects.equals(currentDisp.getDisplaySignature(), snap.signature())
+														&& rustServer.hasCachedOverview(z, t)) {
+													updateThumbnail(updateOverlayColor);
+												} else {
+													imgThumbnailRGB = readyComp;
+													thumbnailIsFullImage = readyComp.getWidth() == server.getWidth()
+															&& readyComp.getHeight() == server.getHeight();
+													if (updateOverlayColor)
+														colorOverlaySuggested = null;
+												}
+												repaint();
+											}
+										});
+										return;
 									}
+								}
+								// Direct overview unavailable (>16M px shallow pyramid or decode declined):
+								// fall back ONCE on ASYNC_THUMBNAIL_POOL to regionStore.getThumbnail(...)
+								BufferedImage fallbackRaw = regionStore.getThumbnail(server, z, t, true);
+								if (fallbackRaw != null) {
+									Platform.runLater(() -> {
+										if (getServer() == server && getZPosition() == z && getTPosition() == t) {
+											try {
+												imgThumbnailRGB = createThumbnailRGB(fallbackRaw);
+												thumbnailIsFullImage = imgThumbnailRGB.getWidth() == server.getWidth()
+														&& imgThumbnailRGB.getHeight() == server.getHeight();
+												if (updateOverlayColor)
+													colorOverlaySuggested = null;
+												repaint();
+											} catch (IOException ex) {
+												OVERVIEW_UNAVAILABLE_KEYS.put(thumbKey, Boolean.TRUE);
+												logger.debug("Fallback thumbnail transform failed: {}", ex.getMessage());
+											}
+										}
+									});
 								} else {
-									regionStore.getThumbnail(server, z, t, true);
+									// Even fallback failed: mark unavailable so FX NEVER retries in a spin-loop
+									OVERVIEW_UNAVAILABLE_KEYS.put(thumbKey, Boolean.TRUE);
 								}
-							} catch (Exception ex) {
+							} catch (Throwable ex) {
+								OVERVIEW_UNAVAILABLE_KEYS.put(thumbKey, Boolean.TRUE);
 								logger.debug("Async Rust thumbnail warm failed: {}", ex.getMessage());
+							} finally {
+								asyncThumbnailInFlight.remove(thumbKey);
 							}
-							Platform.runLater(() -> {
-								if (getServer() == server && getZPosition() == z && getTPosition() == t) {
-									updateThumbnail(updateOverlayColor);
-									repaint();
-								}
-							});
 						});
 						return;
-					} else {
+					} else if (precomp == null && !overviewUnavailable
+							&& qupath.lib.rust.RustSlideCache.isOverviewWithinPixelLimit(rustServer)) {
 						precomp = display.tryCompositeOverviewDirect(rustServer, z, t, dstW, dstH, null);
 						if (precomp != null) {
 							qupath.lib.rust.RustSlideCache.putPrecompositedThumbnail(
@@ -1639,7 +1728,13 @@ public class QuPathViewer implements TileListener<BufferedImage>, PathObjectHier
 		if (imageDataOld != null && imageDataNew != null && imageDataOld.getServerPath().equals(imageDataNew.getServerPath()))
 			sameServer = true;
 
+		// Cancel queued obsolete tile workers for the old slide so they don't pile up on SMB
+		if (imageDataOld != null && !sameServer && regionStore != null) {
+			regionStore.cancelPendingRequests(imageDataOld.getServer());
+		}
+
 		this.imageDataProperty.set(imageDataNew);
+		updateViewportSnapshot();
 		ImageServer<BufferedImage> server = imageDataNew == null ? null : imageDataNew.getServer();
 		PathObjectHierarchy hierarchy = imageDataNew == null ? null : imageDataNew.getHierarchy();
 
@@ -2240,8 +2335,7 @@ public class QuPathViewer implements TileListener<BufferedImage>, PathObjectHier
 					imgThumbnail = regionStore.getThumbnail(server, getZPosition(), getTPosition(), true);
 				}
 			}
-		} else if (server instanceof qupath.lib.rust.RustTiffImageServer rustServer
-				&& !rustServer.hasCachedOverview(getZPosition(), getTPosition())
+		} else if (server instanceof qupath.lib.rust.RustTiffImageServer
 				&& Platform.isFxApplicationThread()) {
 			imgThumbnail = regionStore.getCachedThumbnail(server, getZPosition(), getTPosition());
 			requiresTiling = true;
@@ -2619,6 +2713,8 @@ public class QuPathViewer implements TileListener<BufferedImage>, PathObjectHier
 		double currentDownsample = getDownsampleFactor();
 		if (currentDownsample == downsampleFactor)
 			return;
+
+		qupath.lib.rust.RustSlideCache.noteUserInteraction();
 		
 		// Take care of centering according to the specified coordinates
 		if (cx < 0)
@@ -3042,6 +3138,8 @@ public class QuPathViewer implements TileListener<BufferedImage>, PathObjectHier
 	public void setCenterPixelLocation(double x, double y) {
 		if ((this.xCenter == x && this.yCenter == y) || Double.isNaN(x + y))
 			return;
+
+		qupath.lib.rust.RustSlideCache.noteUserInteraction();
 		
 		this.xCenter = x;
 		this.yCenter = y;
@@ -3087,6 +3185,42 @@ public class QuPathViewer implements TileListener<BufferedImage>, PathObjectHier
 		} catch (NoninvertibleTransformException e) {
 			logger.warn("Transform not invertible!", e);
 		}
+		updateViewportSnapshot();
+	}
+
+	private void updateViewportSnapshot() {
+		ImageServer<BufferedImage> server = getServer();
+		if (server == null) {
+			this.viewportSnapshot = new ViewerViewportSnapshot(null, 0, 0, 1.0, 1.0, 0, 0, 0, 0, false);
+			return;
+		}
+		int z = zPosition.get();
+		int t = tPosition.get();
+		double ds = downsampleFactor.get();
+		double minReqDs = ds;
+		try {
+			if (server.nResolutions() > 0) {
+				int lvl = ServerTools.getPreferredResolutionLevel(server, ds);
+				minReqDs = server.getDownsampleForResolution(lvl);
+			}
+		} catch (Exception ignored) {
+			minReqDs = ds;
+		}
+		double minX = 0, minY = 0, maxX = 0, maxY = 0;
+		boolean validBounds = false;
+		if (canvas != null && canvas.getWidth() > 0 && canvas.getHeight() > 0) {
+			Shape shape = getDisplayedClipShape(null);
+			Rectangle2D bounds = shape.getBounds2D();
+			minX = bounds.getMinX();
+			minY = bounds.getMinY();
+			maxX = bounds.getMaxX();
+			maxY = bounds.getMaxY();
+			validBounds = Double.isFinite(minX) && Double.isFinite(minY)
+					&& Double.isFinite(maxX) && Double.isFinite(maxY)
+					&& maxX > minX && maxY > minY;
+		}
+		this.viewportSnapshot = new ViewerViewportSnapshot(
+				server.getPath(), z, t, ds, minReqDs, minX, minY, maxX, maxY, validBounds);
 	}
 	
 //	
@@ -3140,17 +3274,44 @@ public class QuPathViewer implements TileListener<BufferedImage>, PathObjectHier
 
 	@Override
 	public void tileAvailable(String serverPath, ImageRegion region, BufferedImage tile) {
-
-		if (!hasServer())
+		// Called directly on region-store-* worker threads!
+		// Never touch this.transform, FX scene graph, or updateThumbnail()/repaintEntireImage() off-FX;
+		// check volatile viewportSnapshot cheaply and marshal a single coalesced repaint onto FX.
+		ViewerViewportSnapshot snap = this.viewportSnapshot;
+		String myServerPath = snap.serverPath();
+		if (myServerPath == null)
 			return;
-		
-		// Check contains rather than equals to allow for derived servers (e.g. for painting hierarchies)
-		String myServerPath = getServerPath();
-		if (serverPath == null || (myServerPath != null && serverPath.contains(myServerPath))) {
-			boolean updateImage = serverPath == null || !serverPath.startsWith(PathHierarchyImageServer.DEFAULT_PREFIX);
-			repaintImageRegion(AwtTools.getBounds(region), updateImage);
+		if (serverPath != null && !serverPath.contains(myServerPath))
+			return;
+		if (region != null) {
+			if (region.getZ() != snap.z() || region.getT() != snap.t())
+				return;
+			if (snap.validBounds()
+					&& (region.getMaxX() <= snap.minX() || region.getMinX() >= snap.maxX()
+							|| region.getMaxY() <= snap.minY() || region.getMinY() >= snap.maxY())) {
+				return;
+			}
 		}
-		
+		boolean updateImage = serverPath == null || !serverPath.startsWith(PathHierarchyImageServer.DEFAULT_PREFIX);
+		if (updateImage) {
+			pendingTileImageUpdate.set(true);
+		}
+		if (Platform.isFxApplicationThread()) {
+			if (pendingTileImageUpdate.getAndSet(false)) {
+				imageUpdated = true;
+			}
+			repaint();
+		} else if (pendingTileRepaint.compareAndSet(false, true)) {
+			Platform.runLater(() -> {
+				pendingTileRepaint.set(false);
+				if (!hasServer())
+					return;
+				if (pendingTileImageUpdate.getAndSet(false)) {
+					imageUpdated = true;
+				}
+				repaint();
+			});
+		}
 	}
 
 
@@ -3270,15 +3431,27 @@ public class QuPathViewer implements TileListener<BufferedImage>, PathObjectHier
 	}
 
 	@Override
-	public synchronized boolean requiresTileRegion(final String serverPath, final ImageRegion region) {
-		//		String path = getServerPath();
-		//		return path.equals(serverPath) && (getDisplayedClipShape(null).intersects(region));
-		//		if (region instanceof RegionRequest && getDownsampleFactor() < ((RegionRequest)region).getDownsample())
-		//			return false;
-		if (serverPath != null && (serverPath.startsWith(PathHierarchyImageServer.DEFAULT_PREFIX) || serverPath.equals(getServerPath()))) {
-			return Math.abs(region.getZ() - getZPosition()) <= 3 && region.getT() == getTPosition() && getDisplayedClipShape(null).intersects(AwtTools.getBounds(region));
+	public boolean requiresTileRegion(final String serverPath, final ImageRegion region) {
+		if (serverPath == null || region == null)
+			return false;
+		ViewerViewportSnapshot snap = this.viewportSnapshot;
+		String currentPath = snap.serverPath();
+		if (currentPath == null)
+			return false;
+		boolean isOverlay = serverPath.startsWith(PathHierarchyImageServer.DEFAULT_PREFIX);
+		boolean pathMatches = isOverlay ? serverPath.contains(currentPath) : serverPath.equals(currentPath);
+		if (!pathMatches)
+			return false;
+		if (Math.abs(region.getZ() - snap.z()) > 3 || region.getT() != snap.t())
+			return false;
+		if (!isOverlay && region instanceof RegionRequest req
+				&& req.getDownsample() < snap.minRequiredDownsample() * 0.99) {
+			return false;
 		}
-		return false;
+		if (!snap.validBounds())
+			return true;
+		return region.getMaxX() > snap.minX() && region.getMinX() < snap.maxX()
+				&& region.getMaxY() > snap.minY() && region.getMinY() < snap.maxY();
 	}
 	
 	

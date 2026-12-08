@@ -56,6 +56,7 @@ pub unsafe extern "C" fn qupath_spatial_build(
     ts_ptr: *const i32,
     bounds_ptr: *const f32, // 4 floats per object: [min_x, min_y, max_x, max_y]
 ) -> u64 {
+    crate::init_rayon_once();
     if n == 0 {
         let handle = Arc::new(SpatialIndexHandle {
             tree: RTree::new(),
@@ -68,21 +69,29 @@ pub unsafe extern "C" fn qupath_spatial_build(
     if ids_ptr.is_null() || kinds_ptr.is_null() || zs_ptr.is_null() || ts_ptr.is_null() || bounds_ptr.is_null() {
         return 0;
     }
+    let Some(bounds_len) = n.checked_mul(4) else {
+        return 0;
+    };
     let ids = unsafe { std::slice::from_raw_parts(ids_ptr, n) };
     let kinds = unsafe { std::slice::from_raw_parts(kinds_ptr, n) };
     let zs = unsafe { std::slice::from_raw_parts(zs_ptr, n) };
     let ts = unsafe { std::slice::from_raw_parts(ts_ptr, n) };
-    let bounds = unsafe { std::slice::from_raw_parts(bounds_ptr, n * 4) };
+    let bounds = unsafe { std::slice::from_raw_parts(bounds_ptr, bounds_len) };
 
     let items: Vec<IndexedBox> = (0..n)
         .into_par_iter()
-        .map(|i| {
+        .filter_map(|i| {
             let b = i * 4;
             let x0 = bounds[b];
             let y0 = bounds[b + 1];
-            let x1 = bounds[b + 2].max(x0);
-            let y1 = bounds[b + 3].max(y0);
-            IndexedBox {
+            let raw_x1 = bounds[b + 2];
+            let raw_y1 = bounds[b + 3];
+            if !x0.is_finite() || !y0.is_finite() || !raw_x1.is_finite() || !raw_y1.is_finite() {
+                return None;
+            }
+            let x1 = raw_x1.max(x0);
+            let y1 = raw_y1.max(y0);
+            Some(IndexedBox {
                 id: ids[i],
                 z: zs[i],
                 t: ts[i],
@@ -91,12 +100,13 @@ pub unsafe extern "C" fn qupath_spatial_build(
                 min_y: y0,
                 max_x: x1,
                 max_y: y1,
-            }
+            })
         })
         .collect();
 
+    let count = items.len();
     let tree = RTree::bulk_load(items);
-    let handle = Arc::new(SpatialIndexHandle { tree, count: n });
+    let handle = Arc::new(SpatialIndexHandle { tree, count });
     let id = SPATIAL_NEXT_ID.fetch_add(1, Ordering::Relaxed);
     spatial_reg().write().insert(id, handle);
     id
@@ -126,6 +136,9 @@ pub unsafe extern "C" fn qupath_spatial_query(
     let Some(handle) = handle else {
         return 0;
     };
+    if !min_x.is_finite() || !min_y.is_finite() || !max_x.is_finite() || !max_y.is_finite() {
+        return 0;
+    }
     let env = AABB::from_corners([min_x, min_y], [max_x.max(min_x), max_y.max(min_y)]);
     let out = if out_ids_ptr.is_null() || out_cap == 0 {
         &mut [][..]
@@ -140,7 +153,7 @@ pub unsafe extern "C" fn qupath_spatial_query(
         if t >= 0 && item.t != t {
             continue;
         }
-        if kind_mask != 0 && (kind_mask & (1u32 << item.kind)) == 0 {
+        if kind_mask != 0 && (item.kind >= 32 || (kind_mask & (1u32 << item.kind)) == 0) {
             continue;
         }
         if total < out.len() {
@@ -176,7 +189,7 @@ pub extern "C" fn qupath_spatial_has_any(
     let Some(handle) = handle else {
         return -1;
     };
-    if min_x.is_nan() || min_y.is_nan() || max_x.is_nan() || max_y.is_nan() {
+    if !min_x.is_finite() || !min_y.is_finite() || !max_x.is_finite() || !max_y.is_finite() {
         return 0;
     }
     let env = AABB::from_corners([min_x, min_y], [max_x.max(min_x), max_y.max(min_y)]);
@@ -203,7 +216,8 @@ pub extern "C" fn qupath_spatial_count(handle_id: u64) -> usize {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn qupath_spatial_free(handle_id: u64) {
-    spatial_reg().write().remove(&handle_id);
+    let removed = spatial_reg().write().remove(&handle_id);
+    drop(removed);
 }
 
 /// Ray-casting point-in-polygon test on a closed flat vertex slice `[x0, y0, x1, y1, ...]`.
@@ -243,6 +257,7 @@ pub unsafe extern "C" fn qupath_assign_parents_batch(
     points_xy_ptr: *const f32,    // [cx, cy] * n_points
     out_parent_idx_ptr: *mut i32, // length n_points
 ) -> i32 {
+    crate::init_rayon_once();
     if n_points == 0 {
         return 0;
     }
@@ -265,18 +280,25 @@ pub unsafe extern "C" fn qupath_assign_parents_batch(
 
     // Build an R-tree over annotation bounding boxes
     let poly_boxes: Vec<IndexedBox> = (0..n_polys)
-        .map(|i| {
+        .filter_map(|i| {
             let b = i * 4;
-            IndexedBox {
+            let x0 = bounds[b];
+            let y0 = bounds[b + 1];
+            let raw_x1 = bounds[b + 2];
+            let raw_y1 = bounds[b + 3];
+            if !x0.is_finite() || !y0.is_finite() || !raw_x1.is_finite() || !raw_y1.is_finite() {
+                return None;
+            }
+            Some(IndexedBox {
                 id: i as u32,
                 z: 0,
                 t: 0,
                 kind: 1,
-                min_x: bounds[b],
-                min_y: bounds[b + 1],
-                max_x: bounds[b + 2].max(bounds[b]),
-                max_y: bounds[b + 3].max(bounds[b + 1]),
-            }
+                min_x: x0,
+                min_y: y0,
+                max_x: raw_x1.max(x0),
+                max_y: raw_y1.max(y0),
+            })
         })
         .collect();
     let tree = RTree::bulk_load(poly_boxes);
@@ -284,6 +306,10 @@ pub unsafe extern "C" fn qupath_assign_parents_batch(
     out.par_iter_mut().enumerate().for_each(|(i, slot)| {
         let px = pts[i * 2];
         let py = pts[i * 2 + 1];
+        if !px.is_finite() || !py.is_finite() {
+            *slot = -1;
+            return;
+        }
         let env = AABB::from_point([px, py]);
         let mut best: i32 = -1;
         for cand in tree.locate_in_envelope_intersecting(&env) {
@@ -326,12 +352,22 @@ pub unsafe extern "C" fn qupath_rasterize_polygons(
     fill_alpha: u8,
     out_argb_ptr: *mut u32,
 ) -> i32 {
-    if out_argb_ptr.is_null() || tile_w == 0 || tile_h == 0 || downsample <= 0.0 {
+    if out_argb_ptr.is_null()
+        || tile_w == 0
+        || tile_h == 0
+        || !origin_x.is_finite()
+        || !origin_y.is_finite()
+        || !downsample.is_finite()
+        || downsample <= 0.0
+    {
         return -1;
     }
     let tw = tile_w as usize;
     let th = tile_h as usize;
-    let out = unsafe { std::slice::from_raw_parts_mut(out_argb_ptr, tw * th) };
+    let Some(n_out) = tw.checked_mul(th) else {
+        return -1;
+    };
+    let out = unsafe { std::slice::from_raw_parts_mut(out_argb_ptr, n_out) };
     if n_polys == 0 || poly_offsets_ptr.is_null() || poly_lens_ptr.is_null() || poly_colors_ptr.is_null() || verts_ptr.is_null() {
         return 0;
     }
@@ -502,8 +538,16 @@ pub(crate) fn rasterize_polygon_verts(
     let mut max_y = f32::NEG_INFINITY;
 
     for i in 0..n_v {
-        let x = (verts[i * 2] - origin_x) * inv_ds;
-        let y = (verts[i * 2 + 1] - origin_y) * inv_ds;
+        let vx = verts[i * 2];
+        let vy = verts[i * 2 + 1];
+        if !vx.is_finite() || !vy.is_finite() {
+            return;
+        }
+        let x = (vx - origin_x) * inv_ds;
+        let y = (vy - origin_y) * inv_ds;
+        if !x.is_finite() || !y.is_finite() {
+            return;
+        }
         xs_buf.push(x);
         ys_buf.push(y);
         if x < min_x { min_x = x; }
@@ -616,10 +660,10 @@ pub(crate) fn rasterize_polygon_verts(
                 out,
                 tw,
                 th,
-                xs_buf[i].round() as i32,
-                ys_buf[i].round() as i32,
-                xs_buf[j].round() as i32,
-                ys_buf[j].round() as i32,
+                xs_buf[i] as f64,
+                ys_buf[i] as f64,
+                xs_buf[j] as f64,
+                ys_buf[j] as f64,
                 stroke_col,
             );
         }
@@ -647,25 +691,99 @@ pub(crate) fn alpha_blend_over(dst: u32, src: u32) -> u32 {
     out_ag | out_rb
 }
 
+/// Exact `f64` Liang-Barsky line clipping against `[clip_x0, clip_x1] x [clip_y0, clip_y1]`.
+/// Returns `Some((cx0, cy0, cx1, cy1))` or `None` if completely outside or non-finite.
+#[inline]
+pub(crate) fn clip_line_liang_barsky(
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+    clip_x0: f64,
+    clip_y0: f64,
+    clip_x1: f64,
+    clip_y1: f64,
+) -> Option<(f64, f64, f64, f64)> {
+    if !x0.is_finite() || !y0.is_finite() || !x1.is_finite() || !y1.is_finite() {
+        return None;
+    }
+    let dx = x1 - x0;
+    let dy = y1 - y0;
+    if !dx.is_finite() || !dy.is_finite() {
+        return None;
+    }
+    let mut t0 = 0.0f64;
+    let mut t1 = 1.0f64;
+
+    let p = [-dx, dx, -dy, dy];
+    let q = [x0 - clip_x0, clip_x1 - x0, y0 - clip_y0, clip_y1 - y0];
+
+    for i in 0..4 {
+        if p[i] == 0.0 {
+            if q[i] < 0.0 {
+                return None;
+            }
+        } else {
+            let r = q[i] / p[i];
+            if p[i] < 0.0 {
+                if r > t1 {
+                    return None;
+                }
+                if r > t0 {
+                    t0 = r;
+                }
+            } else {
+                if r < t0 {
+                    return None;
+                }
+                if r < t1 {
+                    t1 = r;
+                }
+            }
+        }
+    }
+    if t0 > t1 {
+        return None;
+    }
+    let cx0 = x0 + t0 * dx;
+    let cy0 = y0 + t0 * dy;
+    let cx1 = x0 + t1 * dx;
+    let cy1 = y0 + t1 * dy;
+    if !cx0.is_finite() || !cy0.is_finite() || !cx1.is_finite() || !cy1.is_finite() {
+        return None;
+    }
+    Some((cx0, cy0, cx1, cy1))
+}
+
 #[inline]
 fn draw_line_bresenham(
     buf: &mut [u32],
     w: usize,
     h: usize,
-    mut x0: i32,
-    mut y0: i32,
-    x1: i32,
-    y1: i32,
+    fx0: f64,
+    fy0: f64,
+    fx1: f64,
+    fy1: f64,
     color: u32,
 ) {
+    let Some((cx0, cy0, cx1, cy1)) =
+        clip_line_liang_barsky(fx0, fy0, fx1, fy1, 0.0, 0.0, w as f64, h as f64)
+    else {
+        return;
+    };
+    let mut x0 = cx0.round() as i64;
+    let mut y0 = cy0.round() as i64;
+    let x1 = cx1.round() as i64;
+    let y1 = cy1.round() as i64;
     let dx = (x1 - x0).abs();
-    let sx = if x0 < x1 { 1 } else { -1 };
+    let sx = if x0 < x1 { 1i64 } else { -1i64 };
     let dy = -(y1 - y0).abs();
-    let sy = if y0 < y1 { 1 } else { -1 };
+    let sy = if y0 < y1 { 1i64 } else { -1i64 };
     let mut err = dx + dy;
-    let wi = w as i32;
-    let hi = h as i32;
-    loop {
+    let wi = w as i64;
+    let hi = h as i64;
+    let max_steps = (w + h).saturating_mul(2).saturating_add(8);
+    for _ in 0..max_steps {
         if x0 >= 0 && x0 < wi && y0 >= 0 && y0 < hi {
             buf[(y0 as usize) * w + (x0 as usize)] = color;
         }
@@ -780,5 +898,121 @@ mod tests {
         );
         assert_eq!(buf[26 * 32 + 26], 0xFFFF0000);
         assert_eq!(buf[27 * 32 + 27], 0x60FF0000);
+    }
+
+    #[test]
+    fn liang_barsky_i64_bresenham_handles_huge_overflow_edges() {
+        let mut buf = vec![0u32; 64 * 64];
+        let huge = 1e12f32;
+        let i32_over = (i32::MAX as f32) * 4.0;
+        // Giant polygon whose diagonal edge passes right through (0,0)-(63,63)
+        let verts: [f32; 8] = [
+            -huge, -huge,
+            huge, huge,
+            i32_over, -i32_over,
+            -i32_over, i32_over,
+        ];
+        let offsets = [0u32];
+        let lens = [8u32];
+        let colors = [0xFF00FF00u32];
+
+        let t0 = std::time::Instant::now();
+        let rc = unsafe {
+            qupath_rasterize_polygons(
+                64, 64, 0.0, 0.0, 1.0,
+                1, offsets.as_ptr(), lens.as_ptr(), colors.as_ptr(),
+                verts.as_ptr(), verts.len(),
+                3, // fill + stroke
+                96,
+                buf.as_mut_ptr(),
+            )
+        };
+        assert_eq!(rc, 0);
+        assert!(t0.elapsed().as_millis() < 200, "clipped Bresenham must finish instantaneously");
+        assert_eq!(buf[32 * 64 + 32], 0xFF00FF00, "clipped diagonal must still draw inside tile");
+    }
+
+    #[test]
+    fn spatial_ffi_guards_nan_inf_and_invalid_kind() {
+        let ids: [u32; 3] = [1, 2, 3];
+        let kinds: [u8; 3] = [3, 200, 1]; // kind 200 >= 32!
+        let zs: [i32; 3] = [0, 0, 0];
+        let ts: [i32; 3] = [0, 0, 0];
+        let bounds: [f32; 12] = [
+            10.0, 10.0, 20.0, 20.0,
+            10.0, 10.0, 20.0, 20.0,
+            f32::NAN, 0.0, f32::INFINITY, 10.0, // non-finite skipped cleanly
+        ];
+        let h = unsafe {
+            qupath_spatial_build(
+                3,
+                ids.as_ptr(),
+                kinds.as_ptr(),
+                zs.as_ptr(),
+                ts.as_ptr(),
+                bounds.as_ptr(),
+            )
+        };
+        assert!(h > 0);
+        assert_eq!(qupath_spatial_count(h), 2);
+
+        // Non-finite query bounds return 0 cleanly
+        let mut out = [0u32; 8];
+        let n_nan = unsafe {
+            qupath_spatial_query(h, f32::NAN, 0.0, 100.0, 100.0, 0, 0, 0, out.as_mut_ptr(), out.len())
+        };
+        assert_eq!(n_nan, 0);
+        let n_inf = unsafe {
+            qupath_spatial_query(h, 0.0, 0.0, f32::INFINITY, 100.0, 0, 0, 0, out.as_mut_ptr(), out.len())
+        };
+        assert_eq!(n_inf, 0);
+        assert_eq!(qupath_spatial_has_any(h as i64, 0.0, f32::NEG_INFINITY, 100.0, 100.0, 0, 0, 0), 0);
+
+        // kind >= 32 item does not panic on bit-shift with non-zero kind_mask
+        let n_mask = unsafe {
+            qupath_spatial_query(h, 0.0, 0.0, 30.0, 30.0, 0, 0, 1 << 3, out.as_mut_ptr(), out.len())
+        };
+        assert_eq!(n_mask, 1);
+        assert_eq!(out[0], 1);
+
+        // Non-finite origin / downsample / vertices in rasterizer
+        let mut buf = vec![0u32; 16 * 16];
+        let bad_verts = [f32::NAN, 0.0, 10.0, 0.0, 10.0, 10.0];
+        let off = [0u32];
+        let len = [6u32];
+        let col = [0xFFFFFFFFu32];
+        assert_eq!(
+            unsafe {
+                qupath_rasterize_polygons(
+                    16, 16, f32::NAN, 0.0, 1.0,
+                    1, off.as_ptr(), len.as_ptr(), col.as_ptr(),
+                    bad_verts.as_ptr(), bad_verts.len(), 3, 128, buf.as_mut_ptr(),
+                )
+            },
+            -1
+        );
+        assert_eq!(
+            unsafe {
+                qupath_rasterize_polygons(
+                    16, 16, 0.0, 0.0, f32::INFINITY,
+                    1, off.as_ptr(), len.as_ptr(), col.as_ptr(),
+                    bad_verts.as_ptr(), bad_verts.len(), 3, 128, buf.as_mut_ptr(),
+                )
+            },
+            -1
+        );
+        assert_eq!(
+            unsafe {
+                qupath_rasterize_polygons(
+                    16, 16, 0.0, 0.0, 1.0,
+                    1, off.as_ptr(), len.as_ptr(), col.as_ptr(),
+                    bad_verts.as_ptr(), bad_verts.len(), 3, 128, buf.as_mut_ptr(),
+                )
+            },
+            0
+        );
+        assert!(buf.iter().all(|&p| p == 0));
+
+        qupath_spatial_free(h);
     }
 }

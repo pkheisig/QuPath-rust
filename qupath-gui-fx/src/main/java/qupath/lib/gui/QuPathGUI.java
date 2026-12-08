@@ -1040,6 +1040,13 @@ public class QuPathGUI {
 		return t;
 	});
 
+	private static final ExecutorService IMAGE_TYPE_ESTIMATE_POOL = Executors.newSingleThreadExecutor(r -> {
+		Thread t = new Thread(r, "qupath-image-type-estimate");
+		t.setDaemon(true);
+		t.setPriority(Thread.NORM_PRIORITY - 1);
+		return t;
+	});
+
 	private final AtomicLong openRequestSeq = new AtomicLong(0L);
 
 	/**
@@ -1768,6 +1775,10 @@ public class QuPathGUI {
 			qupath.lib.rust.RustSlideCache.beginForegroundLoad();
 			try {
 				ImageData<BufferedImage> loaded = qupath.lib.rust.RustSlideCache.getOrLoad(entry);
+				if (loaded != null) {
+					// Always ensure lazy R*-tree warming is scheduled even if this open request was superseded
+					qupath.lib.rust.RustSlideCache.warmLazyRtreeAsync(loaded, openRequestSeq.get() == reqSeq);
+				}
 				if (openRequestSeq.get() != reqSeq || getProject() != targetProject)
 					return;
 				if (loaded != null) {
@@ -1848,7 +1859,7 @@ public class QuPathGUI {
 			if (setType == ImageTypeSetting.AUTO_ESTIMATE || setType == ImageTypeSetting.PROMPT) {
 				if (Platform.isFxApplicationThread()) {
 					final var server = imageData.getServer();
-					FOREGROUND_OPEN_POOL.execute(() -> {
+					IMAGE_TYPE_ESTIMATE_POOL.execute(() -> {
 						if (viewer.getImageData() != imageData)
 							return;
 						try {

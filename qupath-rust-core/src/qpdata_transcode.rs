@@ -1272,24 +1272,65 @@ impl<'a> QpDataReader<'a> {
         }
     }
 
-    fn to_jclass_desc(&self, cd_idx: u32) -> JClassDesc {
-        let cd = &self.class_descs[cd_idx as usize];
+    fn to_jclass_desc_guarded(
+        &self,
+        cd_idx: u32,
+        depth: usize,
+        visited: &mut Vec<u32>,
+    ) -> JClassDesc {
+        let Some(cd) = self.class_descs.get(cd_idx as usize) else {
+            return JClassDesc {
+                name: String::new(),
+                serial_uid: 0,
+                flags: 0,
+                fields: Vec::new(),
+                super_desc: None,
+            };
+        };
+        let super_desc = if depth < 64 {
+            if let Some(s) = cd.super_idx {
+                if !visited.contains(&s) {
+                    visited.push(s);
+                    let d = Some(Box::new(self.to_jclass_desc_guarded(s, depth + 1, visited)));
+                    visited.pop();
+                    d
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         JClassDesc {
             name: cd.name.clone(),
             serial_uid: cd.serial_uid,
             flags: cd.flags,
             fields: cd.fields.clone(),
-            super_desc: cd.super_idx.map(|s| Box::new(self.to_jclass_desc(s))),
+            super_desc,
         }
     }
 
-    /// Return superclass-first chain of class_desc indices for `leaf_cd_idx`.
+    fn to_jclass_desc(&self, cd_idx: u32) -> JClassDesc {
+        let mut visited = Vec::with_capacity(8);
+        visited.push(cd_idx);
+        self.to_jclass_desc_guarded(cd_idx, 0, &mut visited)
+    }
+
+    /// Return superclass-first chain of class_desc indices for `leaf_cd_idx` (cycle-safe).
     fn class_chain(&self, leaf_cd_idx: u32) -> Vec<u32> {
         let mut chain = Vec::with_capacity(4);
         let mut cur = Some(leaf_cd_idx);
         while let Some(ci) = cur {
+            if chain.len() >= 64 || chain.contains(&ci) {
+                break;
+            }
+            let Some(cd) = self.class_descs.get(ci as usize) else {
+                break;
+            };
             chain.push(ci);
-            cur = self.class_descs[ci as usize].super_idx;
+            cur = cd.super_idx;
         }
         chain.reverse();
         chain
@@ -2974,6 +3015,9 @@ fn parse_stains_arg_to_json(arg: &str) -> Result<String, ()> {
 // Top-level transcoder pipeline
 // ============================================================================
 
+static TRANSCODE_SERIAL_LOCK: std::sync::OnceLock<parking_lot::Mutex<()>> =
+    std::sync::OnceLock::new();
+
 fn read_file_buffered_smb_safe(path: &Path) -> Result<Vec<u8>, ()> {
     let os_path = crate::cache::normalize_os_path(path);
     let mut file = File::open(&os_path).map_err(|_| ())?;
@@ -2984,6 +3028,7 @@ fn read_file_buffered_smb_safe(path: &Path) -> Result<Vec<u8>, ()> {
     let mut data = Vec::with_capacity(meta_len);
     let mut chunk = vec![0u8; 4 * 1024 * 1024];
     loop {
+        crate::cache::yield_if_foreground_busy(500);
         let n = file.read(&mut chunk).map_err(|_| ())?;
         if n == 0 {
             break;
@@ -2993,12 +3038,15 @@ fn read_file_buffered_smb_safe(path: &Path) -> Result<Vec<u8>, ()> {
     Ok(data)
 }
 
-pub(crate) fn transcode_bytes_to_qprust(
-    data: &[u8],
-    dst_qprust_path: &str,
-    src_size: u64,
-    src_mtime_ms: u64,
-) -> Result<(), ()> {
+struct TranscodedPayload {
+    meta_bytes: Vec<u8>,
+    objects: Vec<CompactObject>,
+    verts: Vec<f32>,
+    wkb_blobs: Vec<u8>,
+    meas: Vec<f32>,
+}
+
+fn transcode_bytes_extract(data: &[u8]) -> Result<TranscodedPayload, ()> {
     if data.len() < 4 || data[0..4] != STREAM_MAGIC {
         return Err(());
     }
@@ -3128,9 +3176,15 @@ pub(crate) fn transcode_bytes_to_qprust(
         return Err(());
     }
 
+    // Free large deserialization tables (millions of Java handle entries, class descs, strings)
+    // BEFORE allocating the output vertex/measurement buffers to minimize peak native RAM!
+    r.handles = Vec::new();
+    r.strings = Vec::new();
+    r.class_descs = Vec::new();
+
     // 4. Parallel Rayon decoding of all deferred big-endian vertex arrays (85%+ of file bytes!)
     let mut verts = vec![0.0f32; r.total_verts_f32];
-    let vert_jobs = &r.vert_jobs;
+    let vert_jobs = std::mem::take(&mut r.vert_jobs);
     let computed_stats: Vec<(u32, (f32, f32, f32, f32, f32, f32, f32, f32))> = if !vert_jobs.is_empty() {
         let n_chunks = (rayon::current_num_threads() * 4).min(vert_jobs.len()).max(1);
         let chunk_jobs = vert_jobs.len().div_ceil(n_chunks);
@@ -3191,6 +3245,7 @@ pub(crate) fn transcode_bytes_to_qprust(
     } else {
         Vec::new()
     };
+    drop(vert_jobs);
 
     for (obj_idx, (min_x, min_y, max_x, max_y, cx, cy, area, perim)) in computed_stats {
         let o = &mut r.objects[obj_idx as usize];
@@ -3207,10 +3262,10 @@ pub(crate) fn transcode_bytes_to_qprust(
     // 5. Parallel Rayon decoding of all deferred big-endian measurement arrays!
     let mut meas = vec![0.0f32; r.total_meas_f32];
     // Apply any inline DefaultMeasurementList patches first
-    for (dst_off, vals) in &r.meas_inline_patches {
-        meas[*dst_off..*dst_off + vals.len()].copy_from_slice(vals);
+    for (dst_off, vals) in std::mem::take(&mut r.meas_inline_patches) {
+        meas[dst_off..dst_off + vals.len()].copy_from_slice(&vals);
     }
-    let meas_jobs = &r.meas_jobs;
+    let meas_jobs = std::mem::take(&mut r.meas_jobs);
     if !meas_jobs.is_empty() {
         // Notice DefaultMeasurementList inline patches may interleave between MeasJob ranges;
         // split `meas` at exact job chunk boundaries using job dst_off/count!
@@ -3264,8 +3319,9 @@ pub(crate) fn transcode_bytes_to_qprust(
             }
         });
     }
+    drop(meas_jobs);
 
-    // 6. Build MetaJson & write atomic `.qprust`
+    // 6. Build MetaJson & return owned payload so caller can drop raw `.qpdata` bytes before disk write!
     let meta = MetaJsonOut {
         imageType: image_type,
         serverBuilderJson: server_builder_json,
@@ -3279,16 +3335,32 @@ pub(crate) fn transcode_bytes_to_qprust(
         metadatas: r.metadatas,
     };
     let meta_bytes = serde_json::to_vec(&meta).map_err(|_| ())?;
+    Ok(TranscodedPayload {
+        meta_bytes,
+        objects: r.objects,
+        verts,
+        wkb_blobs: r.wkb_blobs,
+        meas,
+    })
+}
 
+#[allow(dead_code)]
+pub(crate) fn transcode_bytes_to_qprust(
+    data: &[u8],
+    dst_qprust_path: &str,
+    src_size: u64,
+    src_mtime_ms: u64,
+) -> Result<(), ()> {
+    let payload = transcode_bytes_extract(data)?;
     let rc = write_store_file(
         dst_qprust_path,
         src_size,
         src_mtime_ms,
-        &meta_bytes,
-        &r.objects,
-        &verts,
-        &r.wkb_blobs,
-        &meas,
+        &payload.meta_bytes,
+        &payload.objects,
+        &payload.verts,
+        &payload.wkb_blobs,
+        &payload.meas,
     );
     if rc == 0 { Ok(()) } else { Err(()) }
 }
@@ -3305,19 +3377,38 @@ pub unsafe extern "C" fn qupath_transcode_qpdata_to_qprust(
     src_size: u64,
     src_mtime_ms: u64,
 ) -> i32 {
+    crate::init_rayon_once();
     let Some(src_str) = (unsafe { cstr_to_str(src_qpdata_path) }) else {
         return -1;
     };
     let Some(dst_str) = (unsafe { cstr_to_str(dst_qprust_path) }) else {
         return -2;
     };
-    let Ok(data) = read_file_buffered_smb_safe(Path::new(src_str)) else {
-        return -3;
+    // Serialize heavy `.qpdata` transcodes so at most one multi-GB file is resident in RAM/SMB at a time.
+    let _serial_guard = TRANSCODE_SERIAL_LOCK
+        .get_or_init(|| parking_lot::Mutex::new(()))
+        .lock();
+    let payload = {
+        let Ok(data) = read_file_buffered_smb_safe(Path::new(src_str)) else {
+            return -3;
+        };
+        let Ok(p) = transcode_bytes_extract(&data) else {
+            return -4;
+        };
+        // `data` drops here BEFORE allocating BufWriter and writing `.qprust` to disk!
+        p
     };
-    match transcode_bytes_to_qprust(&data, dst_str, src_size, src_mtime_ms) {
-        Ok(()) => 0,
-        Err(()) => -4,
-    }
+    let rc = write_store_file(
+        dst_str,
+        src_size,
+        src_mtime_ms,
+        &payload.meta_bytes,
+        &payload.objects,
+        &payload.verts,
+        &payload.wkb_blobs,
+        &payload.meas,
+    );
+    if rc == 0 { 0 } else { -4 }
 }
 
 #[cfg(test)]
@@ -3367,5 +3458,31 @@ mod tests {
         let res = transcode_bytes_to_qprust(b"NOT_A_JAVA_STREAM", dst.to_str().unwrap(), 17, 1);
         assert!(res.is_err());
         assert!(!dst.exists(), "failed transcode must never leave partial output file");
+    }
+
+    #[test]
+    fn class_desc_cycle_guard_prevents_infinite_recursion() {
+        let mut r = QpDataReader::new(&[]);
+        r.class_descs.push(ParsedClassDesc {
+            name: "CycleA".into(),
+            serial_uid: 1,
+            flags: 0,
+            fields: Vec::new(),
+            super_idx: Some(1),
+        });
+        r.class_descs.push(ParsedClassDesc {
+            name: "CycleB".into(),
+            serial_uid: 2,
+            flags: 0,
+            fields: Vec::new(),
+            super_idx: Some(0),
+        });
+        let chain = r.class_chain(0);
+        assert_eq!(chain.len(), 2);
+        let desc = r.to_jclass_desc(0);
+        assert_eq!(desc.name, "CycleA");
+        let sup = desc.super_desc.expect("should include CycleB once");
+        assert_eq!(sup.name, "CycleB");
+        assert!(sup.super_desc.is_none(), "cycle back to CycleA must terminate");
     }
 }

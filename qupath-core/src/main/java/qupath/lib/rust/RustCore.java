@@ -63,6 +63,9 @@ public final class RustCore {
     private static final MethodHandle MH_TIFF_PRELOAD_OVERVIEW;
     private static final MethodHandle MH_TIFF_OVERVIEW_DIMS;
     private static final MethodHandle MH_TIFF_COMPOSITE_OVERVIEW;
+    private static final MethodHandle MH_TIFF_COMPOSITE_TILE_CACHED;
+    private static final MethodHandle MH_TIFF_IS_OVERVIEW_IN_RAM;
+    private static final MethodHandle MH_SET_FOREGROUND_BUSY;
     private static final MethodHandle MH_TIFF_CLOSE;
     private static final MethodHandle MH_TIFF_LAST_ERROR;
     private static final MethodHandle MH_CACHE_QPRUST_PATH;
@@ -85,7 +88,10 @@ public final class RustCore {
     private static final MethodHandle MH_STORE_VIEW;
     private static final MethodHandle MH_STORE_META_JSON;
     private static final MethodHandle MH_STORE_WARM_RTREE;
+    private static final MethodHandle MH_STORE_IS_RTREE_READY;
     private static final MethodHandle MH_STORE_QUERY;
+    private static final MethodHandle MH_STORE_QUERY_CAPPED;
+    private static final MethodHandle MH_STORE_HAS_ANY;
     private static final MethodHandle MH_STORE_FILTER_POLYGON;
     private static final MethodHandle MH_STORE_LAZY_SUMMARY;
     private static final MethodHandle MH_STORE_RASTERIZE_TILE;
@@ -164,10 +170,10 @@ public final class RustCore {
         String ver = null;
         SymbolLookup resolvedLookup = null;
         MethodHandle mhVersion = null, mhFreeString = null;
-        MethodHandle mhTiffOpen = null, mhTiffMeta = null, mhTiffRead = null, mhTiffStats = null, mhTiffPreload = null, mhTiffOvDims = null, mhTiffCompOv = null, mhTiffClose = null, mhTiffLastErr = null, mhCacheQprust = null;
+        MethodHandle mhTiffOpen = null, mhTiffMeta = null, mhTiffRead = null, mhTiffStats = null, mhTiffPreload = null, mhTiffOvDims = null, mhTiffCompOv = null, mhTiffCompTileCached = null, mhTiffIsOvInRam = null, mhSetFgBusy = null, mhTiffClose = null, mhTiffLastErr = null, mhCacheQprust = null;
         MethodHandle mhCompF32 = null, mhCompU16 = null, mhCompU8 = null;
         MethodHandle mhSpBuild = null, mhSpQuery = null, mhSpFree = null, mhAssign = null, mhRast = null;
-        MethodHandle mhStWrite = null, mhStOpen = null, mhStView = null, mhStMeta = null, mhStWarm = null, mhStQuery = null, mhStFilterPoly = null, mhStLazySum = null, mhStRastTile = null, mhStClose = null;
+        MethodHandle mhStWrite = null, mhStOpen = null, mhStView = null, mhStMeta = null, mhStWarm = null, mhStIsRtreeReady = null, mhStQuery = null, mhStQueryCapped = null, mhStHasAny = null, mhStFilterPoly = null, mhStLazySum = null, mhStRastTile = null, mhStClose = null;
         MethodHandle mhP2I = null, mhI2P = null, mhGauss = null, mhMorph = null;
 
         if (ENABLED) {
@@ -198,6 +204,16 @@ public final class RustCore {
                             FunctionDescriptor.of(I32, I64, ADDR));
                     mhTiffCompOv = bindOptional(linker, lookup, "qupath_tiff_composite_overview",
                             FunctionDescriptor.of(I32, I64, I32, I32, ADDR, I32, ADDR, ADDR, ADDR, I32, F32, I32, I32, ADDR));
+                    mhTiffCompTileCached = bindOptional(linker, lookup, "qupath_tiff_composite_tile_cached",
+                            FunctionDescriptor.of(
+                                    I32,
+                                    I64, I32, I32, I32, I32, I32, I32, I32,
+                                    ADDR, I32, ADDR, ADDR, ADDR,
+                                    I32, F32, I32, I32, ADDR));
+                    mhTiffIsOvInRam = bindOptional(linker, lookup, "qupath_tiff_is_overview_in_ram",
+                            FunctionDescriptor.of(I32, I64, I32, I32));
+                    mhSetFgBusy = bindOptional(linker, lookup, "qupath_set_foreground_busy",
+                            FunctionDescriptor.ofVoid(I32));
                     mhTiffClose = bind(linker, lookup, "qupath_tiff_close", FunctionDescriptor.ofVoid(I64));
                     mhTiffLastErr = bindOptional(linker, lookup, "qupath_tiff_last_error",
                             FunctionDescriptor.of(ADDR));
@@ -229,8 +245,14 @@ public final class RustCore {
                             FunctionDescriptor.of(ADDR, I64));
                     mhStWarm = bind(linker, lookup, "qupath_store_warm_rtree",
                             FunctionDescriptor.of(I32, I64));
+                    mhStIsRtreeReady = bindOptional(linker, lookup, "qupath_store_is_rtree_ready",
+                            FunctionDescriptor.of(I32, I64));
                     mhStQuery = bind(linker, lookup, "qupath_store_query",
                             FunctionDescriptor.of(I64, I64, F32, F32, F32, F32, I32, I32, I32, ADDR, I64));
+                    mhStQueryCapped = bindOptional(linker, lookup, "qupath_store_query_capped",
+                            FunctionDescriptor.of(I64, I64, F32, F32, F32, F32, I32, I32, I32, I32, ADDR, I64));
+                    mhStHasAny = bindOptional(linker, lookup, "qupath_store_has_any",
+                            FunctionDescriptor.of(I32, I64, F32, F32, F32, F32, I32, I32, I32));
                     mhStFilterPoly = bind(linker, lookup, "qupath_store_filter_polygon",
                             FunctionDescriptor.of(I64, I64, I32, I32, I32, ADDR, I64, ADDR, I64));
                     mhStLazySum = bindOptional(linker, lookup, "qupath_store_lazy_summary_json",
@@ -274,6 +296,9 @@ public final class RustCore {
         MH_TIFF_PRELOAD_OVERVIEW = mhTiffPreload;
         MH_TIFF_OVERVIEW_DIMS = mhTiffOvDims;
         MH_TIFF_COMPOSITE_OVERVIEW = mhTiffCompOv;
+        MH_TIFF_COMPOSITE_TILE_CACHED = mhTiffCompTileCached;
+        MH_TIFF_IS_OVERVIEW_IN_RAM = mhTiffIsOvInRam;
+        MH_SET_FOREGROUND_BUSY = mhSetFgBusy;
         MH_TIFF_CLOSE = mhTiffClose;
         MH_TIFF_LAST_ERROR = mhTiffLastErr;
         MH_CACHE_QPRUST_PATH = mhCacheQprust;
@@ -290,7 +315,10 @@ public final class RustCore {
         MH_STORE_VIEW = mhStView;
         MH_STORE_META_JSON = mhStMeta;
         MH_STORE_WARM_RTREE = mhStWarm;
+        MH_STORE_IS_RTREE_READY = mhStIsRtreeReady;
         MH_STORE_QUERY = mhStQuery;
+        MH_STORE_QUERY_CAPPED = mhStQueryCapped;
+        MH_STORE_HAS_ANY = mhStHasAny;
         MH_STORE_FILTER_POLYGON = mhStFilterPoly;
         MH_STORE_LAZY_SUMMARY = mhStLazySum;
         MH_STORE_RASTERIZE_TILE = mhStRastTile;
@@ -548,6 +576,108 @@ public final class RustCore {
             logger.warn("Rust tiffCompositeOverview failed: {}", e.toString(), e);
             return false;
         }
+    }
+
+    public static boolean isTiffCompositeTileCachedAvailable() {
+        return AVAILABLE && MH_TIFF_COMPOSITE_TILE_CACHED != null;
+    }
+
+    /**
+     * Non-blocking zero-copy composite of a pyramid level region {@code (level, x, y, w, h, z, t)}
+     * strictly from Rust's off-heap {@code TILE_RAM} cache into {@code outArgb[0..dstW*dstH]}.
+     * Never touches disk, SMB, or decodes on a miss (returns {@code false} immediately on {@code -5} or error).
+     */
+    public static boolean tiffCompositeTileCached(
+            long handle,
+            int level, int x, int y, int w, int h, int z, int t,
+            int[] chIndices, float[] mins, float[] maxs, int[] colors,
+            boolean invert, float gamma,
+            int dstW, int dstH,
+            int[] outArgb) {
+        if (!AVAILABLE || handle == 0L || MH_TIFF_COMPOSITE_TILE_CACHED == null || outArgb == null)
+            return false;
+        if (level < 0 || x < 0 || y < 0 || w <= 0 || h <= 0 || z < 0 || t < 0 || dstW <= 0 || dstH <= 0)
+            return false;
+        long nPixLong = (long) dstW * (long) dstH;
+        if (nPixLong <= 0 || nPixLong > outArgb.length)
+            return false;
+        int nPix = (int) nPixLong;
+        int nSel = chIndices == null ? 0 : chIndices.length;
+        if (nSel > 0 && (mins == null || maxs == null || colors == null
+                || mins.length < nSel || maxs.length < nSel || colors.length < nSel)) {
+            return false;
+        }
+        long paramBytes = align16((long) Math.max(1, nSel) * 4L);
+        long outBytes = align16(nPixLong * 4L);
+        long total = paramBytes * 4L + outBytes;
+        try (ScratchLease lease = SCRATCH.get().acquire(total)) {
+            MemorySegment base = lease.seg;
+            long off = 0;
+            MemorySegment idxSeg = base.asSlice(off, paramBytes); off += paramBytes;
+            MemorySegment minSeg = base.asSlice(off, paramBytes); off += paramBytes;
+            MemorySegment maxSeg = base.asSlice(off, paramBytes); off += paramBytes;
+            MemorySegment colSeg = base.asSlice(off, paramBytes); off += paramBytes;
+            MemorySegment outSeg = base.asSlice(off, outBytes);
+
+            if (nSel > 0) {
+                MemorySegment.copy(chIndices, 0, idxSeg, ValueLayout.JAVA_INT, 0, nSel);
+                MemorySegment.copy(mins, 0, minSeg, ValueLayout.JAVA_FLOAT, 0, nSel);
+                MemorySegment.copy(maxs, 0, maxSeg, ValueLayout.JAVA_FLOAT, 0, nSel);
+                MemorySegment.copy(colors, 0, colSeg, ValueLayout.JAVA_INT, 0, nSel);
+            }
+            MemorySegment idxArg = nSel > 0 ? idxSeg : MemorySegment.NULL;
+            MemorySegment minArg = nSel > 0 ? minSeg : MemorySegment.NULL;
+            MemorySegment maxArg = nSel > 0 ? maxSeg : MemorySegment.NULL;
+            MemorySegment colArg = nSel > 0 ? colSeg : MemorySegment.NULL;
+
+            int rc = (int) MH_TIFF_COMPOSITE_TILE_CACHED.invokeExact(
+                    handle, level, x, y, w, h, z, t,
+                    idxArg, nSel, minArg, maxArg, colArg,
+                    invert ? 1 : 0, gamma, dstW, dstH, outSeg);
+            if (rc != 0)
+                return false;
+            MemorySegment.copy(outSeg, ValueLayout.JAVA_INT, 0, outArgb, 0, nPix);
+            return true;
+        } catch (Throwable e) {
+            logger.debug("Rust tiffCompositeTileCached failed: {}", e.toString());
+            return false;
+        }
+    }
+
+    /**
+     * Non-blocking check whether the overview for {@code (handle, z, t)} is currently resident in Rust's
+     * off-heap {@code OVERVIEW_RAM}.
+     *
+     * @return {@code 1} if resident, {@code 0} if not resident, or {@code -1} if native symbol is unavailable
+     */
+    public static int tiffIsOverviewInRamStatus(long handle, int z, int t) {
+        if (!AVAILABLE || handle == 0L || MH_TIFF_IS_OVERVIEW_IN_RAM == null)
+            return -1;
+        try {
+            return (int) MH_TIFF_IS_OVERVIEW_IN_RAM.invokeExact(handle, z, t);
+        } catch (Throwable e) {
+            return -1;
+        }
+    }
+
+    /**
+     * Non-blocking check whether the overview for {@code (handle, z, t)} is currently resident in Rust's
+     * off-heap {@code OVERVIEW_RAM}. Never touches disk or SMB.
+     */
+    public static boolean tiffIsOverviewInRam(long handle, int z, int t) {
+        return tiffIsOverviewInRamStatus(handle, z, t) > 0;
+    }
+
+    /**
+     * Signal to Rust background I/O and transcoding loops whether interactive foreground work is active.
+     * When {@code busy == true}, Rust background workers yield between chunks.
+     */
+    public static void setForegroundBusy(boolean busy) {
+        if (!AVAILABLE || MH_SET_FOREGROUND_BUSY == null)
+            return;
+        try {
+            MH_SET_FOREGROUND_BUSY.invokeExact(busy ? 1 : 0);
+        } catch (Throwable ignored) {}
     }
 
     public static String cacheQprustPath(String qpdataPath, long fileSize, long mtimeMs) {
@@ -907,6 +1037,82 @@ public final class RustCore {
         try {
             int ignored = (int) MH_STORE_WARM_RTREE.invokeExact(handle);
         } catch (Throwable ignored) {}
+    }
+
+    /**
+     * Non-blocking check whether the 16-shard R*-tree spatial index is built for {@code handle}.
+     *
+     * @return {@code 1} if ready, {@code 0} if not yet built, or {@code -1} if native symbol is unavailable
+     */
+    public static int storeIsRtreeReadyStatus(long handle) {
+        if (!AVAILABLE || handle == 0L || MH_STORE_IS_RTREE_READY == null) return -1;
+        try {
+            return (int) MH_STORE_IS_RTREE_READY.invokeExact(handle);
+        } catch (Throwable ignored) {
+            return -1;
+        }
+    }
+
+    /**
+     * Non-blocking check whether the 16-shard R*-tree spatial index is built for {@code handle}.
+     * Falls back to {@code true} on older native libraries that do not export {@code qupath_store_is_rtree_ready}.
+     */
+    public static boolean storeIsRtreeReady(long handle) {
+        if (!AVAILABLE || handle == 0L) return false;
+        int st = storeIsRtreeReadyStatus(handle);
+        return st < 0 || st > 0;
+    }
+
+    /**
+     * Early-exit R*-tree existence check on a {@code .qprust} store handle.
+     *
+     * @return {@code 1} if at least one matching object intersects the box,
+     *         {@code 0} if none match, or {@code -1} if unavailable or handle missing
+     */
+    public static int storeHasAny(
+            long handle, float minX, float minY, float maxX, float maxY,
+            int z, int t, int kindMask) {
+        if (!AVAILABLE || handle == 0L || MH_STORE_HAS_ANY == null) return -1;
+        try {
+            return (int) MH_STORE_HAS_ANY.invokeExact(handle, minX, minY, maxX, maxY, z, t, kindMask);
+        } catch (Throwable ignored) {
+            return -1;
+        }
+    }
+
+    /**
+     * Capped spatial query against a {@code .qprust} store that stops early if more than {@code maxHits}
+     * objects match (returning {@code null} on truncation {@code -100} or error).
+     * When {@code maxHits <= 0}, delegates to uncapped {@link #storeQuery}.
+     */
+    public static int[] storeQueryCapped(
+            long handle, float minX, float minY, float maxX, float maxY,
+            int z, int t, int kindMask, int maxHits) {
+        if (!AVAILABLE || handle == 0L) return null;
+        if (maxHits <= 0) {
+            return storeQuery(handle, minX, minY, maxX, maxY, z, t, kindMask);
+        }
+        if (MH_STORE_QUERY_CAPPED == null) {
+            int[] hits = storeQuery(handle, minX, minY, maxX, maxY, z, t, kindMask);
+            if (hits == null || hits.length > maxHits) return null;
+            return hits;
+        }
+        try (ScratchLease lease = SCRATCH.get().acquire((long) maxHits * 4L)) {
+            MemorySegment outSeg = lease.seg;
+            long rc = (long) MH_STORE_QUERY_CAPPED.invokeExact(
+                    handle, minX, minY, maxX, maxY, z, t, kindMask, maxHits, outSeg, (long) maxHits);
+            if (rc < 0 || rc > maxHits) {
+                return null;
+            }
+            int count = (int) rc;
+            int[] res = new int[count];
+            if (count > 0) {
+                MemorySegment.copy(outSeg, ValueLayout.JAVA_INT, 0, res, 0, count);
+            }
+            return res;
+        } catch (Throwable e) {
+            return null;
+        }
     }
 
     public static int[] storeQuery(

@@ -256,6 +256,36 @@ public abstract class AbstractTileableImageServer extends AbstractImageServer<Bu
 	
 	
 	
+	/**
+	 * Read a region for internal read-only tile-cache population, avoiding a redundant defensive
+	 * {@link BufferedImageTools#duplicate(BufferedImage)} copy when the request exactly matches a single tile
+	 * already placed into {@link #getCache()}.
+	 * <p>
+	 * Callers must treat the returned image as immutable.
+	 *
+	 * @param request the requested region
+	 * @return the tile image, or {@code null} if empty
+	 * @throws IOException if reading fails
+	 */
+	public BufferedImage readTileForCache(final RegionRequest request, final Map<?, ?> expectedCache) throws IOException {
+		var cache = getCache();
+		if (cache == null || cache != expectedCache)
+			return readRegion(request);
+		BufferedImage img = cache.getOrDefault(request, null);
+		if (img != null)
+			return img;
+		Collection<TileRequest> tiles = getTileRequestManager().getTileRequests(request);
+		if (tiles.isEmpty())
+			return null;
+		if (tiles.size() == 1) {
+			var firstTile = tiles.iterator().next();
+			if (firstTile.getRegionRequest().equals(request)) {
+				return getTile(firstTile);
+			}
+		}
+		return readRegion(request);
+	}
+
 	@Override
 	public BufferedImage readRegion(final RegionRequest request) throws IOException {
 		// Check if we already have a tile for precisely this occasion - with the right server path

@@ -115,9 +115,38 @@ public class HierarchyOverlay extends AbstractOverlay {
 	private static final int MAX_LAZY_VECTOR_DETECTIONS = 25_000;
 	private static final long MAX_HEAP_MB = Runtime.getRuntime().maxMemory() / (1024L * 1024L);
 	private static final int MAX_OVERLAY_SERVER_CACHE_SIZE =
-			MAX_HEAP_MB >= 16L * 1024L ? 24 : (MAX_HEAP_MB >= 6L * 1024L ? 8 : 4);
+			MAX_HEAP_MB >= 16L * 1024L ? 12 : (MAX_HEAP_MB >= 6L * 1024L ? 8 : 4);
 
 	private long lastPaintedHierarchyEventCount = -1L;
+
+	private record CachedLazyViewport(
+			qupath.lib.rust.RustLazyHierarchyBacking backing,
+			int z,
+			int t,
+			long hierarchyEventCount,
+			long overlayOptionsTimestamp,
+			int minX,
+			int minY,
+			int maxX,
+			int maxY,
+			List<PathObject> objects) {
+		boolean matches(
+				qupath.lib.rust.RustLazyHierarchyBacking b,
+				int zPos, int tPos,
+				long hCount, long optTs,
+				ImageRegion region) {
+			return b == backing && !b.isMaterialized()
+					&& z == zPos && t == tPos
+					&& hierarchyEventCount == hCount
+					&& overlayOptionsTimestamp == optTs
+					&& region.getMinX() >= minX
+					&& region.getMinY() >= minY
+					&& region.getMaxX() <= maxX
+					&& region.getMaxY() <= maxY;
+		}
+	}
+
+	private volatile CachedLazyViewport cachedLazyViewport = null;
 
 	private static final class CachedOverlayEntry {
 		final PathHierarchyImageServer server;
@@ -207,6 +236,7 @@ public class HierarchyOverlay extends AbstractOverlay {
 		this.imageData = null;
 		this.overlayServer = null;
 		this.lastPaintedHierarchyEventCount = -1L;
+		this.cachedLazyViewport = null;
 	}
 	
 
@@ -303,12 +333,16 @@ public class HierarchyOverlay extends AbstractOverlay {
 		boolean paintedLazyVectorsDirectly = false;
 		if (showDetections && downsampleFactor <= 1.0) {
 			if (useLazyRustOverlay) {
-				// Reconstruct ONLY visible viewport detections from mmap'd .qprust without full materialization
-				List<PathObject> lazyViewport = PathHierarchyImageServer.readLazyDetectionsForRegion(
-						lazyBacking, region, MAX_LAZY_VECTOR_DETECTIONS, overlayOptions);
-				if (lazyViewport != null) {
-					paintableDetections = lazyViewport;
-					paintedLazyVectorsDirectly = true;
+				if (Platform.isFxApplicationThread() && !lazyBacking.isRtreeReady()) {
+					// Never block FX on OnceLock<ShardedRTree>; warm at high priority and fall back to async tiled rendering
+					qupath.lib.rust.RustQpDataCodec.warmRtreeAsync(lazyBacking, true);
+				} else {
+					List<PathObject> lazyViewport = getOrQueryLazyViewportDetections(
+							lazyBacking, region, z, t, currentEventCount, timestamp, overlayOptions);
+					if (lazyViewport != null) {
+						paintableDetections = lazyViewport;
+						paintedLazyVectorsDirectly = true;
+					}
 				}
 			} else {
 				paintableDetections = hierarchy.getAllDetectionsForRegion(region);
@@ -376,13 +410,11 @@ public class HierarchyOverlay extends AbstractOverlay {
 				}
 			} else {
 				// Never block the interactive JavaFX thread for up to 5 seconds rasterizing uncached
-				// lazy Rust overlay tiles on slide switches; paintRegion() paints cached tiles immediately
-				// and streams missing tiles asynchronously via tileAvailable(). Off-FX exports and
-				// RenderedImageServer still paint synchronously via paintRegionCompletely().
-				if (paintCompletely && !(useLazyRustOverlay && Platform.isFxApplicationThread())) {
+				// overlay tiles; paintRegion() paints cached tiles immediately and streams missing tiles
+				// asynchronously via tileAvailable(). Keep paintRegionCompletely strictly for off-FX exports.
+				if (paintCompletely && !Platform.isFxApplicationThread()) {
 					regionStore.paintRegionCompletely(overlayServer, g2d, shapeRegion, z, t, downsampleFactor, null, null, 5000);
-				}
-				else {
+				} else {
 					regionStore.paintRegion(overlayServer, g2d, shapeRegion, z, t, downsampleFactor, null, null, null);
 				}
 			}
@@ -595,16 +627,60 @@ public class HierarchyOverlay extends AbstractOverlay {
 		return roi.getBoundsY();
 	}
 	
+	private List<PathObject> getOrQueryLazyViewportDetections(
+			qupath.lib.rust.RustLazyHierarchyBacking lazyBacking,
+			ImageRegion region,
+			int z, int t,
+			long hierarchyEventCount,
+			long optTimestamp,
+			OverlayOptions overlayOptions) {
+		CachedLazyViewport cached = this.cachedLazyViewport;
+		if (cached != null && cached.matches(lazyBacking, z, t, hierarchyEventCount, optTimestamp, region)) {
+			return cached.objects();
+		}
+		// Build 1.5x-padded world bounding rectangle (25% margin on each side) to amortize pan/zoom and tileAvailable repaints
+		int padX = Math.max(64, (int) Math.ceil(region.getWidth() * 0.25));
+		int padY = Math.max(64, (int) Math.ceil(region.getHeight() * 0.25));
+		int pMinX = region.getMinX() - padX;
+		int pMinY = region.getMinY() - padY;
+		int pWidth = region.getWidth() + padX * 2;
+		int pHeight = region.getHeight() + padY * 2;
+		ImageRegion paddedRegion = ImageRegion.createInstance(pMinX, pMinY, pWidth, pHeight, z, t);
+		List<PathObject> paddedList = PathHierarchyImageServer.readLazyDetectionsForRegion(
+				lazyBacking, paddedRegion, MAX_LAZY_VECTOR_DETECTIONS, overlayOptions);
+		if (paddedList != null) {
+			this.cachedLazyViewport = new CachedLazyViewport(
+					lazyBacking, z, t, hierarchyEventCount, optTimestamp,
+					paddedRegion.getMinX(), paddedRegion.getMinY(),
+					paddedRegion.getMaxX(), paddedRegion.getMaxY(),
+					paddedList);
+			return paddedList;
+		}
+		// Padded region exceeded cap: retry exact viewport once so tileAvailable repaints at same view still hit cache
+		List<PathObject> exactList = PathHierarchyImageServer.readLazyDetectionsForRegion(
+				lazyBacking, region, MAX_LAZY_VECTOR_DETECTIONS, overlayOptions);
+		if (exactList != null) {
+			this.cachedLazyViewport = new CachedLazyViewport(
+					lazyBacking, z, t, hierarchyEventCount, optTimestamp,
+					region.getMinX(), region.getMinY(),
+					region.getMaxX(), region.getMaxY(),
+					exactList);
+		}
+		return exactList;
+	}
+
 	/**
 	 * Clear previously-cached tiles for this overlay.
 	 */
 	public void clearCachedOverlay() {
+		this.cachedLazyViewport = null;
 		if (regionStore != null && overlayServer != null)
 			regionStore.clearCacheForServer(overlayServer);
 		syncCurrentEventCount();
 	}
 
 	private void clearAllCachedOverlays() {
+		this.cachedLazyViewport = null;
 		List<PathHierarchyImageServer> serversToClear = new ArrayList<>();
 		synchronized (overlayServerCache) {
 			for (CachedOverlayEntry entry : overlayServerCache.values()) {
@@ -644,6 +720,7 @@ public class HierarchyOverlay extends AbstractOverlay {
 	 * @param region the region for which tiles should be removed
 	 */
 	public void clearCachedOverlayForRegion(ImageRegion region) {
+		this.cachedLazyViewport = null;
 		if (regionStore != null && overlayServer != null)
 			regionStore.clearCacheForRequestOverlap(RegionRequest.createInstance(overlayServer.getPath(), 1, region));
 		syncCurrentEventCount();

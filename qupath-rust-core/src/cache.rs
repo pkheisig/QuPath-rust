@@ -19,21 +19,50 @@ use std::fs;
 use std::io::Write;
 use std::os::raw::c_char;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::tiff::ChannelStatsJson;
 use crate::{cstr_to_str, string_to_c};
 
 const QPOV_MAGIC: &[u8; 8] = b"QPOV0001";
 const DEFAULT_DISK_CAP_BYTES: u64 = 16 * 1024 * 1024 * 1024; // 16 GiB
-const DEFAULT_RAM_CAP_FALLBACK_BYTES: usize = 1024 * 1024 * 1024; // 1 GiB fallback if RAM detection fails
-const BG_DISK_QUEUE_CAP: usize = 16;
+const DEFAULT_RAM_CAP_FALLBACK_BYTES: usize = 768 * 1024 * 1024; // 768 MiB fallback if RAM detection fails
+const BG_DISK_QUEUE_CAP: usize = 2;
 
 static CACHE_DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
 static WRITE_COUNTER: AtomicU64 = AtomicU64::new(0);
 static IO_POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
+static BG_IO_POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
+static FG_BUSY: AtomicI32 = AtomicI32::new(0);
+
+/// Returns `true` while Java indicates foreground pan/zoom/rendering is active.
+#[inline]
+pub fn is_foreground_busy() -> bool {
+    FG_BUSY.load(Ordering::Relaxed) != 0
+}
+
+/// Signal from Java whether foreground interactive pan/zoom/rendering is currently active.
+#[unsafe(no_mangle)]
+pub extern "C" fn qupath_set_foreground_busy(busy: i32) {
+    FG_BUSY.store(busy, Ordering::Relaxed);
+}
+
+/// Yield briefly between background SMB chunks when foreground interaction is active so
+/// foreground pan/zoom reads get immediate SMB priority. Never holds any lock and caps total
+/// wait at `max_yield_ms` so background work cannot starve indefinitely.
+pub(crate) fn yield_if_foreground_busy(max_yield_ms: u64) {
+    if !is_foreground_busy() {
+        return;
+    }
+    const STEP_MS: u64 = 20;
+    let mut waited = 0u64;
+    while is_foreground_busy() && waited < max_yield_ms {
+        std::thread::sleep(Duration::from_millis(STEP_MS));
+        waited += STEP_MS;
+    }
+}
 
 struct DiskWriterState {
     tx: mpsc::SyncSender<(PathBuf, Arc<OverviewData>)>,
@@ -42,8 +71,8 @@ struct DiskWriterState {
 
 static BG_DISK_WRITER: OnceLock<DiskWriterState> = OnceLock::new();
 
-/// Dedicated bounded Rayon thread pool (6–8 threads) for SMB/TIFF I/O so slow network reads
-/// never starve the global compute pool (`compositor`, `qpdata`, stats) or work-steal onto JavaFX.
+/// Dedicated bounded Rayon thread pool (6–8 threads) for foreground SMB/TIFF I/O so slow network
+/// reads never starve the global compute pool (`compositor`, `qpdata`, stats) or work-steal onto JavaFX.
 pub(crate) fn io_pool() -> &'static rayon::ThreadPool {
     IO_POOL.get_or_init(|| {
         let threads = std::thread::available_parallelism()
@@ -54,6 +83,18 @@ pub(crate) fn io_pool() -> &'static rayon::ThreadPool {
             .thread_name(|i| format!("qupath-io-{i}"))
             .build()
             .expect("failed to create QuPath IO thread pool")
+    })
+}
+
+/// Dedicated 2-thread background I/O pool for overview preloading so background SMB reads
+/// never head-of-line block foreground pan/zoom tile reads on `io_pool()`.
+pub(crate) fn bg_io_pool() -> &'static rayon::ThreadPool {
+    BG_IO_POOL.get_or_init(|| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .thread_name(|i| format!("qupath-bg-io-{i}"))
+            .build()
+            .expect("failed to create QuPath background IO thread pool")
     })
 }
 
@@ -192,7 +233,7 @@ fn disk_cap_bytes() -> u64 {
 }
 
 #[cfg(target_os = "windows")]
-fn detect_system_ram_bytes() -> Option<u64> {
+pub(crate) fn detect_system_ram_bytes() -> Option<u64> {
     #[repr(C)]
     struct MemoryStatusEx {
         dw_length: u32,
@@ -228,7 +269,7 @@ fn detect_system_ram_bytes() -> Option<u64> {
 }
 
 #[cfg(target_os = "macos")]
-fn detect_system_ram_bytes() -> Option<u64> {
+pub(crate) fn detect_system_ram_bytes() -> Option<u64> {
     unsafe extern "C" {
         fn sysctlbyname(
             name: *const std::os::raw::c_char,
@@ -257,7 +298,7 @@ fn detect_system_ram_bytes() -> Option<u64> {
 }
 
 #[cfg(target_os = "linux")]
-fn detect_system_ram_bytes() -> Option<u64> {
+pub(crate) fn detect_system_ram_bytes() -> Option<u64> {
     let text = fs::read_to_string("/proc/meminfo").ok()?;
     for line in text.lines() {
         if let Some(rest) = line.strip_prefix("MemTotal:") {
@@ -269,20 +310,24 @@ fn detect_system_ram_bytes() -> Option<u64> {
 }
 
 #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
-fn detect_system_ram_bytes() -> Option<u64> {
+pub(crate) fn detect_system_ram_bytes() -> Option<u64> {
     None
 }
 
-fn default_ram_cap_for_system() -> usize {
+pub(crate) fn overview_ram_cap_for_total_bytes(total: Option<u64>) -> usize {
     const GIB: u64 = 1024 * 1024 * 1024;
     const MIB: usize = 1024 * 1024;
-    match detect_system_ram_bytes() {
-        Some(total) if total <= 10 * GIB => 384 * MIB,         // 8 GB PCs: stay lean, avoid paging
-        Some(total) if total <= 18 * GIB => 1024 * MIB,        // 16 GB PCs: 1 GiB off-heap
-        Some(total) if total <= 36 * GIB => 2048 * MIB,        // 32 GB PCs: 2 GiB off-heap
-        Some(_) => 4096 * MIB,                                 // 48–64+ GB workstations: 4 GiB off-heap
+    match total {
+        Some(t) if t > 36 * GIB => 1536 * MIB,
+        Some(t) if t >= 16 * GIB => 768 * MIB,
+        Some(t) if t >= 8 * GIB => 384 * MIB,
+        Some(_) => 192 * MIB,
         None => DEFAULT_RAM_CAP_FALLBACK_BYTES,
     }
+}
+
+fn default_ram_cap_for_system() -> usize {
+    overview_ram_cap_for_total_bytes(detect_system_ram_bytes())
 }
 
 pub(crate) fn ram_cap_bytes() -> usize {
@@ -374,6 +419,10 @@ pub fn load_overview_disk(path: &Path) -> Option<OverviewData> {
     let plane_bytes = (width as usize)
         .checked_mul(height as usize)?
         .checked_mul(bytes_per_sample as usize)?;
+    if nc == 0 || plane_bytes == 0 {
+        return None;
+    }
+    let total_plane_bytes = plane_bytes.checked_mul(nc)?;
 
     // Locate compressed slices for each channel
     let mut comp_slices: Vec<&[u8]> = Vec::with_capacity(nc);
@@ -390,7 +439,7 @@ pub fn load_overview_disk(path: &Path) -> Option<OverviewData> {
         pos += clen;
     }
 
-    let mut planes = vec![0u8; plane_bytes * nc];
+    let mut planes = vec![0u8; total_plane_bytes];
     let ok: Result<(), ()> = planes
         .par_chunks_exact_mut(plane_bytes)
         .enumerate()
@@ -464,8 +513,13 @@ pub fn save_overview_disk_async(path: PathBuf, ov: Arc<OverviewData>) {
 
 fn save_overview_disk_sync(path: &Path, ov: &OverviewData) -> std::io::Result<()> {
     let nc = ov.size_c as usize;
-    let plane_bytes = (ov.width as usize) * (ov.height as usize) * (ov.bytes_per_sample as usize);
-    if ov.planes.len() < plane_bytes * nc {
+    let Some(plane_bytes) = (ov.width as usize)
+        .checked_mul(ov.height as usize)
+        .and_then(|v| v.checked_mul(ov.bytes_per_sample as usize))
+    else {
+        return Ok(());
+    };
+    if nc == 0 || plane_bytes == 0 || plane_bytes.checked_mul(nc).is_none_or(|t| ov.planes.len() < t) {
         return Ok(());
     }
     // Compress channels sequentially on the dedicated background writer thread (never contend on Rayon global pool!)
@@ -512,8 +566,12 @@ fn save_overview_disk_sync(path: &Path, ov: &OverviewData) -> std::io::Result<()
 
 fn maybe_prune_disk_cache() {
     let Some(root) = cache_root() else { return };
-    let cap = disk_cap_bytes();
+    prune_disk_cache_in_dir(root, disk_cap_bytes());
+}
+
+fn prune_disk_cache_in_dir(root: &Path, cap: u64) {
     let target = (cap as f64 * 0.80) as u64;
+    let active_stores = crate::qpdata::open_store_paths();
     let mut entries: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
     let mut total: u64 = 0;
 
@@ -540,7 +598,18 @@ fn maybe_prune_disk_cache() {
         if total <= target {
             break;
         }
-        if fs::remove_file(normalize_os_path(&p)).is_ok() {
+        let norm_p = normalize_os_path(&p);
+        if !active_stores.is_empty() {
+            if active_stores.contains(&p) || active_stores.contains(&norm_p) {
+                continue;
+            }
+            if let Ok(canon) = fs::canonicalize(&norm_p) {
+                if active_stores.contains(&canon) {
+                    continue;
+                }
+            }
+        }
+        if fs::remove_file(&norm_p).is_ok() {
             total = total.saturating_sub(sz);
         }
     }
@@ -568,6 +637,13 @@ fn overview_ram() -> &'static Mutex<OverviewRamCache> {
             tick: 0,
         })
     })
+}
+
+pub fn is_overview_in_ram(handle_id: u64, z: u32, t: u32) -> bool {
+    let Some(lock) = OVERVIEW_RAM.get() else {
+        return false;
+    };
+    lock.lock().map.contains_key(&(handle_id, z, t))
 }
 
 pub fn get_overview_ram(handle_id: u64, z: u32, t: u32) -> Option<Arc<OverviewData>> {
@@ -706,5 +782,83 @@ mod tests {
         let name = io_pool().install(|| std::thread::current().name().unwrap_or("").to_string());
         assert!(name.starts_with("qupath-io-"), "unexpected IO thread name: {name}");
         assert_eq!(DEFAULT_DISK_CAP_BYTES, 16 * 1024 * 1024 * 1024);
+        assert_eq!(BG_DISK_QUEUE_CAP, 2);
+    }
+
+    #[test]
+    fn bg_io_pool_fg_busy_and_overview_ram_caps() {
+        let n = bg_io_pool().current_num_threads();
+        assert_eq!(n, 2, "expected 2 bg IO threads, got {n}");
+        let name = bg_io_pool().install(|| std::thread::current().name().unwrap_or("").to_string());
+        assert!(name.starts_with("qupath-bg-io-"), "unexpected bg IO thread name: {name}");
+
+        qupath_set_foreground_busy(0);
+        assert!(!is_foreground_busy());
+        qupath_set_foreground_busy(1);
+        assert!(is_foreground_busy());
+        qupath_set_foreground_busy(0);
+        assert!(!is_foreground_busy());
+
+        const GIB: u64 = 1024 * 1024 * 1024;
+        const MIB: usize = 1024 * 1024;
+        assert_eq!(overview_ram_cap_for_total_bytes(Some(4 * GIB)), 192 * MIB);
+        assert_eq!(overview_ram_cap_for_total_bytes(Some(8 * GIB)), 384 * MIB);
+        assert_eq!(overview_ram_cap_for_total_bytes(Some(12 * GIB)), 384 * MIB);
+        assert_eq!(overview_ram_cap_for_total_bytes(Some(16 * GIB)), 768 * MIB);
+        assert_eq!(overview_ram_cap_for_total_bytes(Some(36 * GIB)), 768 * MIB);
+        assert_eq!(overview_ram_cap_for_total_bytes(Some(48 * GIB)), 1536 * MIB);
+    }
+
+    #[test]
+    fn load_overview_disk_rejects_zero_plane_bytes_without_panicking() {
+        let path = std::env::temp_dir().join(format!("qupath_zero_plane_{}.qpov", std::process::id()));
+        let mut buf = Vec::new();
+        buf.extend_from_slice(QPOV_MAGIC);
+        buf.extend_from_slice(&0u32.to_le_bytes()); // level
+        buf.extend_from_slice(&0u32.to_le_bytes()); // width = 0 -> plane_bytes = 0
+        buf.extend_from_slice(&16u32.to_le_bytes()); // height
+        buf.extend_from_slice(&1u32.to_le_bytes()); // size_c
+        buf.extend_from_slice(&0u32.to_le_bytes()); // pixel_type_code
+        buf.extend_from_slice(&1u32.to_le_bytes()); // bytes_per_sample
+        buf.extend_from_slice(&0u32.to_le_bytes()); // flags
+        let stats_json = b"[]";
+        buf.extend_from_slice(&(stats_json.len() as u32).to_le_bytes());
+        buf.extend_from_slice(stats_json);
+        buf.extend_from_slice(&0u32.to_le_bytes()); // clen = 0
+        fs::write(&path, &buf).unwrap();
+
+        assert!(load_overview_disk(&path).is_none(), "zero plane_bytes must return None cleanly");
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn disk_pruner_skips_open_qprust_stores() {
+        let root = std::env::temp_dir().join(format!("qupath_prune_test_{}", std::process::id()));
+        let qp_dir = root.join("qpdata");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&qp_dir).unwrap();
+
+        let live_path = qp_dir.join("live.qprust");
+        let dead_path = qp_dir.join("dead.qprust");
+        assert_eq!(
+            crate::qpdata::write_store_file(live_path.to_str().unwrap(), 10, 20, b"{}", &[], &[], &[], &[]),
+            0
+        );
+        assert_eq!(
+            crate::qpdata::write_store_file(dead_path.to_str().unwrap(), 10, 20, b"{}", &[], &[], &[], &[]),
+            0
+        );
+
+        let c_live = std::ffi::CString::new(live_path.to_string_lossy().as_bytes()).unwrap();
+        let h = unsafe { crate::qpdata::qupath_store_open(c_live.as_ptr(), 10, 20) };
+        assert!(h > 0);
+
+        // Prune with tiny cap (1 byte) -> dead.qprust must be deleted, live.qprust MUST survive!
+        prune_disk_cache_in_dir(&root, 1);
+        assert!(live_path.exists(), "open mmap'd .qprust must never be pruned");
+        assert!(!dead_path.exists(), "unopened .qprust should be pruned when over cap");
+
+        crate::qpdata::qupath_store_close(h);
+        let _ = fs::remove_dir_all(&root);
     }
 }

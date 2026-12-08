@@ -112,9 +112,10 @@ abstract class AbstractImageRegionStore<T> implements ImageRegionStore<T> {
 		// Because Guava uses integer weights, and we sometimes have *very* large images, we convert our size estimates KB
 		Weigher<RegionRequest, T> weigher = (var r, var t) -> (int)Long.min(Integer.MAX_VALUE, sizeEstimator.getApproxImageSize(t)/1024);
 		long maxWeight = Long.max(1, tileCacheSizeBytes / 1024);
-		// If concurrency > 1, the maximum size for an individual tile becomes maxWeight/concurrencyLevel
-		// This makes it more difficult to tune the cache size when working with large, non-pyramidal images
-		int concurrencyLevel = 1;
+		// Scale concurrencyLevel on large caches (>= 256 MiB) so 32 region-store workers + FX
+		// do not serialize on a single Guava segment lock, while keeping small caches able to
+		// store large non-pyramidal tiles (each segment gets maxWeight / concurrencyLevel).
+		int concurrencyLevel = tileCacheSizeBytes >= 256L * 1024L * 1024L ? 8 : 1;
 		Cache<RegionRequest, T> originalCache = CacheBuilder.newBuilder()
 				.weigher(weigher)
 				.maximumWeight(maxWeight)
@@ -440,6 +441,37 @@ abstract class AbstractImageRegionStore<T> implements ImageRegionStore<T> {
 	}
 	
 	
+	/**
+	 * Cancel queued (not-yet-started) tile requests for {@code server} without clearing already-cached tiles.
+	 * @param server the image server whose pending requests should be cancelled
+	 */
+	public void cancelPendingRequests(final ImageServer<T> server) {
+		if (server == null)
+			return;
+		String serverPath = server.getPath();
+		if (serverPath == null)
+			return;
+		List<TileWorker<T>> toCancel = new ArrayList<>();
+		synchronized (this) {
+			if (!waitingMap.isEmpty()) {
+				Iterator<Entry<RegionRequest, TileWorker<T>>> iter = waitingMap.entrySet().iterator();
+				while (iter.hasNext()) {
+					Entry<RegionRequest, TileWorker<T>> entry = iter.next();
+					if (serverPath.equals(entry.getKey().getPath())) {
+						TileWorker<T> worker = entry.getValue();
+						iter.remove();
+						workers.remove(worker);
+						toCancel.add(worker);
+					}
+				}
+			}
+		}
+		manager.cancelPendingRequests(serverPath, toCancel);
+		for (TileWorker<T> worker : toCancel) {
+			worker.cancel(false);
+		}
+	}
+
 	/* (non-Javadoc)
 	 * @see qupath.lib.images.stores.ImageRegionStore#clearCacheForServer(qupath.lib.images.servers.ImageServer)
 	 */
@@ -559,6 +591,15 @@ abstract class AbstractImageRegionStore<T> implements ImageRegionStore<T> {
 		public synchronized void deregisterRequest(final TileListener<T> tileListener) {
             list.removeIf(temp -> temp.tileListener == tileListener);
 		}
+
+		synchronized void cancelPendingRequests(final String serverPath, final List<TileWorker<T>> toCancel) {
+			list.removeIf(temp -> temp.server != null && serverPath.equals(temp.server.getPath()));
+			for (TileWorker<T> worker : requestedWorkers) {
+				if (worker.getRequest() != null && serverPath.equals(worker.getRequest().getPath())) {
+					toCancel.add(worker);
+				}
+			}
+		}
 		
 		
 		synchronized void assignTasks() {
@@ -658,9 +699,9 @@ abstract class AbstractImageRegionStore<T> implements ImageRegionStore<T> {
 					continue;
 				if (firstLoop || !stopBeforeDownsample || d > downsampleFactor) {
 					int sizeBefore = tileRequests.size();
-					tileRequests = ImageRegionStoreHelpers.getTilesToRequest(server, clipShape, downsample, z, tPosition, tileRequests);
+					tileRequests = ImageRegionStoreHelpers.getTilesToRequest(server, clipShape, d, z, tPosition, tileRequests);
 					int sizeAfter = tileRequests.size();
-					logger.trace("Requests added: {} - z separation = {}, downsample = {}", (sizeAfter - sizeBefore), zSeparation, downsample);
+					logger.trace("Requests added: {} - z separation = {}, downsample = {}", (sizeAfter - sizeBefore), zSeparation, d);
 				}
 				firstLoop = false;
 				if (d <= downsampleFactor)
@@ -708,6 +749,22 @@ abstract class AbstractImageRegionStore<T> implements ImageRegionStore<T> {
 	
 	
 	
+	private boolean isTileRegionRequired(final RegionRequest request) {
+		List<TileListener<T>> listenersSnapshot;
+		synchronized (tileListeners) {
+			if (tileListeners.isEmpty())
+				return true;
+			listenersSnapshot = new ArrayList<>(tileListeners);
+		}
+		String path = request.getPath();
+		for (TileListener<T> listener : listenersSnapshot) {
+			if (listener != null && listener.requiresTileRegion(path, request)) {
+				return true;
+			}
+		}
+		return false;
+	}
+
 	/**
 	 * Worker for fetching image tiles asynchronously & adding to the tile cache.
 	 */
@@ -726,13 +783,25 @@ abstract class AbstractImageRegionStore<T> implements ImageRegionStore<T> {
 					T imgTile = cache.get(request);
 					if (imgTile != null)
 						return imgTile;
-					// TODO: Investigate the (current) purpose of ensureTileReturned... doesn't seem to do anything here
-					if (ensureTileReturned)
+					// Check if any listener still requires this tile before issuing expensive SMB/disk I/O
+					if (!ensureTileReturned && !isTileRegionRequired(request))
+						return null;
+					boolean trackForegroundIo = !(server instanceof GeneratingImageServer);
+					if (trackForegroundIo) {
+						qupath.lib.rust.RustSlideCache.beginForegroundIo();
+					}
+					try {
+						if (server instanceof qupath.lib.images.servers.AbstractTileableImageServer tileable) {
+							@SuppressWarnings("unchecked")
+							T tile = (T) tileable.readTileForCache(request, cache);
+							return tile;
+						}
 						return server.readRegion(request);
-					// Check if we still need the tile... if not, and we go searching, there can be a backlog
-					// making any requests slower to fulfill
-					// (Also, grab a snapshot of the listener list to avoid concurrent modifications)
-                    return server.readRegion(request);
+					} finally {
+						if (trackForegroundIo) {
+							qupath.lib.rust.RustSlideCache.endForegroundIo();
+						}
+					}
 				}
 
 			});

@@ -877,6 +877,7 @@ pub unsafe extern "C" fn qupath_composite_f32(
     gamma: f32,
     out_rgb_ptr: *mut u32,
 ) -> i32 {
+    crate::init_rayon_once();
     if out_rgb_ptr.is_null() || n_pixels == 0 {
         return -1;
     }
@@ -926,6 +927,7 @@ pub unsafe extern "C" fn qupath_composite_u16(
     gamma: f32,
     out_rgb_ptr: *mut u32,
 ) -> i32 {
+    crate::init_rayon_once();
     if out_rgb_ptr.is_null() || n_pixels == 0 {
         return -1;
     }
@@ -974,6 +976,7 @@ pub unsafe extern "C" fn qupath_composite_u8(
     gamma: f32,
     out_rgb_ptr: *mut u32,
 ) -> i32 {
+    crate::init_rayon_once();
     if out_rgb_ptr.is_null() || n_pixels == 0 {
         return -1;
     }
