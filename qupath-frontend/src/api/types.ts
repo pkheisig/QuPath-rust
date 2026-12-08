@@ -44,6 +44,7 @@ export interface Project {
   entries: ProjectEntry[];
   classifiers: ClassifierRef[];
   classes: PathClass[];
+  initial_slide_info?: SlideInfo;
 }
 
 export interface PyramidLevel {
@@ -144,7 +145,31 @@ export interface Annotation {
 
 export interface AnnotationsResponse {
   annotations: Annotation[];
+  object_counts?: { annotations: number; detections: number; cells: number; total: number };
+  class_counts?: ClassCount[];
+  rtree_ready?: boolean;
   dirty?: boolean;
+}
+
+export interface UpdateCheckResult {
+  update_available: boolean;
+  installed_commit: string;
+  remote_commit: string;
+  remote_version: string;
+  built_at: string;
+  artifact_name: string | null;
+  download_url: string | null;
+  sha256: string | null;
+  size_bytes: number;
+  can_self_update: boolean;
+  error: string | null;
+}
+
+export interface UpdateApplyResult {
+  ok: boolean;
+  restarting: boolean;
+  remote_commit: string;
+  remote_version: string;
 }
 
 /** Annotation mutations answer with whatever changed: one annotation, a deleted id, or the full list. */

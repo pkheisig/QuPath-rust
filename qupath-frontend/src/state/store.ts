@@ -9,6 +9,7 @@ import type {
   Project,
   SlideInfo,
   Status,
+  UpdateCheckResult,
 } from '../api/types';
 
 export type Tool = 'move' | 'select' | 'polygon' | 'polyline' | 'rectangle' | 'ellipse' | 'line' | 'brush' | 'wand' | 'points';
@@ -68,6 +69,7 @@ export interface AppState {
   slideIndex: number;
   info: SlideInfo | null;
   infoLoading: boolean;
+  viewportLoading: boolean;
   histograms: Histograms | null;
   z: number;
   t: number;
@@ -108,6 +110,9 @@ export interface AppState {
 
   dirty: boolean;
   saving: boolean;
+  updateInfo: UpdateCheckResult | null;
+  updateChecking: boolean;
+  updateApplying: boolean;
   toasts: Toast[];
   confirm: ConfirmRequest | null;
 }
@@ -131,6 +136,7 @@ const initial: AppState = {
   slideIndex: -1,
   info: null,
   infoLoading: false,
+  viewportLoading: false,
   histograms: null,
   z: 0,
   t: 0,
@@ -172,6 +178,9 @@ const initial: AppState = {
   windows: { bc: false, classify: false, measurements: null, tissue: false },
   dirty: false,
   saving: false,
+  updateInfo: null,
+  updateChecking: false,
+  updateApplying: false,
   toasts: [],
   confirm: null,
 };

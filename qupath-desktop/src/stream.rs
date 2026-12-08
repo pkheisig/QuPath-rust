@@ -142,7 +142,7 @@ struct CompositeDisplay {
 /// to the slide's live channel list). Maps `gamma` -> `1.0 / gamma` and `grayscale` -> white colors
 /// so output matches WebGL2 & Classic QuPath identically.
 fn parse_display(slide: &OpenedSlide, query: &str) -> Result<CompositeDisplay, String> {
-    let size_c = slide.tiff.meta().size_c;
+    let size_c = slide.meta().size_c;
     let invert = query_u32(query, "invert", 0) != 0;
     let grayscale = query_u32(query, "grayscale", 0) != 0;
     let gamma_in = query_f32(query, "gamma", 1.0);
@@ -454,7 +454,7 @@ fn viewport_rgba(
         Ok(s) => s,
         Err(e) => return write_error(out, "404 Not Found", &e, keep_alive),
     };
-    let meta = slide.tiff.meta();
+    let meta = slide.meta();
     let level = query_usize(query, "level", 0);
     let Some(lvl) = meta.levels.get(level) else {
         return write_error(out, "400 Bad Request", &format!("Invalid level {level}"), keep_alive);
@@ -548,11 +548,11 @@ fn viewport_rgba(
     io_res?;
 
     // Trigger non-blocking 1-tile halo prefetch around the viewed tiles (bounded to avoid RAM/CPU storms)
-    if !cached_only && level != slide.tiff.preferred_overview_level() && !disp.ch_indices.is_empty()
+    if !cached_only && level != slide.meta().overview_level && !disp.ch_indices.is_empty()
     {
         let tw = meta.tile_width.max(1);
         let th = meta.tile_height.max(1);
-        let (gx, gy) = slide.tiff.tiles_grid(level).unwrap_or((1, 1));
+        let (gx, gy) = slide.meta().tiles_grid(level).unwrap_or((1, 1));
         let tx0 = x / tw;
         let ty0 = y / th;
         let tx1 = (x + w - 1) / tw;
@@ -621,7 +621,7 @@ fn stream_rgb_tile_batch(
     let next = AtomicUsize::new(0);
     let workers = tiles.len().min((rayon::current_num_threads() / 2).clamp(2, 8));
     let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(workers * 2);
-    let meta = slide.tiff.meta();
+    let meta = slide.meta();
 
     let io = rayon::scope(|s| {
         for _ in 0..workers {
@@ -735,7 +735,7 @@ fn stream_tile_batch(
         Ok(t) => t,
         Err(e) => return write_error(out, "400 Bad Request", &e, keep_alive),
     };
-    let channels = match parse_channels_param(query, slide.tiff.meta().size_c) {
+    let channels = match parse_channels_param(query, slide.meta().size_c) {
         Ok(c) => c,
         Err(e) => return write_error(out, "400 Bad Request", &e, keep_alive),
     };
@@ -824,7 +824,7 @@ fn cells_vector_bin(
         Ok(s) => s,
         Err(e) => return write_error(out, "404 Not Found", &e, keep_alive),
     };
-    let meta = slide.tiff.meta();
+    let meta = slide.meta();
     let min_x = query_f32(query, "min_x", 0.0);
     let min_y = query_f32(query, "min_y", 0.0);
     let max_x = query_f32(query, "max_x", meta.width as f32);
@@ -836,6 +836,7 @@ fn cells_vector_bin(
     let mut buf: Vec<u8> = Vec::new();
     let push = |b: &mut Vec<u8>, v: u32| b.extend_from_slice(&v.to_le_bytes());
 
+    slide.ensure_store_loaded();
     let store_opt = slide.store.read().clone();
     let Some(store) = store_opt else {
         for v in [0u32, 0, 0] {

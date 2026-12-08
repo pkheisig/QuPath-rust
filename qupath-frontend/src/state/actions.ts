@@ -50,17 +50,76 @@ export async function loadStatus(): Promise<void> {
   }
 }
 
+let postPaintTimer = 0;
+
+function schedulePostPaintWork(slideIndex: number): void {
+  window.clearTimeout(postPaintTimer);
+  // Safety fallback in case viewport-rgba fails or canvas is zero-sized.
+  postPaintTimer = window.setTimeout(() => {
+    notifyFirstViewportPainted(slideIndex);
+  }, 140);
+}
+
+export function notifyFirstViewportPainted(slideIndex: number): void {
+  window.clearTimeout(postPaintTimer);
+  const s = getState();
+  if (s.slideIndex !== slideIndex) return;
+  if (!s.viewportLoading) return;
+  setState({ viewportLoading: false });
+  void loadHistograms();
+  void loadAnnotations();
+}
+
 function applyProject(project: Project): void {
   slideCtrl?.abort();
   histCtrl?.abort();
   annCtrl?.abort();
   hitCtrl?.abort();
+  window.clearTimeout(postPaintTimer);
+  const initialInfo = project.initial_slide_info ?? null;
+  if (initialInfo && project.entries.length > 0) {
+    const channels: ChannelState[] = initialInfo.channels.map((c) => ({ ...c }));
+    setState((s) => ({
+      project,
+      projectRev: s.projectRev + 1,
+      projectLoading: false,
+      slideIndex: initialInfo.index,
+      infoLoading: false,
+      viewportLoading: true,
+      info: initialInfo,
+      histograms: null,
+      channels,
+      defaultChannels: channels.map((c) => ({ ...c })),
+      annotations: [],
+      hiddenAnnotations: [],
+      selectedAnnotation: null,
+      hit: null,
+      classifyResult: null,
+      classCounts: initialInfo.class_counts,
+      dirty: initialInfo.dirty,
+      grayscale: false,
+      invert: false,
+      gamma: 1,
+      z: 0,
+      t: 0,
+      status: s.status
+        ? {
+            ...s.status,
+            current_project_path: project.path,
+            recent_projects: [project.path, ...s.status.recent_projects.filter((p) => p !== project.path)].slice(0, 12),
+          }
+        : s.status,
+    }));
+    schedulePostPaintWork(initialInfo.index);
+    return;
+  }
   setState((s) => ({
     project,
     projectRev: s.projectRev + 1,
     projectLoading: false,
     slideIndex: -1,
     infoLoading: false,
+    viewportLoading: false,
     info: null,
     histograms: null,
     channels: [],
@@ -149,11 +208,13 @@ export async function selectSlide(index: number): Promise<void> {
   histCtrl?.abort();
   annCtrl?.abort();
   hitCtrl?.abort();
+  window.clearTimeout(postPaintTimer);
   const ctrl = new AbortController();
   slideCtrl = ctrl;
   setState({
     slideIndex: index,
     infoLoading: true,
+    viewportLoading: true,
     info: null,
     histograms: null,
     annotations: [],
@@ -166,12 +227,13 @@ export async function selectSlide(index: number): Promise<void> {
     t: 0,
   });
   try {
-    const info = await api.info(index, ctrl.signal);
+    const info = await api.info(index, ctrl.signal, true);
     if (ctrl.signal.aborted) return;
     const channels: ChannelState[] = info.channels.map((c) => ({ ...c }));
     setState({
       info,
       infoLoading: false,
+      viewportLoading: true,
       channels,
       defaultChannels: channels.map((c) => ({ ...c })),
       classCounts: info.class_counts,
@@ -180,11 +242,10 @@ export async function selectSlide(index: number): Promise<void> {
       invert: false,
       gamma: 1,
     });
-    void loadHistograms();
-    void loadAnnotations();
+    schedulePostPaintWork(index);
   } catch (e) {
     if (ctrl.signal.aborted) return;
-    setState({ infoLoading: false });
+    setState({ infoLoading: false, viewportLoading: false });
     reportError(e);
   }
 }
@@ -296,7 +357,23 @@ export async function loadAnnotations(ds = 1): Promise<void> {
   const idx = s.slideIndex;
   try {
     const res = await api.annotations(idx, s.z, s.t, ds, ctrl.signal);
-    if (getState().slideIndex === idx && !ctrl.signal.aborted) setState({ annotations: res.annotations });
+    if (getState().slideIndex === idx && !ctrl.signal.aborted) {
+      setState((cur) => ({
+        annotations: res.annotations,
+        classCounts: res.class_counts ?? cur.classCounts,
+        dirty: res.dirty ?? cur.dirty,
+        info:
+          cur.info && res.object_counts
+            ? {
+                ...cur.info,
+                object_counts: res.object_counts,
+                class_counts: res.class_counts ?? cur.info.class_counts,
+                rtree_ready: res.rtree_ready ?? cur.info.rtree_ready,
+                dirty: res.dirty ?? cur.info.dirty,
+              }
+            : cur.info,
+      }));
+    }
   } catch (e) {
     if (!ctrl.signal.aborted) reportError(e);
   }
@@ -423,4 +500,80 @@ export function toggleWindow<K extends keyof Windows>(key: K, value?: Windows[K]
 
 export function closeWindow(key: keyof Windows): void {
   setState((s) => ({ windows: { ...s.windows, [key]: key === 'measurements' ? null : false } }));
+}
+
+export async function loadProjectClassifiers(): Promise<void> {
+  const cur = getState().project;
+  if (!cur || cur.classifiers.length > 0) return;
+  try {
+    const res = await api.projectClassifiers();
+    if (getState().project?.path === cur.path && res.classifiers.length > 0) {
+      setState((s) => (s.project ? { project: { ...s.project, classifiers: res.classifiers } } : {}));
+    }
+  } catch {
+    // Non-fatal: ClassifierWindow remains empty if project has no classifiers.
+  }
+}
+
+// ------------------------------------------------------------------ in-app self-updater
+
+export async function checkForUpdates(silent = false): Promise<void> {
+  if (getState().updateChecking || getState().updateApplying) return;
+  setState({ updateChecking: true });
+  try {
+    const info = await api.updateCheck();
+    setState({ updateInfo: info, updateChecking: false });
+    if (silent) return;
+    if (info.error) {
+      toast(info.error, 'error');
+      return;
+    }
+    if (!info.update_available) {
+      toast('QuPath-Rust Dev is up to date.');
+      return;
+    }
+    if (!info.can_self_update) {
+      toast(`Update available (${info.remote_commit.slice(0, 7)}); install via R installer.`);
+      return;
+    }
+    setState({
+      confirm: {
+        question: `Update QuPath-Rust Dev to ${info.remote_commit.slice(0, 7)} and restart?`,
+        action: 'Update',
+        run: () => void applyUpdate(),
+      },
+    });
+  } catch (e) {
+    setState({ updateChecking: false });
+    if (!silent) reportError(e);
+  }
+}
+
+export async function handleUpdateButtonClick(): Promise<void> {
+  const s = getState();
+  if (s.updateApplying || s.updateChecking) return;
+  if (s.updateInfo?.update_available && s.updateInfo.can_self_update) {
+    setState({
+      confirm: {
+        question: `Update QuPath-Rust Dev to ${s.updateInfo.remote_commit.slice(0, 7)} and restart?`,
+        action: 'Update',
+        run: () => void applyUpdate(),
+      },
+    });
+    return;
+  }
+  await checkForUpdates(false);
+}
+
+export async function applyUpdate(): Promise<void> {
+  if (getState().updateApplying) return;
+  setState({ updateApplying: true });
+  toast('Downloading update...');
+  try {
+    await api.updateApply();
+    toast('Restarting with update...');
+  } catch (e) {
+    setState({ updateApplying: false });
+    reportError(e);
+  }
 }

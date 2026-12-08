@@ -4,6 +4,7 @@ import type {
   AnnotationChange,
   Annotation,
   CellsVector,
+  ClassifierRef,
   VectorCell,
   ClassifyResult,
   Hit,
@@ -14,6 +15,8 @@ import type {
   SlideInfo,
   Status,
   ChannelInfo,
+  UpdateApplyResult,
+  UpdateCheckResult,
 } from './types';
 
 export class ApiError extends Error {
@@ -85,15 +88,31 @@ function argbInt(hex: string): number {
 function withColor<T extends { color: unknown }>(o: T): T {
   return { ...o, color: hexColor(o.color) };
 }
+function normSlideInfo(i: SlideInfo): SlideInfo {
+  return {
+    ...i,
+    channels: i.channels.map(withColor),
+    class_counts: (i.class_counts ?? []).map(withColor),
+  };
+}
 function normProject<T>(p: T): T {
   const proj = p as unknown as Project;
-  return (proj && Array.isArray(proj.classes) ? { ...proj, classes: proj.classes.map(withColor) } : p) as T;
+  if (!proj || !Array.isArray(proj.classes)) return p;
+  return {
+    ...proj,
+    classes: proj.classes.map(withColor),
+    initial_slide_info: proj.initial_slide_info ? normSlideInfo(proj.initial_slide_info) : undefined,
+  } as unknown as T;
 }
 function normAnnotation(a: Annotation): Annotation {
   return { ...a, color: hexColorOrNull(a.color) };
 }
 function normAnnotations(r: AnnotationsResponse): AnnotationsResponse {
-  return { ...r, annotations: (r.annotations ?? []).map(normAnnotation) };
+  return {
+    ...r,
+    annotations: (r.annotations ?? []).map(normAnnotation),
+    class_counts: r.class_counts ? r.class_counts.map(withColor) : undefined,
+  };
 }
 function normChange(r: AnnotationChange): AnnotationChange {
   return {
@@ -118,6 +137,9 @@ export function applyAnnotationChange(list: Annotation[], r: AnnotationChange): 
 
 export const api = {
   status: () => getJson<Status>('/api/status'),
+  updateCheck: () => getJson<UpdateCheckResult>('/api/update/check'),
+  updateApply: () => postJson<UpdateApplyResult>('/api/update/apply', {}),
+  projectClassifiers: () => getJson<{ classifiers: ClassifierRef[] }>('/api/project/classifiers'),
 
   pickProject: (clientId?: string, seq?: number) =>
     postJson<Project | { cancelled: true }>(
@@ -127,16 +149,12 @@ export const api = {
   openProject: (path: string, clientId?: string, seq?: number) =>
     postJson<Project>(
       '/api/project/open',
-      clientId !== undefined && seq !== undefined ? { path, client_id: clientId, seq } : { path },
+      clientId !== undefined && seq !== undefined ? { path, client_id: clientId, seq, fast: true } : { path, fast: true },
     ).then(normProject),
   openClassic: (path?: string) => postJson<{ ok: boolean }>('/api/project/open-classic', path ? { path } : {}),
 
-  info: (idx: number, signal?: AbortSignal) =>
-    getJson<SlideInfo>(`${slide(idx)}/info`, signal).then((i) => ({
-      ...i,
-      channels: i.channels.map(withColor),
-      class_counts: (i.class_counts ?? []).map(withColor),
-    })),
+  info: (idx: number, signal?: AbortSignal, fast = false) =>
+    getJson<SlideInfo>(`${slide(idx)}/info${fast ? '?fast=1' : ''}`, signal).then(normSlideInfo),
   histograms: (idx: number, z: number, t: number, signal?: AbortSignal) =>
     getJson<Histograms>(`${slide(idx)}/histograms?${qs({ z, t })}`, signal),
 

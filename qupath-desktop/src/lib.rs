@@ -11,6 +11,7 @@ pub mod png_enc;
 pub mod project;
 pub mod slides;
 pub mod stream;
+pub mod updater;
 pub mod webview;
 
 use bundle::Bundle;
@@ -420,9 +421,21 @@ fn dispatch(
 
     if path.starts_with("/api/") {
         let resp = api::handle_api(state, method, path, query, body);
+        let trigger_shutdown = resp.shutdown_after_reply;
         let mut reply = HttpReply::new(resp.status, resp.content_type, &resp.body);
         reply.headers = resp.headers;
-        return write_reply(out, &reply, keep_alive);
+        let res = write_reply(out, &reply, keep_alive && !trigger_shutdown);
+        if trigger_shutdown {
+            let win = state.window.clone();
+            state.shutdown.store(true, Ordering::Release);
+            let _ = std::thread::Builder::new()
+                .name("qupath-update-exit".into())
+                .spawn(move || {
+                    std::thread::sleep(Duration::from_millis(120));
+                    win.shutdown();
+                });
+        }
+        return res;
     }
 
     if method != "GET" && method != "HEAD" {
@@ -1267,7 +1280,7 @@ mod tests {
         // Wait briefly for async zstd tile writer to finish, evict TILE_RAM, verify NVMe disk cache hit!
         let slide_arc = state.slides.get_or_open_slide(0).unwrap();
         let disk_tile_path = qupath_rust_core::cache::tile_cache_path(
-            &slide_arc.tiff.file_identity_hash(),
+            slide_arc.file_identity_hash(),
             0,
             2,
             1,

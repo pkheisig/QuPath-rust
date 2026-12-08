@@ -1736,6 +1736,8 @@ dependencies = [
  "serde",
  "serde_json",
  "tao",
+ "webview2-com",
+ "windows-core",
  "wry",
 ]
 

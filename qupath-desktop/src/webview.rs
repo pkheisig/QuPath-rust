@@ -17,7 +17,9 @@ mod imp {
     use tao::event::{Event, WindowEvent};
     use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
     use tao::window::WindowBuilder;
-    use wry::{DragDropEvent, NewWindowResponse, WebContext, WebViewBuilder};
+    #[cfg(target_os = "macos")]
+    use wry::DragDropEvent;
+    use wry::{NewWindowResponse, WebContext, WebViewBuilder};
 
     #[derive(Debug, Clone)]
     pub enum WindowEventCmd {
@@ -153,6 +155,90 @@ mod imp {
             dialog = dialog.set_parent(&owner);
         }
         dialog.pick_file()
+    }
+
+    #[cfg(target_os = "windows")]
+    fn attach_windows_webview_drop(
+        webview: &wry::WebView,
+        proxy: EventLoopProxy<WindowEventCmd>,
+    ) {
+        use webview2_com::Microsoft::Web::WebView2::Win32::{
+            ICoreWebView2Controller4, ICoreWebView2File, ICoreWebView2FileSystemHandle,
+            ICoreWebView2WebMessageReceivedEventArgs2,
+        };
+        use webview2_com::{take_pwstr, WebMessageReceivedEventHandler};
+        use windows_core::{Interface, PWSTR};
+        use wry::WebViewExtWindows;
+
+        let controller = webview.controller();
+        unsafe {
+            if let Ok(c4) = controller.cast::<ICoreWebView2Controller4>() {
+                let _ = c4.SetAllowExternalDrop(true);
+            }
+        }
+
+        let core = webview.webview();
+        let handler = WebMessageReceivedEventHandler::create(Box::new(move |_sender, args| {
+            let Some(args) = args else {
+                return Ok(());
+            };
+            let mut msg_pwstr = PWSTR::null();
+            let msg = unsafe {
+                if args.TryGetWebMessageAsString(&mut msg_pwstr).is_ok() && !msg_pwstr.is_null() {
+                    take_pwstr(msg_pwstr)
+                } else {
+                    String::new()
+                }
+            };
+            if msg != "qupath-drop" {
+                return Ok(());
+            }
+            let Ok(args2) = args.cast::<ICoreWebView2WebMessageReceivedEventArgs2>() else {
+                return Ok(());
+            };
+            let Ok(collection) = (unsafe { args2.AdditionalObjects() }) else {
+                return Ok(());
+            };
+            let mut count = 0u32;
+            if unsafe { collection.Count(&mut count) }.is_err() || count == 0 {
+                return Ok(());
+            }
+            let mut paths = Vec::with_capacity(count as usize);
+            for i in 0..count {
+                let Ok(obj) = (unsafe { collection.GetValueAtIndex(i) }) else {
+                    continue;
+                };
+                let mut extracted: Option<String> = None;
+                if let Ok(file) = obj.cast::<ICoreWebView2File>() {
+                    let mut p = PWSTR::null();
+                    if unsafe { file.Path(&mut p) }.is_ok() && !p.is_null() {
+                        extracted = Some(take_pwstr(p));
+                    }
+                } else if let Ok(handle) = obj.cast::<ICoreWebView2FileSystemHandle>() {
+                    let mut p = PWSTR::null();
+                    if unsafe { handle.Path(&mut p) }.is_ok() && !p.is_null() {
+                        extracted = Some(take_pwstr(p));
+                    }
+                }
+                if let Some(s) = extracted {
+                    if !s.is_empty() {
+                        let pb = PathBuf::from(s);
+                        if !paths.contains(&pb) {
+                            paths.push(pb);
+                        }
+                    }
+                }
+            }
+            if !paths.is_empty() {
+                let _ = proxy.send_event(WindowEventCmd::OpenDroppedPaths(paths));
+            }
+            Ok(())
+        }));
+
+        let mut token = 0i64;
+        unsafe {
+            let _ = core.add_WebMessageReceived(&handler, &mut token);
+        }
     }
 
     fn is_local_url(url: &str) -> bool {
@@ -294,22 +380,11 @@ mod imp {
         let _ = std::fs::create_dir_all(&webview_profile);
         let mut web_context = WebContext::new(Some(webview_profile));
 
-        let webview = WebViewBuilder::new_with_web_context(&mut web_context)
+        #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+        let mut builder = WebViewBuilder::new_with_web_context(&mut web_context)
             .with_url(url)
             .with_back_forward_navigation_gestures(false)
             .with_accept_first_mouse(true)
-            .with_drag_drop_handler(move |event| match event {
-                DragDropEvent::Drop { paths, .. } => {
-                    if !paths.is_empty() {
-                        let _ = drop_proxy.send_event(WindowEventCmd::OpenDroppedPaths(paths));
-                    }
-                    true
-                }
-                DragDropEvent::Enter { .. }
-                | DragDropEvent::Over { .. }
-                | DragDropEvent::Leave => true,
-                _ => false,
-            })
             .with_navigation_handler(|nav_url| is_local_url(&nav_url))
             .with_new_window_req_handler(|req_url, _features| {
                 if is_local_url(&req_url) {
@@ -317,9 +392,39 @@ mod imp {
                 } else {
                     NewWindowResponse::Deny
                 }
-            })
+            });
+
+        // On macOS, wry's NSDraggingDestination handler works reliably on WKWebView.
+        // On Windows, wry's `with_drag_drop_handler` calls `SetAllowExternalDrop(false)` and
+        // injects OLE `IDropTarget` once during build() onto the initial `about:blank` child HWND,
+        // which WebView2 destroys and replaces on navigation — leaving the live
+        // `Chrome_RenderWidgetHostHWND` with `OleDropTargetInterface = 0` (red stop cursor).
+        // Instead, on Windows we keep WebView2's native `AllowExternalDrop(true)` and extract the
+        // exact native filesystem paths (files, folders, UNC shares) from WebView2's
+        // `WebMessageReceived` `AdditionalObjects` (`ICoreWebView2File` / `ICoreWebView2FileSystemHandle`).
+        #[cfg(target_os = "macos")]
+        {
+            let mac_drop_proxy = drop_proxy.clone();
+            builder = builder.with_drag_drop_handler(move |event| match event {
+                DragDropEvent::Drop { paths, .. } => {
+                    if !paths.is_empty() {
+                        let _ = mac_drop_proxy.send_event(WindowEventCmd::OpenDroppedPaths(paths));
+                    }
+                    true
+                }
+                DragDropEvent::Enter { .. }
+                | DragDropEvent::Over { .. }
+                | DragDropEvent::Leave => true,
+                _ => false,
+            });
+        }
+
+        let webview = builder
             .build(&window)
             .map_err(|e| format!("Failed to initialize native WebView: {e}"))?;
+
+        #[cfg(target_os = "windows")]
+        attach_windows_webview_drop(&webview, drop_proxy.clone());
 
         let mut on_exit = Some(on_exit);
         let mut webview_holder = Some(webview);
@@ -347,6 +452,12 @@ mod imp {
                     Event::UserEvent(WindowEventCmd::Focus) => {
                         window.set_minimized(false);
                         window.set_focus();
+                    }
+                    Event::WindowEvent {
+                        event: WindowEvent::DroppedFile(path),
+                        ..
+                    } => {
+                        let _ = drop_proxy.send_event(WindowEventCmd::OpenDroppedPaths(vec![path]));
                     }
                     Event::UserEvent(WindowEventCmd::OpenDroppedPaths(paths)) => {
                         if let Some(chosen) = crate::project::select_dropped_path(&paths) {
@@ -398,6 +509,12 @@ mod imp {
                     Event::UserEvent(WindowEventCmd::Focus) => {
                         window.set_minimized(false);
                         window.set_focus();
+                    }
+                    Event::WindowEvent {
+                        event: WindowEvent::DroppedFile(path),
+                        ..
+                    } => {
+                        let _ = drop_proxy.send_event(WindowEventCmd::OpenDroppedPaths(vec![path]));
                     }
                     Event::UserEvent(WindowEventCmd::OpenDroppedPaths(paths)) => {
                         if let Some(chosen) = crate::project::select_dropped_path(&paths) {

@@ -1330,7 +1330,8 @@ fn is_supported_compression(comp: u16) -> bool {
 impl TiffHandle {
     pub fn open(path: &str, series: usize) -> Result<Self, String> {
         let os_path = crate::cache::normalize_os_path(Path::new(path));
-        let file = File::open(&os_path).map_err(|e| format!("open failed: {e}"))?;
+        let file = File::open(&os_path)
+            .map_err(|e| format!("open failed ({}): {e}", os_path.display()))?;
         let file_meta = file.metadata().map_err(|e| e.to_string())?;
         let file_len = file_meta.len();
         let mtime_nanos = crate::cache::file_mtime_nanos(&file_meta);

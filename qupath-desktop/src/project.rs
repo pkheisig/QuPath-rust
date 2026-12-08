@@ -119,24 +119,205 @@ fn hex_val(b: u8) -> Option<u8> {
 }
 
 /// Resolve a QuPath `serverBuilder.uri` string (`file:///...`, `file://server/share/...` UNC,
-/// `file:/C:/...`, or relative path) against the project directory across macOS and Windows.
+/// `file:/C:/...`, `{$PROJECT_DIR}/...`, or relative path) against the project directory across
+/// macOS and Windows.
 pub fn resolve_qupath_uri(raw_uri: &str, project_dir: &Path) -> PathBuf {
     let trimmed = raw_uri.trim();
     // Strip optional query/fragment that Bio-Formats sometimes appends (e.g. `?series=0`)
     let no_frag = trimmed.split('#').next().unwrap_or(trimmed);
     let no_query = no_frag.split('?').next().unwrap_or(no_frag);
 
-    if let Some(after_scheme) = strip_file_scheme(no_query) {
+    // Handle QuPath portable `{$PROJECT_DIR}` placeholder (both raw and inside `file:` URI)
+    let proj_dir_str = project_dir.to_string_lossy();
+    let expanded_cow = if no_query.contains("{$PROJECT_DIR}") || no_query.contains("%7B$PROJECT_DIR%7D") {
+        let decoded_all = percent_decode(no_query);
+        let stripped = strip_file_scheme(&decoded_all).unwrap_or(&decoded_all);
+        let stripped = stripped.trim_start_matches('/');
+        if let Some(after) = stripped.strip_prefix("{$PROJECT_DIR}") {
+            let rel = after.trim_start_matches(['/', '\\']);
+            let joined = if rel.is_empty() {
+                project_dir.to_path_buf()
+            } else if cfg!(windows) {
+                project_dir.join(rel.replace('/', "\\"))
+            } else {
+                project_dir.join(rel.replace('\\', "/"))
+            };
+            return joined;
+        }
+        std::borrow::Cow::Owned(decoded_all.replace("{$PROJECT_DIR}", &proj_dir_str))
+    } else {
+        std::borrow::Cow::Borrowed(no_query)
+    };
+    let effective = expanded_cow.as_ref();
+
+    if let Some(after_scheme) = strip_file_scheme(effective) {
         let decoded = percent_decode(after_scheme);
         return resolve_file_uri_body(&decoded);
     }
 
-    let decoded = percent_decode(no_query);
+    let decoded = percent_decode(effective);
     let p = PathBuf::from(&decoded);
     if p.is_absolute() {
         p
     } else {
         project_dir.join(p)
+    }
+}
+
+/// Split a Windows (`Z:\a\b`), UNC (`\\server\share\a\b`), or Unix (`/a/b`) path into its
+/// normalized root prefix and relative path segments so we can rebase moved or cross-drive
+/// QuPath projects cleanly across Windows/macOS/UNC mounts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SplitPath {
+    root: String,
+    segments: Vec<String>,
+    use_backslash: bool,
+}
+
+fn split_any_path(raw: &str) -> Option<SplitPath> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let use_backslash = s.contains('\\') || (s.len() >= 2 && s.as_bytes()[1] == b':');
+    // UNC: `\\server\share\...` or `//server/share/...`
+    if let Some(rest) = s.strip_prefix(r"\\").or_else(|| s.strip_prefix("//")) {
+        let mut parts = rest
+            .split(['\\', '/'])
+            .filter(|p| !p.is_empty())
+            .map(ToString::to_string);
+        let server = parts.next()?;
+        let share = parts.next()?;
+        let root = if use_backslash || cfg!(windows) {
+            format!(r"\\{server}\{share}")
+        } else {
+            format!("//{server}/{share}")
+        };
+        return Some(SplitPath {
+            root,
+            segments: parts.collect(),
+            use_backslash: use_backslash || cfg!(windows),
+        });
+    }
+    // Windows drive letter: `Z:\...` or `Z:/...`
+    let b = s.as_bytes();
+    if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+        let root = format!("{}:", (b[0] as char).to_ascii_uppercase());
+        let rest = &s[2..];
+        let segments = rest
+            .split(['\\', '/'])
+            .filter(|p| !p.is_empty())
+            .map(ToString::to_string)
+            .collect();
+        return Some(SplitPath {
+            root,
+            segments,
+            use_backslash: true,
+        });
+    }
+    // Unix absolute: `/...`
+    if s.starts_with('/') {
+        let segments = s[1..]
+            .split('/')
+            .filter(|p| !p.is_empty())
+            .map(ToString::to_string)
+            .collect();
+        return Some(SplitPath {
+            root: "/".into(),
+            segments,
+            use_backslash: false,
+        });
+    }
+    None
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct UriRebase {
+    old_root: String,
+    old_prefix: Vec<String>,
+    new_root: String,
+    new_prefix: Vec<String>,
+    new_use_backslash: bool,
+}
+
+impl UriRebase {
+    /// Derive a prefix rebase rule by comparing the project directory recorded in the `.qpproj`
+    /// top-level `uri` (e.g. `Z:\Studies\...`) against the actual opened directory (e.g.
+    /// `\\vumc.nl\afd$\Oncologie\deGruijl\Studies\...`).
+    pub(crate) fn derive(recorded_dir: &str, actual_dir: &str) -> Option<Self> {
+        let rec = split_any_path(recorded_dir)?;
+        let act = split_any_path(actual_dir)?;
+        // Match trailing directory components from the right (case-insensitively).
+        let mut common = 0usize;
+        while common < rec.segments.len() && common < act.segments.len() {
+            let r = &rec.segments[rec.segments.len() - 1 - common];
+            let a = &act.segments[act.segments.len() - 1 - common];
+            if r.eq_ignore_ascii_case(a) {
+                common += 1;
+            } else {
+                break;
+            }
+        }
+        if common == 0 {
+            return None;
+        }
+        let old_prefix = rec.segments[..rec.segments.len() - common].to_vec();
+        let new_prefix = act.segments[..act.segments.len() - common].to_vec();
+        let same_root = rec.root.eq_ignore_ascii_case(&act.root);
+        let same_prefix = old_prefix.len() == new_prefix.len()
+            && old_prefix
+                .iter()
+                .zip(new_prefix.iter())
+                .all(|(a, b)| a.eq_ignore_ascii_case(b));
+        if same_root && same_prefix {
+            return None;
+        }
+        Some(Self {
+            old_root: rec.root,
+            old_prefix,
+            new_root: act.root,
+            new_prefix,
+            new_use_backslash: act.use_backslash,
+        })
+    }
+
+    pub(crate) fn old_root_exists(&self) -> bool {
+        let p = join_split_path(&self.old_root, &self.old_prefix, self.old_root.ends_with(':') || self.old_root.starts_with(r"\\"));
+        Path::new(&p).exists()
+    }
+
+    pub(crate) fn apply(&self, path: &str) -> Option<String> {
+        let sp = split_any_path(path)?;
+        if !sp.root.eq_ignore_ascii_case(&self.old_root) {
+            return None;
+        }
+        if sp.segments.len() < self.old_prefix.len() {
+            return None;
+        }
+        for (a, b) in sp.segments.iter().zip(self.old_prefix.iter()) {
+            if !a.eq_ignore_ascii_case(b) {
+                return None;
+            }
+        }
+        let mut out_segs = Vec::with_capacity(self.new_prefix.len() + (sp.segments.len() - self.old_prefix.len()));
+        out_segs.extend(self.new_prefix.iter().cloned());
+        out_segs.extend(sp.segments[self.old_prefix.len()..].iter().cloned());
+        Some(join_split_path(&self.new_root, &out_segs, self.new_use_backslash))
+    }
+}
+
+fn join_split_path(root: &str, segments: &[String], use_backslash: bool) -> String {
+    let sep = if use_backslash { "\\" } else { "/" };
+    if root == "/" {
+        if segments.is_empty() {
+            "/".into()
+        } else {
+            format!("/{}", segments.join("/"))
+        }
+    } else if segments.is_empty() {
+        format!("{root}{sep}")
+    } else {
+        format!("{root}{sep}{}", segments.join(sep))
     }
 }
 
@@ -278,40 +459,6 @@ fn detect_classifier_kind(path: &Path) -> String {
     }
 }
 
-fn enumerate_classifiers(project_dir: &Path) -> Vec<ClassifierEntry> {
-    let dir = project_dir.join("classifiers").join("object_classifiers");
-    let Ok(rd) = fs::read_dir(&dir) else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for ent in rd.flatten() {
-        let p = ent.path();
-        if !p.is_file() {
-            continue;
-        }
-        let is_json = p
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("json"));
-        if !is_json {
-            continue;
-        }
-        let name = p
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("classifier")
-            .to_string();
-        let kind = detect_classifier_kind(&p);
-        out.push(ClassifierEntry {
-            name,
-            path: p.to_string_lossy().into_owned(),
-            kind,
-        });
-    }
-    out.sort_by(|a, b| a.name.cmp(&b.name));
-    out
-}
-
 fn load_project_classes(project_dir: &Path) -> Vec<ProjectClass> {
     let path = project_dir.join("classifiers").join("classes.json");
     let Ok(bytes) = fs::read(&path) else {
@@ -447,6 +594,165 @@ pub fn select_dropped_path(paths: &[PathBuf]) -> Option<PathBuf> {
 /// Open either a QuPath `.qpproj` project file (or folder containing any `*.qpproj`)
 /// OR a standalone `.ome.tif` / `.tif` / `.tiff` slide image directly.
 pub fn open_project_or_slide(input_path: &Path) -> Result<LoadedProject, String> {
+    open_project_or_slide_inner(input_path, None, true)
+}
+
+/// Fast project opener for interactive UI: uses a local NVMe project metadata cache keyed by
+/// `(qpproj_path, file_len, mtime_nanos)` and skips eager SMB scanning of 20+ `data.qpdata` files
+/// and `classifiers/*.json` on the critical path (those are enriched asynchronously immediately after).
+pub fn open_project_or_slide_fast(
+    input_path: &Path,
+    data_dir: &Path,
+    defer_metadata_on_miss: bool,
+) -> Result<(LoadedProject, bool), String> {
+    let resolved_input = resolve_project_input(input_path)?;
+    let ext = resolved_input
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if ext != "qpproj" {
+        return Ok((open_standalone_slide(&resolved_input)?, false));
+    }
+    let meta = fs::metadata(&resolved_input)
+        .map_err(|e| format!("Failed to stat {}: {e}", resolved_input.display()))?;
+    let file_len = meta.len();
+    let mtime_nanos = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    if let Some(cached) = load_cached_project(data_dir, &resolved_input, file_len, mtime_nanos) {
+        return Ok((cached, false));
+    }
+    let proj = open_qpproj(&resolved_input, !defer_metadata_on_miss)?;
+    if !defer_metadata_on_miss {
+        save_cached_project(data_dir, &resolved_input, file_len, mtime_nanos, &proj);
+        return Ok((proj, false));
+    }
+    Ok((proj, true))
+}
+
+/// Enrich a freshly opened project with classifiers, classes, and `has_qpdata` flags in parallel,
+/// then persist it to the local NVMe project cache so future opens complete in ~3 ms.
+pub fn enrich_and_cache_project(proj: &LoadedProject, data_dir: &Path) -> Option<LoadedProject> {
+    if proj.is_standalone {
+        return None;
+    }
+    let qpproj_path = Path::new(&proj.path);
+    let project_dir = Path::new(&proj.dir);
+    let meta = fs::metadata(qpproj_path).ok()?;
+    let file_len = meta.len();
+    let mtime_nanos = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+
+    use rayon::prelude::*;
+    let classifiers = enumerate_classifiers_parallel(project_dir);
+    let classes = load_project_classes(project_dir);
+    let mut entries = proj.entries.clone();
+    entries.par_iter_mut().for_each(|e| {
+        if let Some(ref qp) = e.qpdata_path {
+            e.has_qpdata = Path::new(qp).is_file();
+        }
+    });
+    let enriched = LoadedProject {
+        name: proj.name.clone(),
+        path: proj.path.clone(),
+        dir: proj.dir.clone(),
+        is_standalone: false,
+        entries,
+        classifiers,
+        classes,
+    };
+    save_cached_project(data_dir, qpproj_path, file_len, mtime_nanos, &enriched);
+    Some(enriched)
+}
+
+pub fn load_project_classifiers(project_dir: &Path) -> Vec<ClassifierEntry> {
+    enumerate_classifiers_parallel(project_dir)
+}
+
+fn enumerate_classifiers_parallel(project_dir: &Path) -> Vec<ClassifierEntry> {
+    use rayon::prelude::*;
+    let dir = project_dir.join("classifiers").join("object_classifiers");
+    let Ok(rd) = fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let json_paths: Vec<PathBuf> = rd
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+        })
+        .collect();
+    let mut out: Vec<ClassifierEntry> = json_paths
+        .into_par_iter()
+        .filter(|p| p.is_file())
+        .map(|p| {
+            let name = p
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("classifier")
+                .to_string();
+            let kind = detect_classifier_kind(&p);
+            ClassifierEntry {
+                name,
+                path: p.to_string_lossy().into_owned(),
+                kind,
+            }
+        })
+        .collect();
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out
+}
+
+fn project_cache_file(data_dir: &Path, qpproj_path: &Path, file_len: u64, mtime_nanos: u128) -> PathBuf {
+    let key = qupath_rust_core::cache::hash128_hex(&[
+        b"proj-v2|",
+        qpproj_path.to_string_lossy().as_bytes(),
+        &file_len.to_le_bytes(),
+        &mtime_nanos.to_le_bytes(),
+    ]);
+    data_dir.join("project-cache").join(format!("proj_{key}.json"))
+}
+
+fn load_cached_project(
+    data_dir: &Path,
+    qpproj_path: &Path,
+    file_len: u64,
+    mtime_nanos: u128,
+) -> Option<LoadedProject> {
+    let p = project_cache_file(data_dir, qpproj_path, file_len, mtime_nanos);
+    let bytes = fs::read(&p).ok()?;
+    serde_json::from_slice::<LoadedProject>(&bytes).ok()
+}
+
+fn save_cached_project(
+    data_dir: &Path,
+    qpproj_path: &Path,
+    file_len: u64,
+    mtime_nanos: u128,
+    proj: &LoadedProject,
+) {
+    let dir = data_dir.join("project-cache");
+    let _ = fs::create_dir_all(&dir);
+    let p = project_cache_file(data_dir, qpproj_path, file_len, mtime_nanos);
+    let tmp = dir.join(format!("proj_tmp_{}.json", std::process::id()));
+    if let Ok(bytes) = serde_json::to_vec(proj) {
+        if fs::write(&tmp, bytes).is_ok() {
+            let _ = fs::rename(&tmp, &p);
+        }
+    }
+}
+
+fn resolve_project_input(input_path: &Path) -> Result<PathBuf, String> {
     let resolved_input = if input_path.is_dir() {
         find_qpproj_in_dir(input_path).ok_or_else(|| {
             format!(
@@ -461,6 +767,15 @@ pub fn open_project_or_slide(input_path: &Path) -> Result<LoadedProject, String>
     if !resolved_input.exists() {
         return Err(format!("Path does not exist: {}", resolved_input.display()));
     }
+    Ok(resolved_input)
+}
+
+fn open_project_or_slide_inner(
+    input_path: &Path,
+    _data_dir: Option<&Path>,
+    eager_scan: bool,
+) -> Result<LoadedProject, String> {
+    let resolved_input = resolve_project_input(input_path)?;
 
     let ext = resolved_input
         .extension()
@@ -469,13 +784,13 @@ pub fn open_project_or_slide(input_path: &Path) -> Result<LoadedProject, String>
         .to_ascii_lowercase();
 
     if ext == "qpproj" {
-        open_qpproj(&resolved_input)
+        open_qpproj(&resolved_input, eager_scan)
     } else {
         open_standalone_slide(&resolved_input)
     }
 }
 
-fn open_qpproj(qpproj_path: &Path) -> Result<LoadedProject, String> {
+fn open_qpproj(qpproj_path: &Path, eager_scan: bool) -> Result<LoadedProject, String> {
     let raw = fs::read(qpproj_path)
         .map_err(|e| format!("Failed to read {}: {e}", qpproj_path.display()))?;
     let val: Value = serde_json::from_slice(&raw)
@@ -490,6 +805,31 @@ fn open_qpproj(qpproj_path: &Path) -> Result<LoadedProject, String> {
         .and_then(|s| s.to_str())
         .unwrap_or("QuPath Project")
         .to_string();
+
+    // Derive automatic URI prefix rebasing if the project's recorded top-level `uri` points to
+    // a different drive letter or mount root (e.g. `file:/Z:/Studies/...` opened from UNC
+    // `\\vumc.nl\afd$\Oncologie\deGruijl\Studies\...` or from macOS `/Volumes/...`).
+    let rebase = val
+        .get("uri")
+        .and_then(|v| v.as_str())
+        .and_then(|raw_proj_uri| {
+            let resolved_proj_file = resolve_qupath_uri(raw_proj_uri, &project_dir);
+            let recorded_dir = resolved_proj_file.parent()?;
+            UriRebase::derive(
+                &recorded_dir.to_string_lossy(),
+                &project_dir.to_string_lossy(),
+            )
+        });
+    // Decide once whether to apply the rebase rule without statting every slide over SMB:
+    // - If the recorded root/prefix does not exist locally (e.g. unmapped `Z:\`), rebase immediately.
+    // - Otherwise probe only the first entry once to see if it moved to the rebased location.
+    let mut use_rebase_decided: Option<bool> = rebase.as_ref().and_then(|r| {
+        if !r.old_root_exists() {
+            Some(true)
+        } else {
+            None
+        }
+    });
 
     let images = val
         .get("images")
@@ -508,12 +848,31 @@ fn open_qpproj(qpproj_path: &Path) -> Result<LoadedProject, String> {
 
         let server_builder = item.get("serverBuilder").unwrap_or(&Value::Null);
         let (uri_opt, series) = extract_uri_and_series(server_builder);
-        let image_path = match uri_opt {
+        let mut image_path = match uri_opt {
             Some(uri) => resolve_qupath_uri(&uri, &project_dir)
                 .to_string_lossy()
                 .into_owned(),
             None => String::new(),
         };
+
+        if !image_path.is_empty() {
+            if let Some(ref rb) = rebase {
+                if let Some(rebased) = rb.apply(&image_path) {
+                    let apply_it = match use_rebase_decided {
+                        Some(v) => v,
+                        None => {
+                            let orig_exists = Path::new(&image_path).exists();
+                            let v = !orig_exists && Path::new(&rebased).exists();
+                            use_rebase_decided = Some(v);
+                            v
+                        }
+                    };
+                    if apply_it {
+                        image_path = rebased;
+                    }
+                }
+            }
+        }
 
         let image_name = item
             .get("imageName")
@@ -540,7 +899,11 @@ fn open_qpproj(qpproj_path: &Path) -> Result<LoadedProject, String> {
         }
 
         let qpdata_candidate = project_dir.join("data").join(&entry_id).join("data.qpdata");
-        let has_qpdata = qpdata_candidate.is_file();
+        let has_qpdata = if eager_scan {
+            qpdata_candidate.is_file()
+        } else {
+            false
+        };
 
         entries.push(ProjectEntry {
             index: idx,
@@ -554,8 +917,11 @@ fn open_qpproj(qpproj_path: &Path) -> Result<LoadedProject, String> {
         });
     }
 
-    let classifiers = enumerate_classifiers(&project_dir);
-    let classes = load_project_classes(&project_dir);
+    let (classifiers, classes) = if eager_scan {
+        (enumerate_classifiers_parallel(&project_dir), load_project_classes(&project_dir))
+    } else {
+        (Vec::new(), default_qupath_classes())
+    };
 
     Ok(LoadedProject {
         name: proj_name,
@@ -686,4 +1052,40 @@ pub fn launch_classic_qupath(project_path: Option<&str>) -> Result<PathBuf, Stri
     cmd.spawn()
         .map_err(|e| format!("Failed to launch {}: {e}", classic.display()))?;
     Ok(classic)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uri_rebase_maps_unmapped_drive_to_unc() {
+        let recorded = r"Z:\Studies\studie_ITHACA\11. mIHC\9. FINAL_with cell phenotyping (SAN)\V1 Tumor\Tumor V1 QuPath TissueDetection";
+        let actual = r"\\vumc.nl\afd$\Oncologie\deGruijl\Studies\studie_ITHACA\11. mIHC\9. FINAL_with cell phenotyping (SAN)\V1 Tumor\Tumor V1 QuPath TissueDetection";
+        let rb = UriRebase::derive(recorded, actual).expect("rebase rule derived");
+        let slide = r"Z:\Studies\studie_ITHACA\11. mIHC\5. LN & PT\Tumor V1\E24-000671-I1_Scan1_Stitched.ome.tif";
+        let rebased = rb.apply(slide).expect("slide path rebased");
+        assert_eq!(
+            rebased,
+            r"\\vumc.nl\afd$\Oncologie\deGruijl\Studies\studie_ITHACA\11. mIHC\5. LN & PT\Tumor V1\E24-000671-I1_Scan1_Stitched.ome.tif"
+        );
+    }
+
+    #[test]
+    fn uri_rebase_maps_windows_drive_to_macos_mount() {
+        let recorded = r"Z:\Studies\studie_ITHACA\ProjectDir";
+        let actual = "/Volumes/deGruijl/Studies/studie_ITHACA/ProjectDir";
+        let rb = UriRebase::derive(recorded, actual).expect("cross-os rebase");
+        let rebased = rb
+            .apply(r"Z:\Studies\studie_ITHACA\Slides\slide1.ome.tif")
+            .expect("rebased");
+        assert_eq!(rebased, "/Volumes/deGruijl/Studies/studie_ITHACA/Slides/slide1.ome.tif");
+    }
+
+    #[test]
+    fn resolve_qupath_uri_expands_project_dir_placeholder() {
+        let proj_dir = Path::new("/tmp/my_project");
+        let p = resolve_qupath_uri("file:/{$PROJECT_DIR}/slides/img%201.ome.tif", proj_dir);
+        assert_eq!(p, proj_dir.join("slides/img 1.ome.tif"));
+    }
 }

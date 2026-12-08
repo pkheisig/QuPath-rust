@@ -134,9 +134,10 @@ function pumpThumbs(): void {
   window.clearTimeout(thumbWaitTimer);
   // Yield while the active slide is loading its info/initial viewport so foreground file
   // stepping never competes with sidebar thumbnails for the 6-socket HTTP/1.1 pool.
-  if (getState().infoLoading) {
+  const st = getState();
+  if (st.infoLoading || st.viewportLoading) {
     if (thumbQueue.length > 0) {
-      thumbWaitTimer = window.setTimeout(pumpThumbs, 80);
+      thumbWaitTimer = window.setTimeout(pumpThumbs, 40);
     }
     return;
   }

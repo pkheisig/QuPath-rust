@@ -3,7 +3,7 @@
 
 import { type ReactNode, useEffect, useRef, useState } from 'react';
 import microscope from '../assets/microscope.gif';
-import { setTool, toggleOverlay, toggleSelectionMode, toggleViewerOption, toggleWindow, viewerCmd } from '../state/actions';
+import { handleUpdateButtonClick, setTool, toggleOverlay, toggleSelectionMode, toggleViewerOption, toggleWindow, viewerCmd } from '../state/actions';
 import { type OverlayToggles, type Tool, setState, useStore, useView } from '../state/store';
 import { Icons } from './QuPathIcons';
 
@@ -33,6 +33,7 @@ const OVERLAYS: { key: keyof OverlayToggles; label: string; icon: () => ReactNod
 function Btn({
   label,
   selected,
+  disabled,
   onClick,
   children,
   extended,
@@ -40,6 +41,7 @@ function Btn({
 }: {
   label: string;
   selected?: boolean;
+  disabled?: boolean;
   onClick?: () => void;
   children: ReactNode;
   extended?: boolean;
@@ -52,6 +54,7 @@ function Btn({
       title={label}
       aria-label={label}
       aria-pressed={selected}
+      disabled={disabled}
       onClick={onClick}
     >
       <span className="qp-icon">{children}</span>
@@ -168,6 +171,17 @@ export function Toolbar() {
   const opacity = useStore((s) => s.overlayOpacity);
   const selectionMode = useStore((s) => s.selectionMode);
   const viewerOptions = useStore((s) => s.viewerOptions);
+  const updateInfo = useStore((s) => s.updateInfo);
+  const updateChecking = useStore((s) => s.updateChecking);
+  const updateApplying = useStore((s) => s.updateApplying);
+  const hasUpdate = !!updateInfo?.update_available;
+  const updateLabel = updateApplying
+    ? 'Updating...'
+    : updateChecking
+      ? 'Checking for updates...'
+      : hasUpdate
+        ? `Update available (${updateInfo.remote_commit.slice(0, 7)})`
+        : 'Check for updates';
   const hasSlide = useStore((s) => !!s.info);
 
   return (
@@ -259,7 +273,12 @@ export function Toolbar() {
         ]}
       />
       <span className="qp-spacer" />
-      <Btn label="Check for updates">
+      <Btn
+        label={updateLabel}
+        badge={hasUpdate}
+        disabled={updateChecking || updateApplying}
+        onClick={() => void handleUpdateButtonClick()}
+      >
         <Icons.refresh />
       </Btn>
     </div>

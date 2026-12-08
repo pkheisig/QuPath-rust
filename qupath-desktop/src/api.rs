@@ -18,8 +18,8 @@ use std::path::{Path, PathBuf};
 use crate::classifier::{deterministic_class_color, load_classifier_file};
 use crate::geometry::{point_in_rings, simplify_ring_rdp, Ring};
 use crate::project::{
-    find_classic_qupath, launch_classic_qupath, load_recent_projects, open_project_or_slide,
-    percent_decode, record_recent_project,
+    find_classic_qupath, launch_classic_qupath, load_project_classifiers, load_recent_projects,
+    open_project_or_slide_fast, percent_decode, record_recent_project,
 };
 use crate::slides::{
     compute_class_counts, compute_object_counts, extract_nucleus_ring, extract_object_measurements,
@@ -39,6 +39,7 @@ pub struct ApiResponse {
     pub content_type: &'static str,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
+    pub shutdown_after_reply: bool,
 }
 
 impl ApiResponse {
@@ -48,6 +49,7 @@ impl ApiResponse {
             content_type: "application/json; charset=utf-8",
             headers: Vec::new(),
             body: val.to_string().into_bytes(),
+            shutdown_after_reply: false,
         }
     }
 
@@ -65,11 +67,17 @@ impl ApiResponse {
             content_type: "application/octet-stream",
             headers: Vec::new(),
             body,
+            shutdown_after_reply: false,
         }
     }
 
     pub fn with_header(mut self, k: impl Into<String>, v: impl Into<String>) -> Self {
         self.headers.push((k.into(), v.into()));
+        self
+    }
+
+    pub fn with_shutdown_after_reply(mut self) -> Self {
+        self.shutdown_after_reply = true;
         self
     }
 }
@@ -150,6 +158,9 @@ pub fn handle_api(
     let rest = path.strip_prefix("/api/").unwrap_or("");
     match (method, rest) {
         ("GET", "status") => handle_status(state),
+        ("GET", "update/check") => handle_update_check(),
+        ("POST", "update/apply") => handle_update_apply(state),
+        ("GET", "project/classifiers") => handle_project_classifiers(state),
         ("POST", "project/pick") => handle_project_pick(state, body),
         ("POST", "project/open") => handle_project_open(state, body),
         ("POST", "project/open-classic") => handle_project_open_classic(state, body),
@@ -186,6 +197,36 @@ fn handle_status(state: &AppState) -> ApiResponse {
     }))
 }
 
+fn handle_update_check() -> ApiResponse {
+    let res = crate::updater::check_for_update();
+    ApiResponse::ok_json(&json!(res))
+}
+
+fn handle_update_apply(state: &AppState) -> ApiResponse {
+    let open_project = state.slides.current_project().map(|p| p.path);
+    match crate::updater::apply_update(open_project.as_deref()) {
+        Ok(res) => ApiResponse::ok_json(&json!({
+            "ok": true,
+            "restarting": true,
+            "remote_commit": res.remote_commit,
+            "remote_version": res.remote_version,
+        }))
+        .with_shutdown_after_reply(),
+        Err(e) => ApiResponse::err_json("400 Bad Request", e),
+    }
+}
+
+fn handle_project_classifiers(state: &AppState) -> ApiResponse {
+    let Some(proj) = state.slides.current_project() else {
+        return ApiResponse::ok_json(&json!({ "classifiers": [] }));
+    };
+    if !proj.classifiers.is_empty() || proj.is_standalone {
+        return ApiResponse::ok_json(&json!({ "classifiers": proj.classifiers }));
+    }
+    let loaded = load_project_classifiers(Path::new(&proj.dir));
+    ApiResponse::ok_json(&json!({ "classifiers": loaded }))
+}
+
 fn handle_project_pick(state: &AppState, body: &[u8]) -> ApiResponse {
     let parsed = serde_json::from_slice::<Value>(body).ok();
     let client_id = parsed
@@ -205,13 +246,22 @@ fn handle_project_pick(state: &AppState, body: &[u8]) -> ApiResponse {
     let Some(Some(chosen_path)) = picked else {
         return ApiResponse::ok_json(&json!({ "cancelled": true }));
     };
-    match open_project_or_slide(&chosen_path) {
-        Ok(proj) => {
+    match open_project_or_slide_fast(&chosen_path, &state.data_dir, true) {
+        Ok((proj, enrich_needed)) => {
             let path_for_recent = proj.path.clone();
-            let payload = project_to_json(&proj, Some(false));
+            let has_entries = !proj.entries.is_empty();
+            let mut payload = project_to_json(&proj, Some(false));
             if !state.slides.commit_project_if_latest(open_gen, proj) {
                 return ApiResponse::err_json("409 Conflict", "Project open request superseded");
             }
+            if has_entries {
+                if let Ok(slide0) = state.slides.get_or_open_slide(0) {
+                    if let Some(map) = payload.as_object_mut() {
+                        map.insert("initial_slide_info".into(), slide_info_json(&slide0));
+                    }
+                }
+            }
+            state.slides.spawn_project_warmer(open_gen, enrich_needed);
             let _ = record_recent_project(&state.data_dir, &path_for_recent);
             ApiResponse::ok_json(&payload)
         }
@@ -234,13 +284,23 @@ fn handle_project_open(state: &AppState, body: &[u8]) -> ApiResponse {
     let Some(open_gen) = state.slides.begin_project_open(client_id, client_seq) else {
         return ApiResponse::err_json("409 Conflict", "Project open request superseded");
     };
-    match open_project_or_slide(Path::new(path_str)) {
-        Ok(proj) => {
+    let defer_meta = val.get("fast").and_then(|v| v.as_bool()).unwrap_or(false);
+    match open_project_or_slide_fast(Path::new(path_str), &state.data_dir, defer_meta) {
+        Ok((proj, enrich_needed)) => {
             let path_for_recent = proj.path.clone();
-            let payload = project_to_json(&proj, None);
+            let has_entries = !proj.entries.is_empty();
+            let mut payload = project_to_json(&proj, None);
             if !state.slides.commit_project_if_latest(open_gen, proj) {
                 return ApiResponse::err_json("409 Conflict", "Project open request superseded");
             }
+            if has_entries {
+                if let Ok(slide0) = state.slides.get_or_open_slide(0) {
+                    if let Some(map) = payload.as_object_mut() {
+                        map.insert("initial_slide_info".into(), slide_info_json(&slide0));
+                    }
+                }
+            }
+            state.slides.spawn_project_warmer(open_gen, enrich_needed);
             let _ = record_recent_project(&state.data_dir, &path_for_recent);
             ApiResponse::ok_json(&payload)
         }
@@ -304,6 +364,7 @@ fn handle_slide_route(
                 content_type,
                 headers: Vec::new(),
                 body,
+                shutdown_after_reply: false,
             },
             Err(e) => ApiResponse::err_json("404 Not Found", e),
         };
@@ -315,7 +376,7 @@ fn handle_slide_route(
     };
 
     match (method, endpoint) {
-        ("GET", "info") => handle_slide_info(&slide),
+        ("GET", "info") => handle_slide_info(&slide, query),
         ("GET", "histograms") => handle_slide_histograms(state, &slide, query),
         ("GET", "overview-raw") => handle_slide_overview_raw(state, &slide, query),
         ("GET", "tile-raw") => handle_slide_tile_raw(state, &slide, query),
@@ -337,21 +398,19 @@ fn handle_slide_route(
     }
 }
 
-fn handle_slide_info(slide: &OpenedSlide) -> ApiResponse {
-    let meta = slide.tiff.meta();
+fn slide_info_json(slide: &OpenedSlide) -> Value {
+    let meta = slide.meta();
     let levels: Vec<Value> = meta
         .levels
         .iter()
-        .enumerate()
-        .map(|(level, l)| {
-            let (tiles_x, tiles_y) = slide.tiff.tiles_grid(level).unwrap_or((1, 1));
+        .map(|l| {
             json!({
-                "level": level,
+                "level": l.level,
                 "downsample": l.downsample,
                 "width": l.width,
                 "height": l.height,
-                "tiles_x": tiles_x,
-                "tiles_y": tiles_y,
+                "tiles_x": l.tiles_x,
+                "tiles_y": l.tiles_y,
             })
         })
         .collect();
@@ -365,7 +424,7 @@ fn handle_slide_info(slide: &OpenedSlide) -> ApiResponse {
     let object_counts = compute_object_counts(store_opt.as_ref(), &live);
     let class_counts = compute_class_counts(store_opt.as_ref(), &live);
 
-    ApiResponse::ok_json(&json!({
+    json!({
         "index": slide.index,
         "id": slide.entry.id,
         "name": slide.entry.name,
@@ -381,19 +440,27 @@ fn handle_slide_info(slide: &OpenedSlide) -> ApiResponse {
         "pixel_type": meta.pixel_type,
         "is_rgb": meta.is_rgb,
         "levels": levels,
-        "overview_level": slide.tiff.preferred_overview_level(),
+        "overview_level": meta.overview_level,
         "channels": live.channels,
         "object_counts": object_counts,
         "class_counts": class_counts,
         "rtree_ready": rtree_ready,
         "dirty": live.dirty,
-    }))
+    })
+}
+
+fn handle_slide_info(slide: &OpenedSlide, query: &str) -> ApiResponse {
+    let fast = query_u32(query, "fast", 0) != 0;
+    if !fast {
+        slide.ensure_store_loaded();
+    }
+    ApiResponse::ok_json(&slide_info_json(slide))
 }
 
 fn handle_slide_histograms(state: &AppState, slide: &OpenedSlide, query: &str) -> ApiResponse {
     let z = query_u32(query, "z", 0);
     let t = query_u32(query, "t", 0);
-    let ov = match state.slides.load_overview(slide, z, t) {
+    let ov = match state.slides.load_preview(slide, z, t) {
         Ok(o) => o,
         Err(e) => return ApiResponse::err_json("500 Internal Server Error", e),
     };
@@ -407,6 +474,35 @@ fn handle_slide_histograms(state: &AppState, slide: &OpenedSlide, query: &str) -
         .collect();
 
     let nc = ov.size_c as usize;
+
+    // Fast path (~0.05 ms instead of 50-258 ms): derive 256-bin histograms and quantiles directly
+    // from the precomputed 1024-bin `ov.stats` already cached in `.qpprev`/`.qpov`!
+    if ov.stats.len() >= nc && ov.stats.iter().take(nc).all(|s| !s.counts.is_empty()) {
+        let channels: Vec<Value> = (0..nc)
+            .map(|c| {
+                let st = &ov.stats[c];
+                let (min, max, p01, p99, p999, mean, bins) =
+                    rebin_stats_to_256(st.min, st.max, &st.counts);
+                let name = ch_names
+                    .get(c)
+                    .cloned()
+                    .unwrap_or_else(|| format!("Channel {}", c + 1));
+                json!({
+                    "index": c,
+                    "name": name,
+                    "min": min,
+                    "max": max,
+                    "p01": p01,
+                    "p99": p99,
+                    "p999": p999,
+                    "mean": mean,
+                    "bins": bins,
+                })
+            })
+            .collect();
+        return ApiResponse::ok_json(&json!({ "channels": channels }));
+    }
+
     let bps = ov.bytes_per_sample as usize;
     let plane_bytes = (ov.width as usize) * (ov.height as usize) * bps;
     let ptype = ov.pixel_type_code;
@@ -435,6 +531,51 @@ fn handle_slide_histograms(state: &AppState, slide: &OpenedSlide, query: &str) -
         .collect();
 
     ApiResponse::ok_json(&json!({ "channels": channels }))
+}
+
+fn rebin_stats_to_256(
+    vmin: f64,
+    vmax: f64,
+    counts: &[u64],
+) -> (f64, f64, f64, f64, f64, f64, Vec<u64>) {
+    let n = counts.len();
+    let total: u64 = counts.iter().copied().sum();
+    if total == 0 || !vmin.is_finite() || !vmax.is_finite() || n == 0 {
+        return (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, vec![0u64; 256]);
+    }
+    if vmax <= vmin {
+        let mut bins = vec![0u64; 256];
+        bins[0] = total;
+        return (vmin, vmax, vmin, vmax, vmax, vmin, bins);
+    }
+    let bin_w = (vmax - vmin) / (n as f64);
+    let mut weighted_sum = 0.0f64;
+    for (i, &c) in counts.iter().enumerate() {
+        weighted_sum += (c as f64) * (vmin + (i as f64 + 0.5) * bin_w);
+    }
+    let mean = weighted_sum / (total as f64);
+    let quantile = |q: f64| -> f64 {
+        let target = (total as f64) * q;
+        let mut acc = 0.0f64;
+        for (i, &c) in counts.iter().enumerate() {
+            let cf = c as f64;
+            if acc + cf >= target && cf > 0.0 {
+                let frac = ((target - acc) / cf).clamp(0.0, 1.0);
+                return vmin + (i as f64 + frac) * bin_w;
+            }
+            acc += cf;
+        }
+        vmax
+    };
+    let p01 = quantile(0.01);
+    let p99 = quantile(0.99);
+    let p999 = quantile(0.999);
+    let mut bins = vec![0u64; 256];
+    for (i, &c) in counts.iter().enumerate() {
+        let dst = (i * 256) / n;
+        bins[dst.min(255)] += c;
+    }
+    (vmin, vmax, p01, p99, p999, mean, bins)
 }
 
 fn compute_256_hist_and_percentiles(
@@ -888,11 +1029,16 @@ fn handle_slide_overview_raw(state: &AppState, slide: &OpenedSlide, query: &str)
     let t = query_u32(query, "t", 0);
     let max_dim = query_u32(query, "max_dim", 0);
     let want_f16 = query_u32(query, "f16", 0) != 0;
-    let channels = match parse_channels_param(query, slide.tiff.meta().size_c) {
+    let channels = match parse_channels_param(query, slide.meta().size_c) {
         Ok(c) => c,
         Err(e) => return ApiResponse::err_json("400 Bad Request", e),
     };
-    let ov = match state.slides.load_overview(slide, z, t) {
+    let use_preview = max_dim > 0 && max_dim <= 1600 && want_f16;
+    let ov = match if use_preview {
+        state.slides.load_preview(slide, z, t)
+    } else {
+        state.slides.load_overview(slide, z, t)
+    } {
         Ok(o) => o,
         Err(e) => return ApiResponse::err_json("500 Internal Server Error", e),
     };
@@ -968,7 +1114,7 @@ fn handle_slide_tile_raw(state: &AppState, slide: &OpenedSlide, query: &str) -> 
     let ty = query_u32(query, "ty", 0);
     let z = query_u32(query, "z", 0);
     let t = query_u32(query, "t", 0);
-    let channels = match parse_channels_param(query, slide.tiff.meta().size_c) {
+    let channels = match parse_channels_param(query, slide.meta().size_c) {
         Ok(c) => c,
         Err(e) => return ApiResponse::err_json("400 Bad Request", e),
     };
@@ -1005,6 +1151,7 @@ fn handle_slide_overlay_tile(slide: &OpenedSlide, query: &str) -> ApiResponse {
     let fill_alpha = query_u32(query, "fill_alpha", 96).min(255) as u8;
     let hidden_raw = query_param(query, "hidden_classes").unwrap_or_default();
 
+    slide.ensure_store_loaded();
     let n_pix = (w as usize) * (h as usize);
     let store_opt = slide.store.read().clone();
     let Some(store) = store_opt else {
@@ -1084,10 +1231,11 @@ fn kind_to_str(kind: u8) -> &'static str {
 }
 
 fn handle_slide_cells_vector(slide: &OpenedSlide, query: &str) -> ApiResponse {
+    slide.ensure_store_loaded();
     let min_x = query_f32(query, "min_x", 0.0);
     let min_y = query_f32(query, "min_y", 0.0);
-    let max_x = query_f32(query, "max_x", slide.tiff.meta().width as f32);
-    let max_y = query_f32(query, "max_y", slide.tiff.meta().height as f32);
+    let max_x = query_f32(query, "max_x", slide.meta().width as f32);
+    let max_y = query_f32(query, "max_y", slide.meta().height as f32);
     let z = query_i32(query, "z", 0);
     let t = query_i32(query, "t", 0);
     let max_hits = query_usize(query, "max", 8000).clamp(1, 50_000);
@@ -1175,9 +1323,15 @@ fn annotation_to_json(ann: &LiveAnnotation, ds: f32) -> Value {
 }
 
 fn handle_slide_annotations_get(slide: &OpenedSlide, query: &str) -> ApiResponse {
+    slide.ensure_store_loaded();
     let z = query_i32(query, "z", 0);
     let t = query_i32(query, "t", 0);
     let ds = query_f32(query, "ds", 1.0).max(1.0);
+    let store_opt = slide.store.read().clone();
+    let rtree_ready = store_opt
+        .as_ref()
+        .map(|s| s.is_rtree_ready())
+        .unwrap_or(true);
     let live = slide.live.read();
     let annotations: Vec<Value> = live
         .annotations
@@ -1185,7 +1339,15 @@ fn handle_slide_annotations_get(slide: &OpenedSlide, query: &str) -> ApiResponse
         .filter(|a| (z < 0 || a.z == z) && (t < 0 || a.t == t))
         .map(|a| annotation_to_json(a, ds))
         .collect();
-    ApiResponse::ok_json(&json!({ "annotations": annotations }))
+    let object_counts = compute_object_counts(store_opt.as_ref(), &live);
+    let class_counts = compute_class_counts(store_opt.as_ref(), &live);
+    ApiResponse::ok_json(&json!({
+        "annotations": annotations,
+        "object_counts": object_counts,
+        "class_counts": class_counts,
+        "rtree_ready": rtree_ready,
+        "dirty": live.dirty,
+    }))
 }
 
 fn parse_rings_from_json(val: &Value) -> Vec<Ring> {
@@ -1229,6 +1391,7 @@ fn parse_rings_from_json(val: &Value) -> Vec<Ring> {
 }
 
 fn handle_slide_annotations_post(slide: &OpenedSlide, body: &[u8]) -> ApiResponse {
+    slide.ensure_store_loaded();
     let Ok(val) = serde_json::from_slice::<Value>(body) else {
         return ApiResponse::err_json("400 Bad Request", "Invalid JSON body");
     };
@@ -1389,6 +1552,7 @@ fn handle_slide_annotations_post(slide: &OpenedSlide, body: &[u8]) -> ApiRespons
 }
 
 fn handle_slide_hit_test(slide: &OpenedSlide, query: &str) -> ApiResponse {
+    slide.ensure_store_loaded();
     let x = query_f32(query, "x", f32::NAN);
     let y = query_f32(query, "y", f32::NAN);
     if !x.is_finite() || !y.is_finite() {
@@ -1515,6 +1679,7 @@ fn handle_slide_hit_test(slide: &OpenedSlide, query: &str) -> ApiResponse {
 }
 
 fn handle_slide_measurements(slide: &OpenedSlide, query: &str) -> ApiResponse {
+    slide.ensure_store_loaded();
     let kind = query_param(query, "kind").unwrap_or_else(|| "cells".to_string());
     let offset = query_usize(query, "offset", 0);
     let limit = query_usize(query, "limit", 100).clamp(1, 10_000);
@@ -1690,6 +1855,7 @@ fn csv_escape(s: &str) -> String {
 }
 
 fn handle_slide_export_csv(slide: &OpenedSlide, query: &str) -> ApiResponse {
+    slide.ensure_store_loaded();
     let kind = query_param(query, "kind").unwrap_or_else(|| "cells".to_string());
     let store_opt = slide.store.read().clone();
     let meta = slide.store_meta.read().clone();
@@ -1845,6 +2011,7 @@ fn handle_slide_export_csv(slide: &OpenedSlide, query: &str) -> ApiResponse {
             format!("attachment; filename=\"{filename}\""),
         )],
         body: out.into_bytes(),
+        shutdown_after_reply: false,
     }
 }
 
