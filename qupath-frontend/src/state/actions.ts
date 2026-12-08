@@ -50,9 +50,28 @@ export async function loadStatus(): Promise<void> {
 }
 
 function applyProject(project: Project): void {
+  slideCtrl?.abort();
+  histCtrl?.abort();
+  annCtrl?.abort();
+  hitCtrl?.abort();
   setState((s) => ({
     project,
     projectLoading: false,
+    slideIndex: -1,
+    infoLoading: false,
+    info: null,
+    histograms: null,
+    channels: [],
+    defaultChannels: [],
+    annotations: [],
+    hiddenAnnotations: [],
+    selectedAnnotation: null,
+    hit: null,
+    classifyResult: null,
+    classCounts: [],
+    dirty: false,
+    z: 0,
+    t: 0,
     status: s.status
       ? {
           ...s.status,
@@ -104,11 +123,15 @@ export async function openClassic(): Promise<void> {
 // ------------------------------------------------------------------ slides
 
 let slideCtrl: AbortController | null = null;
+let histCtrl: AbortController | null = null;
 
 export async function selectSlide(index: number): Promise<void> {
   const s = getState();
   if (s.slideIndex === index && s.info) return;
   slideCtrl?.abort();
+  histCtrl?.abort();
+  annCtrl?.abort();
+  hitCtrl?.abort();
   const ctrl = new AbortController();
   slideCtrl = ctrl;
   setState({
@@ -160,12 +183,15 @@ export function stepSlide(delta: number): void {
 export async function loadHistograms(): Promise<void> {
   const s = getState();
   if (s.slideIndex < 0) return;
+  histCtrl?.abort();
+  const ctrl = new AbortController();
+  histCtrl = ctrl;
   const idx = s.slideIndex;
   try {
-    const histograms = await api.histograms(idx, s.z, s.t);
-    if (getState().slideIndex === idx) setState({ histograms });
+    const histograms = await api.histograms(idx, s.z, s.t, ctrl.signal);
+    if (getState().slideIndex === idx && !ctrl.signal.aborted) setState({ histograms });
   } catch (e) {
-    reportError(e);
+    if (!ctrl.signal.aborted) reportError(e);
   }
 }
 

@@ -761,11 +761,13 @@ export class WebGLSlideCanvas {
         this.opts.onError?.(err instanceof Error ? err : new Error(String(err)));
       })
       .finally(() => {
-        if (this.vpCtrl === ctrl) this.vpCtrl = null;
-        this.vpInflight = false;
+        if (this.vpCtrl === ctrl) {
+          this.vpCtrl = null;
+          this.vpInflight = false;
+        }
         if (gen === this.generation && !this.destroyed) {
           this.opts.onPending?.(this.pending());
-          if (this.vpQueued) {
+          if (this.vpQueued && !this.vpInflight) {
             this.vpQueued = false;
             const lvls = this.sortedLevels();
             if (lvls.length > 0) this.updateViewport(lvls[this.targetLevelIndex(lvls)]);

@@ -1494,4 +1494,112 @@ mod tests {
         assert_eq!(merged_count, 10);
         let _ = fs::remove_file(&tmp);
     }
+
+    #[test]
+    fn dropped_folder_and_custom_qpproj_selection() {
+        let base = std::env::temp_dir().join(format!("qupath_drop_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let custom_dir = base.join("custom_proj");
+        let default_dir = base.join("default_proj");
+        fs::create_dir_all(&custom_dir).unwrap();
+        fs::create_dir_all(&default_dir).unwrap();
+
+        let custom_qpproj = custom_dir.join("Project with artefact removal_second.qpproj");
+        fs::write(&custom_qpproj, br#"{"version":"0.7.0","images":[]}"#).unwrap();
+
+        let def_qpproj = default_dir.join("project.qpproj");
+        let alt_qpproj = default_dir.join("other.qpproj");
+        fs::write(&alt_qpproj, br#"{"version":"0.7.0","images":[]}"#).unwrap();
+        fs::write(&def_qpproj, br#"{"version":"0.7.0","images":[]}"#).unwrap();
+
+        let slide_file = base.join("sample.ome.tif");
+        fs::write(&slide_file, b"fake").unwrap();
+
+        // Dropping a folder with a custom-named .qpproj resolves to that .qpproj
+        assert_eq!(project::find_qpproj_in_dir(&custom_dir), Some(custom_qpproj.clone()));
+        assert_eq!(project::select_dropped_path(&[custom_dir.clone()]), Some(custom_qpproj.clone()));
+        let loaded = project::open_project_or_slide(&custom_dir).unwrap();
+        assert_eq!(PathBuf::from(&loaded.path), custom_qpproj);
+
+        // project.qpproj takes precedence over other .qpproj files in the same folder
+        assert_eq!(project::find_qpproj_in_dir(&default_dir), Some(def_qpproj.clone()));
+
+        // Direct .qpproj takes precedence over a slide file when multiple items are dropped
+        assert_eq!(
+            project::select_dropped_path(&[slide_file.clone(), custom_qpproj.clone()]),
+            Some(custom_qpproj.clone())
+        );
+        // Standalone slide selected when only slide dropped
+        assert_eq!(project::select_dropped_path(&[slide_file.clone()]), Some(slide_file));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn thumbnail_fast_path_and_f16_resized_overview() {
+        let base = std::env::temp_dir().join(format!("qupath_step_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let proj_dir = base.join("proj");
+        let data_dir = base.join("appdata");
+        fs::create_dir_all(proj_dir.join("data/1")).unwrap();
+        fs::create_dir_all(&data_dir).unwrap();
+
+        let tiff_path = proj_dir.join("slide.ome.tif");
+        write_synthetic_10ch_f32_bigtiff(&tiff_path);
+
+        // Place a QuPath-style pre-rendered thumbnail.jpg in data/1/
+        let fake_jpg = b"\xff\xd8\xff\xe0FAKE_JPEG_THUMBNAIL\xff\xd9";
+        fs::write(proj_dir.join("data/1/thumbnail.jpg"), fake_jpg).unwrap();
+
+        let qpproj = json!({
+            "version": "0.7.0",
+            "images": [{
+                "entryID": 1,
+                "imageName": "slide.ome.tif",
+                "serverBuilder": {
+                    "builderType": "uri",
+                    "uri": "slide.ome.tif"
+                }
+            }]
+        });
+        let qpproj_path = proj_dir.join("CustomName.qpproj");
+        fs::write(&qpproj_path, serde_json::to_vec_pretty(&qpproj).unwrap()).unwrap();
+
+        let (port, state, server_thread) =
+            start_headless_server(0, data_dir.clone(), None, Some(&proj_dir)).unwrap();
+        let origin = format!("http://127.0.0.1:{port}");
+        let auth_hdr = [
+            ("Origin", origin.as_str()),
+            ("Sec-Fetch-Site", "same-origin"),
+            ("X-QuPath-Token", state.token.as_str()),
+        ];
+
+        // 1. Thumbnail endpoint serves data/1/thumbnail.jpg directly without opening the slide
+        let r_thumb = http_call(port, "GET", "/api/slide/0/thumbnail.png", &auth_hdr, &[]);
+        assert_eq!(r_thumb.status, 200);
+        assert_eq!(r_thumb.body, fake_jpg);
+
+        // 2. Resized + F16 overview-raw returns WIRE_FLOAT16 (4) with capped max_dim
+        let r_ov = http_call(
+            port,
+            "GET",
+            "/api/slide/0/overview-raw?z=0&t=0&channels=0,1,2,3&max_dim=64&f16=1",
+            &auth_hdr,
+            &[],
+        );
+        assert_eq!(r_ov.status, 200);
+        assert!(r_ov.body.len() >= 16);
+        let w = u32::from_le_bytes(r_ov.body[0..4].try_into().unwrap());
+        let h = u32::from_le_bytes(r_ov.body[4..8].try_into().unwrap());
+        let nc = u32::from_le_bytes(r_ov.body[8..12].try_into().unwrap());
+        let ptype = u32::from_le_bytes(r_ov.body[12..16].try_into().unwrap());
+        assert_eq!(w.max(h), 64);
+        assert_eq!(nc, 4);
+        assert_eq!(ptype, api::WIRE_FLOAT16);
+        assert_eq!(r_ov.body.len(), 16 + (w as usize) * (h as usize) * 4 * 2);
+
+        request_shutdown(&state);
+        let _ = server_thread.join();
+        let _ = fs::remove_dir_all(&base);
+    }
 }

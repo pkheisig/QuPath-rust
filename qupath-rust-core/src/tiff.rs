@@ -68,7 +68,7 @@ pub const PIXEL_FLOAT64: u32 = 7;
 pub const PIXEL_FLOAT16: u32 = 9;
 
 #[inline(always)]
-pub(crate) fn f32_to_f16_bits(v: f32) -> u16 {
+pub fn f32_to_f16_bits(v: f32) -> u16 {
     let bits = v.to_bits();
     let sign = ((bits >> 16) & 0x8000) as u16;
     let exp = ((bits >> 23) & 0xFF) as i32;
@@ -235,7 +235,7 @@ unsafe fn unpack_f16_to_f32_neon(src: &[u16], dst: &mut [f32]) {
     }
 }
 
-pub(crate) fn pack_f32_to_f16_slice(src: &[f32], dst: &mut [u16]) {
+pub fn pack_f32_to_f16_slice(src: &[f32], dst: &mut [u16]) {
     #[cfg(target_arch = "x86_64")]
     if has_avx2_f16c() {
         unsafe { pack_f32_to_f16_avx2_f16c(src, dst) };

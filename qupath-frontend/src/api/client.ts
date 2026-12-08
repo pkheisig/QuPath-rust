@@ -132,8 +132,14 @@ export const api = {
   histograms: (idx: number, z: number, t: number, signal?: AbortSignal) =>
     getJson<Histograms>(`${slide(idx)}/histograms?${qs({ z, t })}`, signal),
 
-  overviewUrl: (idx: number, z: number, t: number, channels: number[]) =>
-    `${slide(idx)}/overview-raw?${qs({ z, t, channels: channels.join(',') })}`,
+  overviewUrl: (idx: number, z: number, t: number, channels: number[], opts?: { maxDim?: number; f16?: boolean }) =>
+    `${slide(idx)}/overview-raw?${qs({
+      z,
+      t,
+      channels: channels.join(','),
+      max_dim: opts?.maxDim,
+      f16: opts?.f16 ? 1 : undefined,
+    })}`,
   tileUrl: (idx: number, level: number, tx: number, ty: number, z: number, t: number, channels: number[]) =>
     `${slide(idx)}/tile-raw?${qs({ level, tx, ty, z, t, channels: channels.join(',') })}`,
   /** Many tiles over one streamed response, in the given (priority) order. */

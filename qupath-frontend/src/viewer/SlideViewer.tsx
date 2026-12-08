@@ -45,6 +45,7 @@ export function SlideViewer() {
   const [camTick, setCamTick] = useState(0);
   const [pending, setPending] = useState(0);
 
+  const projectPath = useStore((s) => s.project?.path ?? '');
   const info = useStore((s) => s.info);
   const slideIndex = useStore((s) => s.slideIndex);
   const z = useStore((s) => s.z);
@@ -142,8 +143,8 @@ export function SlideViewer() {
           const cur = getState();
           if (!cur.info) return;
           const chans = channelList(cur.info);
-          const key = `${cur.info.index}:${cur.z}:${cur.t}`;
-          fetchBinary(api.overviewUrl(cur.info.index, cur.z, cur.t, chans))
+          const key = `${cur.project?.path ?? ''}:${cur.info.index}:${cur.z}:${cur.t}`;
+          fetchBinary(api.overviewUrl(cur.info.index, cur.z, cur.t, chans, { maxDim: 1600, f16: true }))
             .then(({ buffer }) => glCanvas.current?.setOverview(decodeRaw(buffer), key))
             .catch(() => {});
         },
@@ -158,9 +159,11 @@ export function SlideViewer() {
       vp.current = { width: r.width, height: r.height };
       glCanvas.current?.resize(r.width, r.height);
       overlay.current?.resize(r.width, r.height);
-      const i = getState().info;
-      if (i && (first || fittedFor.current !== `${i.index}`)) {
-        fittedFor.current = `${i.index}`;
+      const cur = getState();
+      const i = cur.info;
+      const fitKey = i ? `${cur.project?.path ?? ''}:${i.id}:${i.index}` : '';
+      if (i && (first || fittedFor.current !== fitKey)) {
+        fittedFor.current = fitKey;
         applyCamera(fitCamera(i.width, i.height, vp.current));
       } else {
         applyCamera(cam.current);
@@ -183,11 +186,12 @@ export function SlideViewer() {
   useEffect(() => {
     const gl = glCanvas.current;
     if (!info) {
+      fittedFor.current = '';
       gl?.setSource(null);
       return;
     }
     const chans = channelList(info);
-    const key = `${info.index}:${z}:${t}`;
+    const key = `${projectPath}:${info.index}:${z}:${t}`;
     gl?.setSource({
       key,
       geometry: {
@@ -217,19 +221,28 @@ export function SlideViewer() {
           grayscale: p.display.grayscale,
         }),
     });
-    if (fittedFor.current !== `${info.index}` && vp.current.width > 1) {
-      fittedFor.current = `${info.index}`;
+    const fitKey = `${projectPath}:${info.id}:${info.index}`;
+    if (fittedFor.current !== fitKey && vp.current.width > 1) {
+      fittedFor.current = fitKey;
       annBucket.current = 1;
       applyCamera(fitCamera(info.width, info.height, vp.current));
     }
+    // Let the fast ~1 MB viewport-rgba request paint immediately (~4-12 ms) and defer the
+    // multi-channel GPU overview upload briefly so rapid file stepping never wastes bandwidth
+    // or blocks the 6-socket HTTP/1.1 pool on intermediate slides.
     const ctrl = new AbortController();
-    fetchBinary(api.overviewUrl(info.index, z, t, chans), ctrl.signal)
-      .then(({ buffer }) => glCanvas.current?.setOverview(decodeRaw(buffer), key))
-      .catch((e: unknown) => {
-        if (!ctrl.signal.aborted) reportError(e);
-      });
-    return () => ctrl.abort();
-  }, [info, z, t, applyCamera]);
+    const timer = window.setTimeout(() => {
+      fetchBinary(api.overviewUrl(info.index, z, t, chans, { maxDim: 1600, f16: true }), ctrl.signal)
+        .then(({ buffer }) => glCanvas.current?.setOverview(decodeRaw(buffer), key))
+        .catch((e: unknown) => {
+          if (!ctrl.signal.aborted) reportError(e);
+        });
+    }, 180);
+    return () => {
+      window.clearTimeout(timer);
+      ctrl.abort();
+    };
+  }, [projectPath, info, z, t, applyCamera]);
 
   // Display uniforms — GPU only, no network, no re-upload.
   useEffect(() => {
@@ -237,8 +250,12 @@ export function SlideViewer() {
   }, [channels, gamma, invert, grayscale]);
 
   useEffect(() => {
-    if (!info) return;
+    if (!info) {
+      overlay.current?.clear();
+      return;
+    }
     overlay.current?.setOptions({
+      projectKey: projectPath,
       slideIndex: info.index,
       imageWidth: info.width,
       imageHeight: info.height,
@@ -250,7 +267,7 @@ export function SlideViewer() {
       fillAlpha,
       hiddenClasses,
     });
-  }, [info, z, t, overlays, fillAlpha, hiddenClasses]);
+  }, [projectPath, info, z, t, overlays, fillAlpha, hiddenClasses]);
 
   useEffect(() => {
     if (classifyResult) overlay.current?.refreshObjects();
