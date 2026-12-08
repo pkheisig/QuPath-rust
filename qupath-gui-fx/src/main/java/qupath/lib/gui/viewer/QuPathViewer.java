@@ -1620,7 +1620,7 @@ public class QuPathViewer implements TileListener<BufferedImage>, PathObjectHier
 			return;
 
 		// Drop overlay cache references completely when clearing the viewer;
-		// for slide-to-slide switches, HierarchyOverlay's bounded 2-entry LRU manages eviction cleanly.
+		// for slide-to-slide switches, HierarchyOverlay's bounded heap-scaled LRU manages eviction cleanly.
 		if (imageDataNew == null) {
 			hierarchyOverlay.resetImageData();
 		}
@@ -2235,9 +2235,7 @@ public class QuPathViewer implements TileListener<BufferedImage>, PathObjectHier
 			requiresTiling = !thumbnailIsFullImage && lowResolutionDownsample > Math.max(downsampleFactor.get(), 1);
 			if (requiresTiling) {
 				imgThumbnail = regionStore.getCachedThumbnail(server, getZPosition(), getTPosition());
-				boolean skipSyncRawThumb = server instanceof qupath.lib.rust.RustTiffImageServer rustServer
-						&& (!server.isRGB()
-								|| (!rustServer.hasCachedOverview(getZPosition(), getTPosition()) && Platform.isFxApplicationThread()));
+				boolean skipSyncRawThumb = server instanceof qupath.lib.rust.RustTiffImageServer;
 				if (imgThumbnail == null && !skipSyncRawThumb) {
 					imgThumbnail = regionStore.getThumbnail(server, getZPosition(), getTPosition(), true);
 				}
@@ -2280,7 +2278,7 @@ public class QuPathViewer implements TileListener<BufferedImage>, PathObjectHier
 			// the image as we go along (tile by tile), but we can apply a single transform afterwards.
 			// *However* this shouldn't be applied if the region we are viewing extends beyond the image boundary, as it means we would be color-transforming the background color.
 			// For a non-RGB image, or if the viewed region is over the image boundary, the transform should be applied in advance to the thumbnail, and then tile-by-tile during painting.
-			if (server.isRGB() && !overBoundary) {
+			if (server.isRGB() && !overBoundary && (imgThumbnail != null || imgThumbnailRGB == null)) {
 				regionStore.paintRegion(server, gBuffered, shapeToUpdate, getZPosition(), getTPosition(), downsample, imgThumbnail, null, null);
 				gBuffered.dispose();
 				if (imageDisplay != null)
@@ -2288,7 +2286,7 @@ public class QuPathViewer implements TileListener<BufferedImage>, PathObjectHier
 //					 More benchmarking required... but reusing imgBuffer was killing performance for RGB transform on Java 8 (JavaFX)... possibly
 					imgBuffer = getRenderer().applyTransforms(imgBuffer, null);
 			} else {
-				if (imgThumbnail == null && imgThumbnailRGB != null && !server.isRGB()) {
+				if (imgThumbnail == null && imgThumbnailRGB != null) {
 					paintThumbnail(gBuffered, imgThumbnailRGB, serverWidth, serverHeight, this);
 				}
 				regionStore.paintRegion(server, gBuffered, shapeToUpdate, getZPosition(), getTPosition(), downsample, imgThumbnail, null, getRenderer());

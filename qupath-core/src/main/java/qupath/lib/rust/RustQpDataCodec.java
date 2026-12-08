@@ -62,6 +62,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
@@ -72,6 +73,8 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -100,7 +103,7 @@ public final class RustQpDataCodec {
     private static final ExecutorService RTREE_WARM_POOL = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "qupath-qprust-rtree-warm");
         t.setDaemon(true);
-        t.setPriority(Thread.MIN_PRIORITY);
+        t.setPriority(Thread.NORM_PRIORITY);
         return t;
     });
 
@@ -191,7 +194,8 @@ public final class RustQpDataCodec {
         List<Map<String, String>> metadatas;
     }
 
-    private static final java.util.Set<Path> WRITING_IN_FLIGHT = java.util.concurrent.ConcurrentHashMap.newKeySet();
+    private static final java.util.Set<Path> WRITING_IN_FLIGHT = ConcurrentHashMap.newKeySet();
+    private static final Map<Path, CompletableFuture<Boolean>> TRANSCODING_IN_FLIGHT = new ConcurrentHashMap<>();
 
     private RustQpDataCodec() {}
 
@@ -253,6 +257,17 @@ public final class RustQpDataCodec {
         return (p != null && !p.isEmpty()) ? Path.of(p) : null;
     }
 
+    /**
+     * Fast check whether a valid local NVMe {@code .qprust} sidecar already exists for a {@code .qpdata} file
+     * using pre-fetched file attributes (zero extra SMB {@code stat()} calls).
+     */
+    public static boolean hasLocalSidecar(Path qpdataPath, long srcSize, long srcMtime) {
+        if (!RustCore.isAvailable() || qpdataPath == null || srcSize < 0L)
+            return false;
+        Path local = localCacheSidecarPath(qpdataPath, srcSize, srcMtime);
+        return local != null && Files.isRegularFile(local);
+    }
+
     private static Path resolveSidecarForRead(Path qpdataPath, long srcSize, long srcMtime) {
         // NEVER stat or mmap sibling .qprust files on SMB/network shares unless explicitly enabled
         if (!SIBLING_SIDECAR) {
@@ -278,20 +293,37 @@ public final class RustQpDataCodec {
     /**
      * Try loading an {@link ImageData} from an existing {@code .qprust} sidecar; on cache miss, attempt
      * direct parallel Rust transcoding ({@code .qpdata -> .qprust}) before falling back to Java {@code ObjectInputStream}.
+     * Performs only a single {@link Files#readAttributes} {@code stat()} call on {@code qpdataPath}.
      */
     public static <T> ImageData<T> tryTranscodeAndReadSidecar(
             Path qpdataPath, ImageServer<T> server, ServerBuilder<T> builder) {
-        ImageData<T> warm = tryReadSidecar(qpdataPath, server, builder);
+        if (!RustCore.isAvailable() || qpdataPath == null) {
+            return null;
+        }
+        long srcSize;
+        long srcMtime;
+        try {
+            BasicFileAttributes attrs = Files.readAttributes(qpdataPath, BasicFileAttributes.class);
+            if (!attrs.isRegularFile()) {
+                return null;
+            }
+            srcSize = attrs.size();
+            srcMtime = attrs.lastModifiedTime().toMillis();
+        } catch (IOException e) {
+            return null;
+        }
+
+        ImageData<T> warm = tryReadSidecarWithAttrs(qpdataPath, srcSize, srcMtime, server, builder);
         if (warm != null) {
             return warm;
         }
-        if (!DIRECT_TRANSCODE_ENABLED || !RustQpDataBridge.isTranscodeAvailable() || qpdataPath == null) {
+        if (!DIRECT_TRANSCODE_ENABLED || !RustQpDataBridge.isTranscodeAvailable()) {
             return null;
         }
-        if (!transcodeIfMissing(qpdataPath)) {
+        if (!transcodeIfMissing(qpdataPath, srcSize, srcMtime)) {
             return null;
         }
-        return tryReadSidecar(qpdataPath, server, builder);
+        return tryReadSidecarWithAttrs(qpdataPath, srcSize, srcMtime, server, builder);
     }
 
     /**
@@ -303,14 +335,15 @@ public final class RustQpDataCodec {
             return null;
         }
         try {
-            if (!Files.isRegularFile(qpdataPath)) {
+            BasicFileAttributes attrs = Files.readAttributes(qpdataPath, BasicFileAttributes.class);
+            if (!attrs.isRegularFile()) {
                 return null;
             }
-            long srcSize = Files.size(qpdataPath);
-            long srcMtime = Files.getLastModifiedTime(qpdataPath).toMillis();
+            long srcSize = attrs.size();
+            long srcMtime = attrs.lastModifiedTime().toMillis();
             Path sidecar = resolveSidecarForRead(qpdataPath, srcSize, srcMtime);
             if (sidecar == null && DIRECT_TRANSCODE_ENABLED && RustQpDataBridge.isTranscodeAvailable()) {
-                if (transcodeIfMissing(qpdataPath)) {
+                if (transcodeIfMissing(qpdataPath, srcSize, srcMtime)) {
                     sidecar = resolveSidecarForRead(qpdataPath, srcSize, srcMtime);
                 }
             }
@@ -340,23 +373,74 @@ public final class RustQpDataCodec {
         }
     }
 
-    private static boolean transcodeIfMissing(Path qpdataPath) {
-        Path norm = qpdataPath.toAbsolutePath().normalize();
-        if (!WRITING_IN_FLIGHT.add(norm)) {
+    /**
+     * Transcode a {@code .qpdata} file into a local NVMe {@code .qprust} sidecar purely in native Rust
+     * (never invoking Java {@code ObjectInputStream}). Returns {@code true} iff a valid sidecar now exists.
+     */
+    public static boolean transcodeIfMissing(Path qpdataPath) {
+        if (!DIRECT_TRANSCODE_ENABLED || !RustCore.isAvailable()
+                || !RustQpDataBridge.isTranscodeAvailable() || qpdataPath == null) {
             return false;
         }
         try {
-            if (!Files.isRegularFile(qpdataPath)) {
+            BasicFileAttributes attrs = Files.readAttributes(qpdataPath, BasicFileAttributes.class);
+            if (!attrs.isRegularFile()) {
                 return false;
             }
-            long srcSize = Files.size(qpdataPath);
-            long srcMtime = Files.getLastModifiedTime(qpdataPath).toMillis();
-            Path existing = resolveSidecarForRead(qpdataPath, srcSize, srcMtime);
-            if (existing != null) {
+            return transcodeIfMissing(qpdataPath, attrs.size(), attrs.lastModifiedTime().toMillis());
+        } catch (IOException e) {
+            return false;
+        }
+    }
+
+    /**
+     * Transcode a {@code .qpdata} file into a local NVMe {@code .qprust} sidecar purely in native Rust
+     * using pre-fetched {@code (srcSize, srcMtime)} attributes (zero extra SMB {@code stat()} calls).
+     * If another thread is already transcoding the same file, joins that in-flight transcode cleanly.
+     */
+    public static boolean transcodeIfMissing(Path qpdataPath, long srcSize, long srcMtime) {
+        if (!DIRECT_TRANSCODE_ENABLED || !RustCore.isAvailable()
+                || !RustQpDataBridge.isTranscodeAvailable() || qpdataPath == null || srcSize < 0L) {
+            return false;
+        }
+        if (resolveSidecarForRead(qpdataPath, srcSize, srcMtime) != null) {
+            return true;
+        }
+        Path norm = qpdataPath.toAbsolutePath().normalize();
+        CompletableFuture<Boolean> existingFlight = TRANSCODING_IN_FLIGHT.get(norm);
+        if (existingFlight != null) {
+            try {
+                if (Boolean.TRUE.equals(existingFlight.get())) {
+                    return resolveSidecarForRead(qpdataPath, srcSize, srcMtime) != null;
+                }
+            } catch (Exception ignored) {}
+            return false;
+        }
+
+        CompletableFuture<Boolean> myFuture = new CompletableFuture<>();
+        CompletableFuture<Boolean> raced = TRANSCODING_IN_FLIGHT.putIfAbsent(norm, myFuture);
+        if (raced != null) {
+            try {
+                if (Boolean.TRUE.equals(raced.get())) {
+                    return resolveSidecarForRead(qpdataPath, srcSize, srcMtime) != null;
+                }
+            } catch (Exception ignored) {}
+            return false;
+        }
+
+        if (!WRITING_IN_FLIGHT.add(norm)) {
+            myFuture.complete(false);
+            TRANSCODING_IN_FLIGHT.remove(norm, myFuture);
+            return false;
+        }
+        try {
+            if (resolveSidecarForRead(qpdataPath, srcSize, srcMtime) != null) {
+                myFuture.complete(true);
                 return true;
             }
             Path dstSidecar = resolveSidecarForWrite(qpdataPath, srcSize, srcMtime);
             if (dstSidecar == null) {
+                myFuture.complete(false);
                 return false;
             }
             if (dstSidecar.getParent() != null) {
@@ -371,16 +455,20 @@ public final class RustQpDataCodec {
                         String.format("%.1f", srcSize / (1024.0 * 1024.0)),
                         dstSidecar.getFileName(),
                         String.format("%.1f", ms));
+                myFuture.complete(true);
                 return true;
             }
             logger.debug("Rust transcoder declined {} (rc={}), falling back to Java ObjectInputStream",
                     qpdataPath.getFileName(), rc);
+            myFuture.complete(false);
             return false;
         } catch (Throwable t) {
             logger.debug("Rust transcoder exception for {}: {}", qpdataPath, t.toString());
+            myFuture.complete(false);
             return false;
         } finally {
             WRITING_IN_FLIGHT.remove(norm);
+            TRANSCODING_IN_FLIGHT.remove(norm, myFuture);
         }
     }
 
@@ -391,14 +479,25 @@ public final class RustQpDataCodec {
     public static <T> ImageData<T> tryReadSidecar(Path qpdataPath, ImageServer<T> server, ServerBuilder<T> builder) {
         if (!RustCore.isAvailable() || qpdataPath == null)
             return null;
+        try {
+            BasicFileAttributes attrs = Files.readAttributes(qpdataPath, BasicFileAttributes.class);
+            if (!attrs.isRegularFile())
+                return null;
+            return tryReadSidecarWithAttrs(
+                    qpdataPath, attrs.size(), attrs.lastModifiedTime().toMillis(), server, builder);
+        } catch (IOException e) {
+            return null;
+        }
+    }
+
+    private static <T> ImageData<T> tryReadSidecarWithAttrs(
+            Path qpdataPath, long srcSize, long srcMtime, ImageServer<T> server, ServerBuilder<T> builder) {
+        if (!RustCore.isAvailable() || qpdataPath == null || srcSize < 0L)
+            return null;
 
         long t0 = System.nanoTime();
         Path sidecar = null;
         try {
-            if (!Files.isRegularFile(qpdataPath))
-                return null;
-            long srcSize = Files.size(qpdataPath);
-            long srcMtime = Files.getLastModifiedTime(qpdataPath).toMillis();
             sidecar = resolveSidecarForRead(qpdataPath, srcSize, srcMtime);
             if (sidecar == null)
                 return null;
@@ -1044,8 +1143,9 @@ public final class RustQpDataCodec {
 
             // Warm the local NVMe sidecar cache for the newly written .qpdata by patching (srcSize, srcMtime) in place!
             try {
-                long newSize = Files.size(qpdataPath);
-                long newMtime = Files.getLastModifiedTime(qpdataPath).toMillis();
+                BasicFileAttributes newAttrs = Files.readAttributes(qpdataPath, BasicFileAttributes.class);
+                long newSize = newAttrs.size();
+                long newMtime = newAttrs.lastModifiedTime().toMillis();
                 Path sidecar = resolveSidecarForWrite(qpdataPath, newSize, newMtime);
                 if (sidecar != null) {
                     if (sidecar.getParent() != null) {
@@ -1168,15 +1268,22 @@ public final class RustQpDataCodec {
     public static boolean writeSidecarSync(Path qpdataPath, ImageData<?> imageData) {
         if (!RustCore.isAvailable() || qpdataPath == null || imageData == null)
             return false;
-        if (!Files.isRegularFile(qpdataPath))
+        long srcSize;
+        long srcMtime;
+        try {
+            BasicFileAttributes attrs = Files.readAttributes(qpdataPath, BasicFileAttributes.class);
+            if (!attrs.isRegularFile())
+                return false;
+            srcSize = attrs.size();
+            srcMtime = attrs.lastModifiedTime().toMillis();
+        } catch (IOException e) {
             return false;
+        }
         Path norm = qpdataPath.toAbsolutePath().normalize();
         if (!WRITING_IN_FLIGHT.add(norm))
             return false;
 
         try {
-            long srcSize = Files.size(qpdataPath);
-            long srcMtime = Files.getLastModifiedTime(qpdataPath).toMillis();
             Path sidecar = resolveSidecarForWrite(qpdataPath, srcSize, srcMtime);
             if (sidecar == null)
                 return false;

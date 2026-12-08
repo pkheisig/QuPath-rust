@@ -25,6 +25,7 @@
 
 package qupath.lib.gui.viewer.overlays;
 
+import javafx.application.Platform;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import qupath.lib.awt.common.AwtTools;
@@ -112,7 +113,9 @@ public class HierarchyOverlay extends AbstractOverlay {
 	private final transient DetectionComparator comparator = new DetectionComparator();
 
 	private static final int MAX_LAZY_VECTOR_DETECTIONS = 25_000;
-	private static final int MAX_OVERLAY_SERVER_CACHE_SIZE = 2;
+	private static final long MAX_HEAP_MB = Runtime.getRuntime().maxMemory() / (1024L * 1024L);
+	private static final int MAX_OVERLAY_SERVER_CACHE_SIZE =
+			MAX_HEAP_MB >= 16L * 1024L ? 24 : (MAX_HEAP_MB >= 6L * 1024L ? 8 : 4);
 
 	private long lastPaintedHierarchyEventCount = -1L;
 
@@ -126,11 +129,11 @@ public class HierarchyOverlay extends AbstractOverlay {
 		}
 	}
 
-	// Bounded LRU (max 2 entries) with strong server references so tiles in regionStore are never
+	// Bounded heap-scaled LRU with strong server references so tiles in regionStore are never
 	// orphaned by premature GC; evicted entries explicitly clear their regionStore tiles, and
 	// resetImageData() clears everything to prevent strong leaks.
 	private final LinkedHashMap<ImageData<BufferedImage>, CachedOverlayEntry> overlayServerCache =
-			new LinkedHashMap<>(4, 0.75f, true);
+			new LinkedHashMap<>(Math.min(32, MAX_OVERLAY_SERVER_CACHE_SIZE + 2), 0.75f, true);
 
 	/**
 	 * Constructor. Note that a {@link HierarchyOverlay} cannot adapt very efficient to changes in {@link ImageData}, and therefore 
@@ -372,9 +375,11 @@ public class HierarchyOverlay extends AbstractOverlay {
 					}
 				}
 			} else {
-				// If the image hasn't been updated, then we are viewing the stationary image - we want to wait for a full repaint then to avoid flickering;
-				// On the other hand, if a large image has been updated then we may be browsing quickly - better to repaint quickly while tiles may still be loading
-				if (paintCompletely) {
+				// Never block the interactive JavaFX thread for up to 5 seconds rasterizing uncached
+				// lazy Rust overlay tiles on slide switches; paintRegion() paints cached tiles immediately
+				// and streams missing tiles asynchronously via tileAvailable(). Off-FX exports and
+				// RenderedImageServer still paint synchronously via paintRegionCompletely().
+				if (paintCompletely && !(useLazyRustOverlay && Platform.isFxApplicationThread())) {
 					regionStore.paintRegionCompletely(overlayServer, g2d, shapeRegion, z, t, downsampleFactor, null, null, 5000);
 				}
 				else {

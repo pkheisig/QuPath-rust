@@ -31,6 +31,7 @@ import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
@@ -60,14 +61,13 @@ public final class RustSlideCache {
     private static final boolean ENABLED = !"false".equalsIgnoreCase(System.getProperty("qupath.rust.slideCache", "true"));
     private static final long MAX_HEAP_MB = Runtime.getRuntime().maxMemory() / (1024L * 1024L);
     private static final int MAX_ENTRIES = computeMaxEntries();
-    private static final int MAX_HEAVY_ENTRIES = 2;
+    private static final int MAX_HEAVY_ENTRIES = computeMaxHeavyEntries();
     private static final int MAX_RGB_THUMBS = MAX_HEAP_MB <= 4200L ? 24 : 64;
     private static final int MAX_PROJECT_PRELOAD = Integer.getInteger(
             "qupath.rust.maxProjectPreload",
             MAX_HEAP_MB <= 4200L ? 8 : (MAX_HEAP_MB <= 8400L ? 24 : 64));
-    private static final int MAX_COLD_OVERVIEW_PRELOAD = Integer.getInteger(
-            "qupath.rust.maxColdOverviewPreload", 10);
-    private static final long USER_IDLE_YIELD_MS = 1500L;
+    private static final long USER_IDLE_YIELD_MS = 2000L;
+    private static final long LOW_RAM_TRANSCODE_MAX_BYTES = 512L * 1024L * 1024L;
     public static final long MAX_OVERVIEW_PIXELS = 16_000_000L;
 
     private static int computeMaxEntries() {
@@ -81,6 +81,27 @@ public final class RustSlideCache {
             return 6;
         }
         return (int) Math.max(12, Math.min(64, MAX_HEAP_MB / 256L));
+    }
+
+    private static int computeMaxHeavyEntries() {
+        if (MAX_HEAP_MB >= 24L * 1024L) {
+            return 16;
+        }
+        if (MAX_HEAP_MB >= 12L * 1024L) {
+            return 8;
+        }
+        if (MAX_HEAP_MB >= 6L * 1024L) {
+            return 4;
+        }
+        return 2;
+    }
+
+    private static boolean shouldBackgroundTranscode(long fileSizeBytes) {
+        if (fileSizeBytes < 0L)
+            return false;
+        if (MAX_HEAP_MB >= 6L * 1024L)
+            return true;
+        return fileSizeBytes <= LOW_RAM_TRANSCODE_MAX_BYTES;
     }
 
     private static final AtomicInteger THREAD_ID = new AtomicInteger(1);
@@ -105,6 +126,11 @@ public final class RustSlideCache {
 
     private static volatile long lastUserInteractionNanos = 0L;
     private static final AtomicLong PROJECT_EPOCH = new AtomicLong(0L);
+    private static final AtomicInteger FOREGROUND_ACTIVE_LOADS = new AtomicInteger(0);
+    private static final AtomicInteger PREFETCH_ACTIVE = new AtomicInteger(0);
+    private static final AtomicLong PREFETCH_GEN = new AtomicLong(0L);
+    private static final Object FOREGROUND_IDLE_LOCK = new Object();
+    private static final Set<String> WARMED_COLD_OVERVIEWS = ConcurrentHashMap.newKeySet();
 
     private static final class CachedSlide {
         final ImageData<BufferedImage> imageData;
@@ -148,6 +174,51 @@ public final class RustSlideCache {
      */
     public static void noteUserInteraction() {
         lastUserInteractionNanos = System.nanoTime();
+    }
+
+    /**
+     * Mark that a foreground slide open is actively using SMB/disk bandwidth.
+     * All background preloading and neighbor prefetching pauses immediately until balanced by {@link #endForegroundLoad()}.
+     */
+    public static void beginForegroundLoad() {
+        FOREGROUND_ACTIVE_LOADS.incrementAndGet();
+        noteUserInteraction();
+    }
+
+    /**
+     * Mark completion of a foreground slide open and wake paused background workers once all foreground loads finish.
+     */
+    public static void endForegroundLoad() {
+        int remaining = FOREGROUND_ACTIVE_LOADS.updateAndGet(v -> Math.max(0, v - 1));
+        if (remaining == 0) {
+            synchronized (FOREGROUND_IDLE_LOCK) {
+                FOREGROUND_IDLE_LOCK.notifyAll();
+            }
+        }
+    }
+
+    /**
+     * Returns {@code true} while any foreground slide open is actively executing.
+     */
+    public static boolean isForegroundLoadActive() {
+        return FOREGROUND_ACTIVE_LOADS.get() > 0;
+    }
+
+    /**
+     * Synchronously warm the Rust R*-tree spatial index for a lazy-backed {@link ImageData} off the FX thread,
+     * preventing priority inversion when {@code qupath_store_has_any()} runs on the JavaFX Application Thread.
+     */
+    public static void warmLazyRtree(ImageData<?> data) {
+        if (!RustCore.isAvailable() || data == null)
+            return;
+        var hierarchy = data.getHierarchy();
+        if (hierarchy == null)
+            return;
+        var lazy = hierarchy.getLazyRustBacking();
+        if (lazy != null && !lazy.isMaterialized()) {
+            RustCore.storeWarmRtree(lazy.getStoreHandle());
+            java.lang.ref.Reference.reachabilityFence(lazy);
+        }
     }
 
     /**
@@ -197,9 +268,7 @@ public final class RustSlideCache {
         Path ep = entry.getEntryPath();
         if (ep == null)
             return false;
-        Path qp = ep.resolve("data.qpdata");
-        Path local = RustQpDataCodec.localCacheSidecarPath(qp, stamp[1], stamp[0]);
-        return local != null && Files.isRegularFile(local);
+        return RustQpDataCodec.hasLocalSidecar(ep.resolve("data.qpdata"), stamp[1], stamp[0]);
     }
 
     private static CachedSlide getFromLru(String key) {
@@ -368,10 +437,15 @@ public final class RustSlideCache {
      */
     public static void preloadProject(Project<BufferedImage> project) {
         final long myEpoch = PROJECT_EPOCH.incrementAndGet();
+        PREFETCH_GEN.incrementAndGet();
         synchronized (LRU) {
             LRU.clear();
         }
         IN_FLIGHT.clear();
+        WARMED_COLD_OVERVIEWS.clear();
+        synchronized (FOREGROUND_IDLE_LOCK) {
+            FOREGROUND_IDLE_LOCK.notifyAll();
+        }
         if (!ENABLED || !RustCore.isAvailable() || project == null)
             return;
 
@@ -391,23 +465,18 @@ public final class RustSlideCache {
 
     private static void runProjectPreloadLoop(List<ProjectImageEntry<BufferedImage>> entries, long myEpoch) {
         int warmLoaded = 0;
-        int coldOverviewWarmed = 0;
         int warmLimit = Math.min(MAX_PROJECT_PRELOAD, MAX_ENTRIES);
-        logger.debug("Starting background project preload scan for {} slides (warmCap={}, coldOverviewCap={})",
-                entries.size(), warmLimit, MAX_COLD_OVERVIEW_PRELOAD);
+        logger.debug("Starting background project preload scan for {} slides (warmCap={})",
+                entries.size(), warmLimit);
 
         for (ProjectImageEntry<BufferedImage> entry : entries) {
-            if (PROJECT_EPOCH.get() != myEpoch)
-                return;
-            if (warmLoaded >= warmLimit && coldOverviewWarmed >= MAX_COLD_OVERVIEW_PRELOAD)
-                return;
             if (!waitUntilUserIdle(myEpoch))
                 return;
 
             try {
                 String key = entryKey(entry);
                 long[] stamp = fileStamp(entry);
-                if (PROJECT_EPOCH.get() != myEpoch)
+                if (!waitUntilUserIdle(myEpoch))
                     return;
 
                 CachedSlide existing = getFromLru(key);
@@ -421,12 +490,29 @@ public final class RustSlideCache {
                         if (loadActiveSlide(entry, key, stamp, myEpoch, null, null)) {
                             warmLoaded++;
                         }
+                    } else if (!WARMED_COLD_OVERVIEWS.contains(key)) {
+                        if (warmColdTiffOverviewOnly(entry, key, null, null)) {
+                            WARMED_COLD_OVERVIEWS.add(key);
+                        }
                     }
                 } else {
-                    // Cold slide (no local .qprust sidecar): NEVER call entry.readImageData() in background!
-                    if (coldOverviewWarmed < MAX_COLD_OVERVIEW_PRELOAD) {
-                        if (warmColdTiffOverviewOnly(entry, null, null)) {
-                            coldOverviewWarmed++;
+                    // Cold slide: first warm lightweight TIFF overview into local NVMe .qpov (if not yet warmed)
+                    if (!WARMED_COLD_OVERVIEWS.contains(key)) {
+                        if (warmColdTiffOverviewOnly(entry, key, null, null)) {
+                            WARMED_COLD_OVERVIEWS.add(key);
+                        }
+                    }
+                    if (!waitUntilUserIdle(myEpoch))
+                        return;
+                    // Pure native Rust transcode (< 5 MB Java heap, NEVER Java ObjectInputStream fallback)
+                    if (stamp[1] >= 0L && shouldBackgroundTranscode(stamp[1])) {
+                        Path ep = entry.getEntryPath();
+                        if (ep != null && RustQpDataCodec.transcodeIfMissing(ep.resolve("data.qpdata"), stamp[1], stamp[0])) {
+                            if (!waitUntilUserIdle(myEpoch))
+                                return;
+                            if (warmLoaded < warmLimit && loadActiveSlide(entry, key, stamp, myEpoch, null, null)) {
+                                warmLoaded++;
+                            }
                         }
                     }
                 }
@@ -436,15 +522,75 @@ public final class RustSlideCache {
         }
     }
 
+    private static boolean waitWhileForegroundBusy(long expectedEpoch) {
+        while (PROJECT_EPOCH.get() == expectedEpoch) {
+            if (FOREGROUND_ACTIVE_LOADS.get() <= 0)
+                return true;
+            synchronized (FOREGROUND_IDLE_LOCK) {
+                if (FOREGROUND_ACTIVE_LOADS.get() <= 0 || PROJECT_EPOCH.get() != expectedEpoch)
+                    return PROJECT_EPOCH.get() == expectedEpoch;
+                try {
+                    FOREGROUND_IDLE_LOCK.wait(100L);
+                } catch (InterruptedException ignored) {
+                    Thread.currentThread().interrupt();
+                    return false;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static boolean waitWhileForegroundBusyForPrefetch(long expectedEpoch, long expectedGen) {
+        while (PROJECT_EPOCH.get() == expectedEpoch && PREFETCH_GEN.get() == expectedGen) {
+            if (FOREGROUND_ACTIVE_LOADS.get() <= 0)
+                return true;
+            synchronized (FOREGROUND_IDLE_LOCK) {
+                if (FOREGROUND_ACTIVE_LOADS.get() <= 0
+                        || PROJECT_EPOCH.get() != expectedEpoch
+                        || PREFETCH_GEN.get() != expectedGen) {
+                    return PROJECT_EPOCH.get() == expectedEpoch && PREFETCH_GEN.get() == expectedGen;
+                }
+                try {
+                    FOREGROUND_IDLE_LOCK.wait(100L);
+                } catch (InterruptedException ignored) {
+                    Thread.currentThread().interrupt();
+                    return false;
+                }
+            }
+        }
+        return false;
+    }
+
     private static boolean waitUntilUserIdle(long myEpoch) {
         while (PROJECT_EPOCH.get() == myEpoch) {
+            if (!waitWhileForegroundBusy(myEpoch))
+                return false;
+            if (PREFETCH_ACTIVE.get() > 0) {
+                synchronized (FOREGROUND_IDLE_LOCK) {
+                    if (PREFETCH_ACTIVE.get() > 0 && PROJECT_EPOCH.get() == myEpoch) {
+                        try {
+                            FOREGROUND_IDLE_LOCK.wait(100L);
+                        } catch (InterruptedException ignored) {
+                            Thread.currentThread().interrupt();
+                            return false;
+                        }
+                    }
+                }
+                continue;
+            }
             long last = lastUserInteractionNanos;
-            if (last == 0L)
-                return true;
+            if (last == 0L) {
+                if (FOREGROUND_ACTIVE_LOADS.get() <= 0 && PREFETCH_ACTIVE.get() <= 0)
+                    return true;
+                continue;
+            }
             long sinceUserMs = (System.nanoTime() - last) / 1_000_000L;
-            if (sinceUserMs >= USER_IDLE_YIELD_MS)
-                return true;
-            long sleepMs = Math.min(250L, USER_IDLE_YIELD_MS - sinceUserMs);
+            if (sinceUserMs >= USER_IDLE_YIELD_MS) {
+                if (FOREGROUND_ACTIVE_LOADS.get() <= 0 && PREFETCH_ACTIVE.get() <= 0)
+                    return true;
+                continue;
+            }
+            long sleepMs = Math.min(200L, USER_IDLE_YIELD_MS - sinceUserMs);
             try {
                 Thread.sleep(Math.max(10L, sleepMs));
             } catch (InterruptedException ignored) {
@@ -456,11 +602,12 @@ public final class RustSlideCache {
     }
 
     /**
-     * Trigger background prefetch of adjacent slides ({@code i+1}, {@code i-1}, {@code i+2}, {@code i-2}),
-     * optionally pre-compositing display-ready RGB thumbnails using an immutable snapshot of display settings.
+     * Trigger background prefetch of immediate adjacent slides ({@code i+1}, {@code i+2}, {@code i-1} in priority order),
+     * pre-transcoding cold {@code .qpdata} files purely in native Rust (&lt; 5 MB Java heap), warming R*-tree + {@code .qpov}
+     * overview + channel stats, and optionally pre-compositing display-ready RGB thumbnails using an immutable display snapshot.
      * <p>
-     * Never performs SMB {@code stat()} on the caller thread, and never deserializes cold {@code .qpdata} files
-     * without an existing local {@code .qprust} sidecar.
+     * Never performs SMB {@code stat()} on the caller thread, never falls back to eager Java {@code ObjectInputStream}
+     * in the background, and pauses immediately whenever a foreground slide load is active.
      */
     public static void prefetchNeighbors(Project<BufferedImage> project, ProjectImageEntry<BufferedImage> current) {
         prefetchNeighbors(project, current, null, null);
@@ -471,6 +618,10 @@ public final class RustSlideCache {
             ProjectImageEntry<BufferedImage> current,
             String displaySig,
             Function<RustTiffImageServer, BufferedImage> precompositeFn) {
+        final long myGen = PREFETCH_GEN.incrementAndGet();
+        synchronized (FOREGROUND_IDLE_LOCK) {
+            FOREGROUND_IDLE_LOCK.notifyAll();
+        }
         if (!ENABLED || !RustCore.isAvailable() || project == null || current == null)
             return;
         final long myEpoch = PROJECT_EPOCH.get();
@@ -479,8 +630,9 @@ public final class RustSlideCache {
         if (idx < 0)
             return;
 
-        int[] offsets = new int[] { 1, -1, 2, -2 };
-        List<ProjectImageEntry<BufferedImage>> neighbors = new ArrayList<>(4);
+        // Exact priority order: i+1, i+2, i-1
+        int[] offsets = new int[] { 1, 2, -1 };
+        List<ProjectImageEntry<BufferedImage>> neighbors = new ArrayList<>(3);
         for (int d : offsets) {
             int j = idx + d;
             if (j >= 0 && j < list.size()) {
@@ -492,10 +644,10 @@ public final class RustSlideCache {
 
         for (ProjectImageEntry<BufferedImage> neighbor : neighbors) {
             PREFETCH_POOL.execute(() -> {
-                if (PROJECT_EPOCH.get() != myEpoch)
+                if (PROJECT_EPOCH.get() != myEpoch || PREFETCH_GEN.get() != myGen)
                     return;
                 try {
-                    prefetchOneNeighbor(neighbor, myEpoch, displaySig, precompositeFn);
+                    prefetchOneNeighbor(neighbor, myEpoch, myGen, displaySig, precompositeFn);
                 } catch (Throwable t) {
                     logger.warn("Neighbor prefetch failed for {}: {}", neighbor.getImageName(), t.toString());
                 }
@@ -506,34 +658,62 @@ public final class RustSlideCache {
     private static void prefetchOneNeighbor(
             ProjectImageEntry<BufferedImage> entry,
             long myEpoch,
+            long myGen,
             String displaySig,
             Function<RustTiffImageServer, BufferedImage> precompositeFn) {
-        if (PROJECT_EPOCH.get() != myEpoch)
-            return;
-        String key = entryKey(entry);
-        long[] stamp = fileStamp(entry);
-        if (PROJECT_EPOCH.get() != myEpoch)
+        if (!waitWhileForegroundBusyForPrefetch(myEpoch, myGen))
             return;
 
-        CachedSlide existing = getFromLru(key);
-        if (existing != null && existing.qpdataMtime == stamp[0] && existing.qpdataSize == stamp[1]) {
-            if (displaySig != null && precompositeFn != null
-                    && existing.imageData.getServer() instanceof RustTiffImageServer rustServer
-                    && isOverviewWithinPixelLimit(rustServer)) {
-                try {
-                    precompositeFn.apply(rustServer);
-                } catch (Throwable t) {
-                    logger.warn("RGB overview precomposite failed for {}: {}", entry.getImageName(), t.toString());
+        PREFETCH_ACTIVE.incrementAndGet();
+        try {
+            String key = entryKey(entry);
+            long[] stamp = fileStamp(entry);
+            if (!waitWhileForegroundBusyForPrefetch(myEpoch, myGen))
+                return;
+
+            CachedSlide existing = getFromLru(key);
+            if (existing != null && existing.qpdataMtime == stamp[0] && existing.qpdataSize == stamp[1]) {
+                warmLazyRtree(existing.imageData);
+                if (displaySig != null && precompositeFn != null
+                        && existing.imageData.getServer() instanceof RustTiffImageServer rustServer
+                        && isOverviewWithinPixelLimit(rustServer)) {
+                    try {
+                        precompositeFn.apply(rustServer);
+                    } catch (Throwable t) {
+                        logger.warn("RGB overview precomposite failed for {}: {}", entry.getImageName(), t.toString());
+                    }
+                }
+                return;
+            }
+
+            boolean hasSidecar = hasLocalSidecar(entry, stamp);
+            if (!hasSidecar && stamp[1] >= 0L && shouldBackgroundTranscode(stamp[1])) {
+                if (!waitWhileForegroundBusyForPrefetch(myEpoch, myGen))
+                    return;
+                Path ep = entry.getEntryPath();
+                if (ep != null) {
+                    // Pure native Rust transcode only — NEVER fall back to eager Java ObjectInputStream in background!
+                    hasSidecar = RustQpDataCodec.transcodeIfMissing(ep.resolve("data.qpdata"), stamp[1], stamp[0]);
                 }
             }
-            return;
-        }
 
-        if (hasLocalSidecar(entry, stamp)) {
-            loadActiveSlide(entry, key, stamp, myEpoch, displaySig, precompositeFn);
-        } else {
-            // Cold neighbor without local .qprust sidecar: warm TIFF overview + optional RGB thumb only
-            warmColdTiffOverviewOnly(entry, displaySig, precompositeFn);
+            if (!waitWhileForegroundBusyForPrefetch(myEpoch, myGen))
+                return;
+
+            if (hasSidecar) {
+                loadActiveSlide(entry, key, stamp, myEpoch, displaySig, precompositeFn);
+            } else {
+                // Transcode declined or unavailable: warm TIFF overview + optional RGB thumb only
+                if (warmColdTiffOverviewOnly(entry, key, displaySig, precompositeFn)) {
+                    WARMED_COLD_OVERVIEWS.add(key);
+                }
+            }
+        } finally {
+            if (PREFETCH_ACTIVE.decrementAndGet() == 0) {
+                synchronized (FOREGROUND_IDLE_LOCK) {
+                    FOREGROUND_IDLE_LOCK.notifyAll();
+                }
+            }
         }
     }
 
@@ -547,7 +727,7 @@ public final class RustSlideCache {
             long myEpoch,
             String displaySig,
             Function<RustTiffImageServer, BufferedImage> precompositeFn) {
-        if (PROJECT_EPOCH.get() != myEpoch)
+        if (!waitWhileForegroundBusy(myEpoch))
             return false;
 
         CompletableFuture<CachedSlide> myFuture = new CompletableFuture<>();
@@ -557,7 +737,7 @@ public final class RustSlideCache {
         }
 
         try {
-            if (PROJECT_EPOCH.get() != myEpoch) {
+            if (!waitWhileForegroundBusy(myEpoch)) {
                 myFuture.complete(null);
                 return false;
             }
@@ -568,13 +748,17 @@ public final class RustSlideCache {
                     myFuture.complete(null);
                     return false;
                 }
+                // Warm Rust R*-tree off-FX so qupath_store_has_any() never stalls on FX thread
+                warmLazyRtree(data);
+
                 ImageServer<BufferedImage> server = data.getServer();
                 if (server instanceof RustTiffImageServer rustServer) {
                     if (isOverviewWithinPixelLimit(rustServer)) {
                         int z = server.nZSlices() / 2;
-                        int t = server.nTimepoints() / 2;
+                        int t = 0;
                         rustServer.preloadOverview(z, t);
                         rustServer.getOrComputeChannelStats(z, t, 0.01);
+                        WARMED_COLD_OVERVIEWS.add(key);
                         if (displaySig != null && precompositeFn != null) {
                             precompositeFn.apply(rustServer);
                         }
@@ -588,7 +772,7 @@ public final class RustSlideCache {
                     }
                     var req = RegionRequest.createInstance(
                             server.getPath(), ds, 0, 0, server.getWidth(), server.getHeight(),
-                            server.nZSlices() / 2, server.nTimepoints() / 2);
+                            server.nZSlices() / 2, 0);
                     server.readRegion(req);
                 }
 
@@ -618,6 +802,7 @@ public final class RustSlideCache {
      */
     private static boolean warmColdTiffOverviewOnly(
             ProjectImageEntry<BufferedImage> entry,
+            String key,
             String displaySig,
             Function<RustTiffImageServer, BufferedImage> precompositeFn) {
         try {
@@ -640,7 +825,7 @@ public final class RustSlideCache {
             try (RustTiffImageServer rustServer = RustTiffImageServer.tryOpen(uri, args)) {
                 if (rustServer != null && isOverviewWithinPixelLimit(rustServer)) {
                     int z = rustServer.nZSlices() / 2;
-                    int t = rustServer.nTimepoints() / 2;
+                    int t = 0;
                     rustServer.preloadOverview(z, t);
                     rustServer.getOrComputeChannelStats(z, t, 0.01);
                     if (displaySig != null && precompositeFn != null) {
@@ -657,10 +842,15 @@ public final class RustSlideCache {
 
     public static void clear() {
         PROJECT_EPOCH.incrementAndGet();
+        PREFETCH_GEN.incrementAndGet();
         synchronized (LRU) {
             LRU.clear();
         }
         RGB_THUMB_LRU.clear();
         IN_FLIGHT.clear();
+        WARMED_COLD_OVERVIEWS.clear();
+        synchronized (FOREGROUND_IDLE_LOCK) {
+            FOREGROUND_IDLE_LOCK.notifyAll();
+        }
     }
 }

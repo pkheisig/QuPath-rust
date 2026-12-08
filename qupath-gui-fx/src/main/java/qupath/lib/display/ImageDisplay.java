@@ -70,6 +70,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.Collectors;
 
@@ -121,6 +122,10 @@ public class ImageDisplay extends AbstractImageRenderer {
 			useGrayscaleLutProperty(), useInvertedBackgroundProperty());
 
 	private static final Map<String, HistogramManager> cachedHistograms = Collections.synchronizedMap(new HashMap<>());
+	private static final Map<String, Set<RegionRequest>> cachedHistogramRegions = Collections.synchronizedMap(new HashMap<>());
+	private static final Map<String, Set<String>> cachedHistogramChannelKeys = new ConcurrentHashMap<>();
+	private static final BufferedImage DUMMY_HISTOGRAM_IMAGE = new BufferedImage(1, 1, BufferedImage.TYPE_INT_RGB);
+	private final Object histogramImageLock = new Object();
 	private HistogramManager histogramManager = null;
 
 	private static final Comparator<RegionRequest> regionComparator = Comparator.comparing(RegionRequest::getPath)
@@ -132,7 +137,7 @@ public class ImageDisplay extends AbstractImageRenderer {
 			.thenComparingInt(RegionRequest::getHeight)
 			.thenComparingDouble(RegionRequest::getDownsample);
 
-	private Map<RegionRequest, BufferedImage> imagesForHistograms = new TreeMap<>(regionComparator); // Cache images needed to recompute histograms
+	private volatile Map<RegionRequest, BufferedImage> imagesForHistograms = new TreeMap<>(regionComparator); // Cache images needed to recompute histograms
 
 	private static final BooleanProperty showAllRGBTransforms = PathPrefs.createPersistentPreference("showAllRGBTransforms", true);
 
@@ -219,7 +224,16 @@ public class ImageDisplay extends AbstractImageRenderer {
 				channelManager = null;
 
 			updateChannelOptions(true);
-			this.imagesForHistograms = imageData == null ? Collections.emptyMap() : getImagesForHistogram(imageData.getServer());
+			ImageServer<BufferedImage> nextServer = imageData == null ? null : imageData.getServer();
+			if (nextServer == null) {
+				this.imagesForHistograms = Collections.emptyMap();
+			} else if (cachedHistograms.get(nextServer.getPath()) != null) {
+				// Histograms are already cached for this server: skip getImagesForHistogram(...) completely
+				// on warm slide switches to avoid synchronous SMB/pixel reads on the FX thread.
+				this.imagesForHistograms = buildCachedRegionPlaceholderMap(cachedHistogramRegions.get(nextServer.getPath()));
+			} else {
+				this.imagesForHistograms = getImagesForHistogram(nextServer);
+			}
 			updateHistogramMap();
 			if (imageData != null) {
 				// Load any existing color properties
@@ -1134,7 +1148,12 @@ public class ImageDisplay extends AbstractImageRenderer {
 		histogramManager = cachedHistograms.get(server.getPath());
 		if (histogramManager == null) {
 			histogramManager = new HistogramManager();
-			histogramManager.updateChannels(server, availableChannels, getImagesForHistograms());
+			Map<RegionRequest, BufferedImage> usedImages = getImagesForHistograms();
+			histogramManager.updateChannels(server, availableChannels, usedImages);
+			cachedHistogramRegions.put(server.getPath(), Set.copyOf(usedImages.keySet()));
+			for (ChannelDisplayInfo ch : availableChannels) {
+				recordCachedHistogramChannel(server.getPath(), ch);
+			}
 			if (server.getPixelType() == PixelType.UINT8) {
 				availableChannels.parallelStream()
 						.filter(c -> !(c instanceof DirectServerChannelInfo))
@@ -1153,7 +1172,10 @@ public class ImageDisplay extends AbstractImageRenderer {
 			}
 			cachedHistograms.put(server.getPath(), histogramManager);
 		} else {
-			availableChannels.parallelStream().forEach(this::autoSetDisplayRangeWithoutUpdate);
+			boolean skipMutableOnWarmSwitch = isPlaceholderHistogramMap(imagesForHistograms);
+			availableChannels.parallelStream()
+					.filter(c -> !skipMutableOnWarmSwitch || !(c instanceof SingleChannelDisplayInfo sc && sc.isMutable()))
+					.forEach(this::autoSetDisplayRangeWithoutUpdate);
 		}
 	}
 
@@ -1360,19 +1382,89 @@ public class ImageDisplay extends AbstractImageRenderer {
 		if (channel == null || histogramManager == null)
 			return null;
 		var server = getServer();
-		if (server != null && !(channel instanceof DirectServerChannelInfo) && isDummyHistogramMap(server, imagesForHistograms)) {
-			try {
-				int z = server.nZSlices() / 2;
-				int t = server.nTimepoints() / 2;
-				int level = getPreferredHistogramPyramidLevel(server);
-				var levelInfo = server.getMetadata().getLevel(level);
-				long levelPixels = (long) levelInfo.getWidth() * levelInfo.getHeight();
-				imagesForHistograms = readRealImagesForHistogram(server, z, t, level, levelPixels);
-			} catch (IOException e) {
-				logger.warn("Unable to read real histogram image for {}: {}", channel.getName(), e.getMessage());
+		if (server != null) {
+			Map<RegionRequest, BufferedImage> currentMap = imagesForHistograms;
+			boolean isPlaceholder = isPlaceholderHistogramMap(currentMap);
+			boolean isMutable = channel instanceof SingleChannelDisplayInfo sc && sc.isMutable();
+			boolean channelCached = isChannelHistogramCached(server.getPath(), channel);
+			boolean needRealImages = false;
+			if (isPlaceholder) {
+				if (isMutable || (!channelCached && channel instanceof SingleChannelDisplayInfo && !(channel instanceof DirectServerChannelInfo))) {
+					needRealImages = true;
+				}
+			} else if (!(channel instanceof DirectServerChannelInfo) && isDummyHistogramMap(server, currentMap)) {
+				if (isMutable || !channelCached) {
+					needRealImages = true;
+				}
+			} else if (currentMap.isEmpty() && channel instanceof SingleChannelDisplayInfo && (isMutable || !channelCached)) {
+				needRealImages = true;
+			}
+			if (needRealImages) {
+				synchronized (histogramImageLock) {
+					Map<RegionRequest, BufferedImage> latest = imagesForHistograms;
+					boolean stillNeedsLoad = isPlaceholderHistogramMap(latest)
+							|| isDummyHistogramMap(server, latest)
+							|| latest.isEmpty();
+					if (stillNeedsLoad) {
+						try {
+							int z = server.nZSlices() / 2;
+							int t = server.nTimepoints() / 2;
+							int level = getPreferredHistogramPyramidLevel(server);
+							var levelInfo = server.getMetadata().getLevel(level);
+							long levelPixels = (long) levelInfo.getWidth() * levelInfo.getHeight();
+							Map<RegionRequest, BufferedImage> realImages = readRealImagesForHistogram(server, z, t, level, levelPixels);
+							imagesForHistograms = realImages;
+							cachedHistogramRegions.put(server.getPath(), Set.copyOf(realImages.keySet()));
+						} catch (IOException e) {
+							logger.warn("Unable to read real histogram image for {}: {}", channel.getName(), e.getMessage());
+						}
+					}
+				}
 			}
 		}
-		return histogramManager.getHistogram(server, channel, getImagesForHistograms());
+		Histogram h = histogramManager.getHistogram(server, channel, getImagesForHistograms());
+		if (server != null && h != null) {
+			recordCachedHistogramChannel(server.getPath(), channel);
+		}
+		return h;
+	}
+
+	private static String histogramChannelKey(ChannelDisplayInfo channel) {
+		return channel.getClass().getName() + "::" + channel.getName();
+	}
+
+	private static void recordCachedHistogramChannel(String serverPath, ChannelDisplayInfo channel) {
+		if (serverPath == null || channel == null)
+			return;
+		cachedHistogramChannelKeys.computeIfAbsent(serverPath, k -> ConcurrentHashMap.newKeySet())
+				.add(histogramChannelKey(channel));
+	}
+
+	private static boolean isChannelHistogramCached(String serverPath, ChannelDisplayInfo channel) {
+		if (serverPath == null || channel == null)
+			return false;
+		Set<String> keys = cachedHistogramChannelKeys.get(serverPath);
+		return keys != null && keys.contains(histogramChannelKey(channel));
+	}
+
+	private static Map<RegionRequest, BufferedImage> buildCachedRegionPlaceholderMap(Set<RegionRequest> regions) {
+		if (regions == null || regions.isEmpty())
+			return Collections.emptyMap();
+		Map<RegionRequest, BufferedImage> map = new TreeMap<>(regionComparator);
+		for (RegionRequest req : regions) {
+			map.put(req, DUMMY_HISTOGRAM_IMAGE);
+		}
+		return map;
+	}
+
+	private static boolean isPlaceholderHistogramMap(Map<RegionRequest, BufferedImage> map) {
+		if (map == null || map.isEmpty())
+			return false;
+		for (BufferedImage img : map.values()) {
+			if (img != DUMMY_HISTOGRAM_IMAGE)
+				return false;
+		}
+		return true;
 	}
 
 	private static boolean isDummyHistogramMap(ImageServer<?> server, Map<RegionRequest, BufferedImage> map) {
@@ -1386,8 +1478,10 @@ public class ImageDisplay extends AbstractImageRenderer {
 
 	private Map<RegionRequest, BufferedImage> getImagesForHistograms() {
 		var server = getServer();
-		if (server == null || server.nZSlices() * server.nTimepoints() == imagesForHistograms.size())
-			return imagesForHistograms;
+		Map<RegionRequest, BufferedImage> current = imagesForHistograms;
+		if (server == null || server.nZSlices() * server.nTimepoints() == current.size()
+				|| isPlaceholderHistogramMap(current))
+			return current;
 
 		// Get all the cached tiles we can
 		Map<RegionRequest, BufferedImage> images = new TreeMap<>(regionComparator);
@@ -1414,12 +1508,12 @@ public class ImageDisplay extends AbstractImageRenderer {
 
 		// Get the original histogram pixels
 		long nPixelsBackup = 0;
-		for (var img : imagesForHistograms.values()) {
+		for (var img : current.values()) {
 			nPixelsBackup += (long) img.getWidth() * img.getHeight();
 		}
 
 		// Return whichever images gives us the most pixels to work with
-		return nPixelsBackup >= nPixelsCached ? imagesForHistograms : images;
+		return nPixelsBackup >= nPixelsCached ? current : images;
 	}
 
 	

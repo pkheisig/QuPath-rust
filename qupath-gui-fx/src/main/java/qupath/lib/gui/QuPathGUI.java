@@ -1721,8 +1721,12 @@ public class QuPathGUI {
 
 		// Off-FX callers (scripts / synchronous callers) keep synchronous behavior
 		if (!Platform.isFxApplicationThread()) {
+			qupath.lib.rust.RustSlideCache.beginForegroundLoad();
 			try {
 				ImageData<BufferedImage> loaded = qupath.lib.rust.RustSlideCache.getOrLoad(entry);
+				if (loaded != null) {
+					qupath.lib.rust.RustSlideCache.warmLazyRtree(loaded);
+				}
 				applyOpenedImageEntry(project, viewer, entry, loaded);
 				return true;
 			} catch (Exception e) {
@@ -1730,6 +1734,8 @@ public class QuPathGUI {
 				logger.error(e.getMessage(), e);
 				viewer.resetImageData();
 				return false;
+			} finally {
+				qupath.lib.rust.RustSlideCache.endForegroundLoad();
 			}
 		}
 
@@ -1759,16 +1765,19 @@ public class QuPathGUI {
 		FOREGROUND_OPEN_POOL.execute(() -> {
 			if (openRequestSeq.get() != reqSeq || getProject() != targetProject)
 				return;
+			qupath.lib.rust.RustSlideCache.beginForegroundLoad();
 			try {
 				ImageData<BufferedImage> loaded = qupath.lib.rust.RustSlideCache.getOrLoad(entry);
 				if (openRequestSeq.get() != reqSeq || getProject() != targetProject)
 					return;
 				if (loaded != null) {
+					// Warm Rust R*-tree off-FX so qupath_store_has_any() never priority-inverts on the FX thread
+					qupath.lib.rust.RustSlideCache.warmLazyRtree(loaded);
 					ImageServer<BufferedImage> server = loaded.getServer();
 					if (server instanceof qupath.lib.rust.RustTiffImageServer rustServer
 							&& qupath.lib.rust.RustSlideCache.isOverviewWithinPixelLimit(rustServer)) {
 						int z = rustServer.nZSlices() / 2;
-						int t = rustServer.nTimepoints() / 2;
+						int t = 0;
 						rustServer.preloadOverview(z, t);
 						rustServer.getOrComputeChannelStats(z, t, 0.01);
 					}
@@ -1797,6 +1806,8 @@ public class QuPathGUI {
 					Dialogs.showErrorMessage("Load ImageData", "Error attempting to load image data\n" + t.getLocalizedMessage());
 					targetViewer.resetImageData();
 				});
+			} finally {
+				qupath.lib.rust.RustSlideCache.endForegroundLoad();
 			}
 		});
 		return true;
@@ -1817,7 +1828,7 @@ public class QuPathGUI {
 		if (snapshot != null) {
 			qupath.lib.rust.RustSlideCache.prefetchNeighbors(project, entry, snapshot.signature, rustServer -> {
 				int z = rustServer.nZSlices() / 2;
-				int t = rustServer.nTimepoints() / 2;
+				int t = 0;
 				int[] dims = computePrecompositeOverviewDims(rustServer);
 				int dstW = dims[0];
 				int dstH = dims[1];
@@ -1835,13 +1846,39 @@ public class QuPathGUI {
 		if (imageData != null && (imageData.getImageType() == null || imageData.getImageType() == ImageType.UNSET)) {
 			var setType = PathPrefs.imageTypeSettingProperty().get();
 			if (setType == ImageTypeSetting.AUTO_ESTIMATE || setType == ImageTypeSetting.PROMPT) {
-				var type = GuiTools.estimateImageType(imageData.getServer(), imageRegionStore.getThumbnail(imageData.getServer(), 0, 0, true));
-				logger.info("Image type estimated to be {}", type);
-				if (setType == ImageTypeSetting.PROMPT) {
-					ImageDetailsPane.promptToSetImageType(imageData, type);
+				if (Platform.isFxApplicationThread()) {
+					final var server = imageData.getServer();
+					FOREGROUND_OPEN_POOL.execute(() -> {
+						if (viewer.getImageData() != imageData)
+							return;
+						try {
+							var type = GuiTools.estimateImageType(server, imageRegionStore.getThumbnail(server, 0, 0, true));
+							logger.info("Image type estimated to be {}", type);
+							Platform.runLater(() -> {
+								if (viewer.getImageData() != imageData)
+									return;
+								if (imageData.getImageType() != null && imageData.getImageType() != ImageType.UNSET)
+									return;
+								if (setType == ImageTypeSetting.PROMPT) {
+									ImageDetailsPane.promptToSetImageType(imageData, type);
+								} else {
+									imageData.setImageType(type);
+									imageData.setChanged(false); // Don't want to retain this as a change resulting in a prompt to save the data
+								}
+							});
+						} catch (Exception e) {
+							logger.warn("Unable to estimate image type asynchronously: {}", e.getLocalizedMessage());
+						}
+					});
 				} else {
-					imageData.setImageType(type);
-					imageData.setChanged(false); // Don't want to retain this as a change resulting in a prompt to save the data
+					var type = GuiTools.estimateImageType(imageData.getServer(), imageRegionStore.getThumbnail(imageData.getServer(), 0, 0, true));
+					logger.info("Image type estimated to be {}", type);
+					if (setType == ImageTypeSetting.PROMPT) {
+						ImageDetailsPane.promptToSetImageType(imageData, type);
+					} else {
+						imageData.setImageType(type);
+						imageData.setChanged(false); // Don't want to retain this as a change resulting in a prompt to save the data
+					}
 				}
 			}
 		}
