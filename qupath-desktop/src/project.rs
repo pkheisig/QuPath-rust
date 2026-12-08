@@ -719,14 +719,15 @@ fn enumerate_classifiers_parallel(project_dir: &Path) -> Vec<ClassifierEntry> {
     out
 }
 
-fn project_cache_file(data_dir: &Path, qpproj_path: &Path, file_len: u64, mtime_nanos: u128) -> PathBuf {
+fn project_cache_file(data_dir: &Path, qpproj_path: &Path, file_len: u64, mtime_nanos: u128) -> (String, PathBuf) {
     let key = qupath_rust_core::cache::hash128_hex(&[
         b"proj-v2|",
         qpproj_path.to_string_lossy().as_bytes(),
         &file_len.to_le_bytes(),
         &mtime_nanos.to_le_bytes(),
     ]);
-    data_dir.join("project-cache").join(format!("proj_{key}.json"))
+    let path = data_dir.join("project-cache").join(format!("proj_{key}.json"));
+    (key, path)
 }
 
 fn load_cached_project(
@@ -735,9 +736,13 @@ fn load_cached_project(
     file_len: u64,
     mtime_nanos: u128,
 ) -> Option<LoadedProject> {
-    let p = project_cache_file(data_dir, qpproj_path, file_len, mtime_nanos);
+    let (_, p) = project_cache_file(data_dir, qpproj_path, file_len, mtime_nanos);
     let bytes = fs::read(&p).ok()?;
-    serde_json::from_slice::<LoadedProject>(&bytes).ok()
+    let cached = serde_json::from_slice::<LoadedProject>(&bytes).ok()?;
+    if cached.path != qpproj_path.to_string_lossy() {
+        return None;
+    }
+    Some(cached)
 }
 
 fn save_cached_project(
@@ -747,13 +752,18 @@ fn save_cached_project(
     mtime_nanos: u128,
     proj: &LoadedProject,
 ) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static PROJ_CACHE_WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
     let dir = data_dir.join("project-cache");
     let _ = fs::create_dir_all(&dir);
-    let p = project_cache_file(data_dir, qpproj_path, file_len, mtime_nanos);
-    let tmp = dir.join(format!("proj_tmp_{}.json", std::process::id()));
+    let (key, p) = project_cache_file(data_dir, qpproj_path, file_len, mtime_nanos);
+    let seq = PROJ_CACHE_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!("proj_{key}.{}.{seq}.tmp", std::process::id()));
     if let Ok(bytes) = serde_json::to_vec(proj) {
         if fs::write(&tmp, bytes).is_ok() {
-            let _ = fs::rename(&tmp, &p);
+            if fs::rename(&tmp, &p).is_err() {
+                let _ = fs::remove_file(&tmp);
+            }
         }
     }
 }
@@ -828,7 +838,8 @@ fn open_qpproj(qpproj_path: &Path, eager_scan: bool) -> Result<LoadedProject, St
         });
     // Decide once whether to apply the rebase rule without statting every slide over SMB:
     // - If the recorded root/prefix does not exist locally (e.g. unmapped `Z:\`), rebase immediately.
-    // - Otherwise probe only the first entry once to see if it moved to the rebased location.
+    // - Otherwise probe entries (up to 8) until we find one that exists in either original or
+    //   rebased location (so a single deleted/renamed first slide does not disable rebasing!).
     let mut use_rebase_decided: Option<bool> = rebase.as_ref().and_then(|r| {
         if !r.old_root_exists() {
             Some(true)
@@ -836,6 +847,7 @@ fn open_qpproj(qpproj_path: &Path, eager_scan: bool) -> Result<LoadedProject, St
             None
         }
     });
+    let mut rebase_probes = 0usize;
 
     let images = val
         .get("images")
@@ -866,12 +878,22 @@ fn open_qpproj(qpproj_path: &Path, eager_scan: bool) -> Result<LoadedProject, St
                 if let Some(rebased) = rb.apply(&image_path) {
                     let apply_it = match use_rebase_decided {
                         Some(v) => v,
-                        None => {
+                        None if rebase_probes < 8 => {
+                            rebase_probes += 1;
                             let orig_exists = Path::new(&image_path).exists();
-                            let v = !orig_exists && Path::new(&rebased).exists();
-                            use_rebase_decided = Some(v);
-                            v
+                            let rebased_exists = Path::new(&rebased).exists();
+                            if !orig_exists && rebased_exists {
+                                use_rebase_decided = Some(true);
+                                true
+                            } else if orig_exists && !rebased_exists {
+                                use_rebase_decided = Some(false);
+                                false
+                            } else {
+                                // Both missing (e.g. deleted slide 0) or both present -> keep probing
+                                false
+                            }
                         }
+                        None => false,
                     };
                     if apply_it {
                         image_path = rebased;
@@ -1093,5 +1115,111 @@ mod tests {
         let proj_dir = Path::new("/tmp/my_project");
         let p = resolve_qupath_uri("file:/{$PROJECT_DIR}/slides/img%201.ome.tif", proj_dir);
         assert_eq!(p, proj_dir.join("slides/img 1.ome.tif"));
+    }
+
+    #[test]
+    fn concurrent_project_cache_saves_never_cross_contaminate() {
+        let base = std::env::temp_dir().join(format!("qupath_proj_cache_race_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let data_dir = base.join("data");
+        let proj_a = base.join("a").join("project.qpproj");
+        let proj_b = base.join("b").join("project.qpproj");
+        fs::create_dir_all(proj_a.parent().unwrap()).unwrap();
+        fs::create_dir_all(proj_b.parent().unwrap()).unwrap();
+        fs::write(&proj_a, b"{\"version\":\"0.7.0\",\"images\":[]}").unwrap();
+        fs::write(&proj_b, b"{\"version\":\"0.7.0\",\"images\":[]}").unwrap();
+
+        let make_proj = |name: &str, p: &Path| LoadedProject {
+            name: name.into(),
+            path: p.to_string_lossy().into_owned(),
+            dir: p.parent().unwrap().to_string_lossy().into_owned(),
+            is_standalone: false,
+            entries: vec![],
+            classifiers: vec![],
+            classes: vec![],
+        };
+        let lp_a = make_proj("ProjectA", &proj_a);
+        let lp_b = make_proj("ProjectB", &proj_b);
+
+        let d1 = data_dir.clone();
+        let pa1 = proj_a.clone();
+        let la1 = lp_a.clone();
+        let t1 = std::thread::spawn(move || {
+            for _ in 0..40 {
+                save_cached_project(&d1, &pa1, 100, 1, &la1);
+            }
+        });
+        let d2 = data_dir.clone();
+        let pb1 = proj_b.clone();
+        let lb1 = lp_b.clone();
+        let t2 = std::thread::spawn(move || {
+            for _ in 0..40 {
+                save_cached_project(&d2, &pb1, 100, 1, &lb1);
+            }
+        });
+        t1.join().unwrap();
+        t2.join().unwrap();
+
+        let got_a = load_cached_project(&data_dir, &proj_a, 100, 1).expect("cached A");
+        let got_b = load_cached_project(&data_dir, &proj_b, 100, 1).expect("cached B");
+        assert_eq!(got_a.name, "ProjectA");
+        assert_eq!(got_a.path, proj_a.to_string_lossy());
+        assert_eq!(got_b.name, "ProjectB");
+        assert_eq!(got_b.path, proj_b.to_string_lossy());
+
+        // Mismatched path inside cache file must be rejected
+        let (_, cache_a) = project_cache_file(&data_dir, &proj_a, 100, 1);
+        fs::write(&cache_a, serde_json::to_vec(&lp_b).unwrap()).unwrap();
+        assert!(load_cached_project(&data_dir, &proj_a, 100, 1).is_none());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn uri_rebase_probes_past_missing_first_slide() {
+        let base = std::env::temp_dir().join(format!("qupath_rebase_probe_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let old_root = base.join("old_mount");
+        let new_root = base.join("new_mount");
+        let new_proj_dir = new_root.join("Studies").join("ProjA");
+        let new_slides_dir = new_root.join("Studies").join("Slides");
+        // Ensure old_root EXISTS so `old_root_exists()` is true (triggering the probe path!)
+        fs::create_dir_all(&old_root).unwrap();
+        fs::create_dir_all(&new_proj_dir).unwrap();
+        fs::create_dir_all(&new_slides_dir).unwrap();
+
+        // Slide 0 is missing from BOTH old and new locations; Slide 1 exists ONLY at new_root!
+        let slide1_new = new_slides_dir.join("slide1.ome.tif");
+        fs::write(&slide1_new, b"fake").unwrap();
+
+        let recorded_proj_uri = format!(
+            "file://{}",
+            old_root.join("Studies/ProjA/project.qpproj").to_string_lossy().replace('\\', "/")
+        );
+        let slide0_uri = format!(
+            "file://{}",
+            old_root.join("Studies/Slides/deleted0.ome.tif").to_string_lossy().replace('\\', "/")
+        );
+        let slide1_uri = format!(
+            "file://{}",
+            old_root.join("Studies/Slides/slide1.ome.tif").to_string_lossy().replace('\\', "/")
+        );
+        let qpproj = new_proj_dir.join("project.qpproj");
+        fs::write(
+            &qpproj,
+            serde_json::json!({
+                "version": "0.7.0",
+                "uri": recorded_proj_uri,
+                "images": [
+                    { "entryID": 1, "imageName": "deleted0.ome.tif", "serverBuilder": { "uri": slide0_uri } },
+                    { "entryID": 2, "imageName": "slide1.ome.tif", "serverBuilder": { "uri": slide1_uri } }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let loaded = open_project_or_slide(&qpproj).expect("project opened");
+        assert_eq!(PathBuf::from(&loaded.entries[1].image_path), slide1_new);
+        let _ = fs::remove_dir_all(&base);
     }
 }

@@ -391,7 +391,11 @@ fn handle_slide_route(
         ("GET", "tile-raw") => handle_slide_tile_raw(state, &slide, query),
         ("GET", "overlay-tile") => handle_slide_overlay_tile(&slide, query),
         ("GET", "cells-vector") => handle_slide_cells_vector(&slide, query),
-        ("GET", "annotations") => handle_slide_annotations_get(&slide, query),
+        ("GET", "annotations") => {
+            let resp = handle_slide_annotations_get(&slide, query);
+            state.slides.trim_loaded_stores(slide.index);
+            resp
+        }
         ("POST", "annotations") => handle_slide_annotations_post(&slide, body),
         ("GET", "hit-test") => handle_slide_hit_test(&slide, query),
         ("GET", "measurements") => handle_slide_measurements(&slide, query),

@@ -46,6 +46,18 @@ fn max_open_slides_lru() -> usize {
     }
 }
 
+/// Cap heavy in-RAM object stores (`.qprust` mmaps, sharded R*-trees, parsed annotations)
+/// independently of lightweight `OpenedSlide` metadata handles so stepping through 20+ mIHC
+/// slides stays `< 30 ms` while keeping PrivateBytes bounded (~4 slides' R*-trees on >=16 GiB).
+fn max_loaded_stores_lru() -> usize {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    if cache::detect_system_ram_bytes().is_some_and(|b| b >= 16 * GIB) {
+        4
+    } else {
+        2
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct FastLevelMeta {
     pub level: usize,
@@ -326,6 +338,36 @@ impl OpenedSlide {
                 .ok();
         }
     }
+
+    /// Drop heavy object-store state (`.qprust` Arc, R*-tree, parsed annotations) for an inactive
+    /// non-dirty slide while keeping its lightweight `SlideFastMeta` and `PREVIEW_RAM` hot.
+    pub fn unload_store_if_clean(&self) -> bool {
+        if !self.store_loaded.load(Ordering::Acquire) {
+            return false;
+        }
+        let _guard = self.store_load_lock.lock();
+        if !self.store_loaded.load(Ordering::Acquire) {
+            return false;
+        }
+        {
+            let mut live = self.live.write();
+            if live.dirty {
+                return false;
+            }
+            live.annotations.clear();
+            live.annotations.shrink_to_fit();
+            live.classes.clear();
+            live.classes.shrink_to_fit();
+            live.object_class_overrides.clear();
+            live.object_class_overrides.shrink_to_fit();
+        }
+        let old_store = self.store.write().take();
+        *self.store_meta.write() = StoreMetaParsed::default();
+        *self.qprust_path.write() = None;
+        self.store_loaded.store(false, Ordering::Release);
+        drop(old_store);
+        true
+    }
 }
 
 impl Drop for OpenedSlide {
@@ -433,6 +475,41 @@ impl SlideManager {
     /// Returns `true` if any currently open slide has unsaved annotation or classification edits.
     pub fn has_dirty_slides(&self) -> bool {
         self.slides.lock().values().any(|s| s.live.read().dirty)
+    }
+
+    /// Ensure at most `max_loaded_stores_lru()` non-dirty slides retain heavy `.qprust` stores,
+    /// R*-trees, and annotation vectors in RAM while preserving all lightweight `OpenedSlide`
+    /// handles (`SlideFastMeta` + `PREVIEW_RAM`) for sub-30 ms stepping.
+    pub fn trim_loaded_stores(&self, keep_idx: usize) {
+        let cap = max_loaded_stores_lru();
+        let to_unload: Vec<Arc<OpenedSlide>> = {
+            let map = self.slides.lock();
+            let mut loaded: Vec<(u64, usize, Arc<OpenedSlide>)> = map
+                .iter()
+                .filter(|(_, s)| s.is_store_loaded())
+                .map(|(&k, s)| (s.last_used.load(Ordering::Relaxed), k, Arc::clone(s)))
+                .collect();
+            if loaded.len() <= cap {
+                return;
+            }
+            loaded.sort_by_key(|(tick, _, _)| *tick);
+            let mut excess = loaded.len().saturating_sub(cap);
+            let mut out = Vec::new();
+            for (_, k, s) in loaded {
+                if excess == 0 {
+                    break;
+                }
+                if k == keep_idx || s.live.read().dirty {
+                    continue;
+                }
+                out.push(s);
+                excess -= 1;
+            }
+            out
+        };
+        for s in to_unload {
+            s.unload_store_if_clean();
+        }
     }
 
     /// Claim a server-allocated generation token for a project open/pick operation.
@@ -594,6 +671,7 @@ impl SlideManager {
                 existing.stats_applied.store(true, Ordering::Release);
             }
             if self.last_fg_slide.swap(idx as u64, Ordering::AcqRel) != idx as u64 {
+                self.trim_loaded_stores(idx);
                 self.spawn_neighbor_preload(idx);
             }
             return Ok(existing);
@@ -641,6 +719,7 @@ impl SlideManager {
 
         // Background neighbor preloading (next + previous slide, >= 16 GiB RAM) that yields during foreground fetches
         self.last_fg_slide.store(idx as u64, Ordering::Release);
+        self.trim_loaded_stores(idx);
         self.spawn_neighbor_preload(idx);
 
         Ok(opened)
