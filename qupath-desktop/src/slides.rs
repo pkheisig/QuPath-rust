@@ -161,8 +161,10 @@ pub struct SlideManager {
     project: RwLock<Option<LoadedProject>>,
     slides: Mutex<HashMap<usize, Arc<OpenedSlide>>>,
     lru_tick: AtomicU64,
+    last_fg_slide: AtomicU64,
     fg_active_tiles: AtomicU64,
     preloading_set: Mutex<HashSet<usize>>,
+    preloaded_done: Mutex<HashSet<usize>>,
     prefetch_slot: Arc<(std::sync::Mutex<Option<PrefetchJob>>, std::sync::Condvar)>,
 }
 
@@ -220,8 +222,10 @@ impl SlideManager {
             project: RwLock::new(None),
             slides: Mutex::new(HashMap::new()),
             lru_tick: AtomicU64::new(1),
+            last_fg_slide: AtomicU64::new(u64::MAX),
             fg_active_tiles: AtomicU64::new(0),
             preloading_set: Mutex::new(HashSet::new()),
+            preloaded_done: Mutex::new(HashSet::new()),
             prefetch_slot,
         }
     }
@@ -240,7 +244,9 @@ impl SlideManager {
             let mut map = self.slides.lock();
             map.drain().map(|(_, v)| v).collect()
         };
+        self.last_fg_slide.store(u64::MAX, Ordering::Release);
         self.preloading_set.lock().clear();
+        self.preloaded_done.lock().clear();
         drop(old);
     }
 
@@ -260,7 +266,9 @@ impl SlideManager {
                 }
                 existing.stats_applied.store(true, Ordering::Release);
             }
-            self.spawn_neighbor_preload(idx);
+            if self.last_fg_slide.swap(idx as u64, Ordering::AcqRel) != idx as u64 {
+                self.spawn_neighbor_preload(idx);
+            }
             return Ok(existing);
         }
 
@@ -315,6 +323,7 @@ impl SlideManager {
         }
 
         // Background neighbor preloading (next slide only, >= 16 GiB RAM) that yields during foreground fetches
+        self.last_fg_slide.store(idx as u64, Ordering::Release);
         self.spawn_neighbor_preload(idx);
 
         Ok(opened)
@@ -333,6 +342,9 @@ impl SlideManager {
         }
         for n_idx in neighbors {
             if self.slides.lock().contains_key(&n_idx) {
+                continue;
+            }
+            if self.preloaded_done.lock().contains(&n_idx) {
                 continue;
             }
             {
@@ -358,13 +370,14 @@ impl SlideManager {
                         return;
                     }
                     // Never eagerly transcode a multi-hundred-MB `.qpdata` for an unopened neighbor slide
-                    // (that spikes PrivateBytes by 500+ MB and saturates SMB). Warm its `.qpov` disk overview
-                    // if uncached; only retain an in-RAM OpenedSlide when its `.qprust` is already cached or absent.
-                    if has_uncached_qpdata(&entry) {
+                    // (that spikes PrivateBytes by 500+ MB and saturates SMB), and never open & discard
+                    // an `OpenedSlide` when the slide LRU is already full. Warm its `.qpov` disk overview
+                    // without evicting the active slide's OVERVIEW_RAM; only retain an in-RAM OpenedSlide
+                    // when its `.qprust` is already cached/absent AND a slide LRU slot is free.
+                    let lru_has_room = mgr.slides.lock().len() < max_open_slides_lru();
+                    if has_uncached_qpdata(&entry) || !lru_has_room {
                         if let Ok(tiff) = TiffHandle::open(&entry.image_path, entry.series) {
-                            let hid = next_tiff_handle_id();
-                            let _ = tiff.get_or_load_overview_bg(hid, 0, 0);
-                            evict_handle_caches(hid);
+                            let _ = tiff.load_overview_uncached_bg(0, 0);
                         }
                     } else {
                         let tick = mgr.lru_tick.fetch_add(1, Ordering::Relaxed);
@@ -382,6 +395,7 @@ impl SlideManager {
                             }
                         }
                     }
+                    mgr.preloaded_done.lock().insert(n_idx);
                     mgr.preloading_set.lock().remove(&n_idx);
                 });
         }
@@ -640,14 +654,24 @@ impl SlideManager {
     }
 
     /// Return a 256px thumbnail for slide `idx` WITHOUT opening `.qpdata`, spawning preloads,
-    /// or evicting active slides from the LRU cache. Checks QuPath's pre-rendered project
-    /// thumbnail (`data/<id>/thumbnail.jpg|png`) and a local NVMe PNG cache before touching TIFFs.
+    /// or evicting active slides from the LRU cache or `OVERVIEW_RAM`.
+    /// When `live == true` (e.g. minimap), skips QuPath's static `thumbnail.jpg` shortcut and disk
+    /// cache so the returned PNG always matches the viewer's current aspect ratio and display settings.
     pub fn get_slide_thumbnail(
-        &self,
+        self: &Arc<Self>,
         idx: usize,
         z: u32,
         t: u32,
+        live: bool,
     ) -> Result<(&'static str, Vec<u8>), String> {
+        if live {
+            let slide = self.get_or_open_slide(idx)?;
+            let ov = slide.tiff.get_or_load_overview(slide.handle_id, z, t)?;
+            let channels = slide.live.read().channels.clone();
+            let png = render_thumbnail_png(&ov, &channels)?;
+            return Ok(("image/png", png));
+        }
+
         let (proj_dir, is_standalone, entry) = {
             let guard = self.project.read();
             let proj = guard
@@ -684,21 +708,36 @@ impl SlideManager {
             return Ok(("image/png", png));
         }
 
-        // 3. Check local NVMe thumbnail cache keyed by (image_path, series, z, t).
-        let cache_key = fnv1a_64_hex(&format!(
-            "{}|s={}|z={}|t={}",
-            entry.image_path, entry.series, z, t
-        ));
+        // 3. Check local NVMe thumbnail cache keyed by file identity (path, len, mtime, series),
+        //    plane (z, t), and persisted display hash so replaced files or changed B&C never go stale.
+        let (file_len, mtime_nanos) = fs::metadata(&entry.image_path)
+            .map(|m| {
+                let mt = m
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                (m.len(), mt)
+            })
+            .unwrap_or((0, 0));
         let thumb_dir = self.data_dir.join("thumbs");
-        let cache_path = thumb_dir.join(format!("thumb_{cache_key}.png"));
-        if let Ok(bytes) = fs::read(&cache_path) {
+        let fast_meta_key = |disp_hash: &str| -> String {
+            fnv1a_64_hex(&format!(
+                "{}|len={}|mt={}|s={}|z={}|t={}|disp={}",
+                entry.image_path, file_len, mtime_nanos, entry.series, z, t, disp_hash
+            ))
+        };
+        let default_cache_path = thumb_dir.join(format!("thumb_{}.png", fast_meta_key("none")));
+        if let Ok(bytes) = fs::read(&default_cache_path) {
             if bytes.len() > 8 {
                 return Ok(("image/png", bytes));
             }
         }
 
         // 4. Lightweight fallback: yield briefly to active foreground slide fetches, then read only
-        //    the TIFF overview (no `.qpdata` transcode, no LRU eviction, no handle retention).
+        //    the TIFF overview via the uncached background path (no `.qpdata` transcode, no slide
+        //    LRU eviction, and no `OVERVIEW_RAM` insertion that could evict the active slide!).
         let mut waited = 0u32;
         while cache::is_foreground_busy() && waited < 600 {
             std::thread::sleep(std::time::Duration::from_millis(10));
@@ -708,26 +747,32 @@ impl SlideManager {
             return Err(format!("Slide '{}' has no image path", entry.name));
         }
         let tiff = TiffHandle::open(&entry.image_path, entry.series)?;
-        let hid = next_tiff_handle_id();
-        let ov_res = tiff.get_or_load_overview(hid, z, t);
         let id_hash = tiff.file_identity_hash().to_string();
-        let mut channels = self
-            .load_persisted_display(&id_hash)
+        let disp_bytes = fs::read(self.display_prefs_path(&id_hash)).ok();
+        let disp_hash = disp_bytes
+            .as_deref()
+            .map(|b| fnv1a_64_hex(&String::from_utf8_lossy(b)))
+            .unwrap_or_else(|| "none".to_string());
+        let cache_key = fast_meta_key(&disp_hash);
+        let cache_path = thumb_dir.join(format!("thumb_{cache_key}.png"));
+        if disp_bytes.is_some() {
+            if let Ok(bytes) = fs::read(&cache_path) {
+                if bytes.len() > 8 {
+                    return Ok(("image/png", bytes));
+                }
+            }
+        }
+
+        let ov = tiff.load_overview_uncached_bg(z, t)?;
+        let mut channels = disp_bytes
+            .as_deref()
+            .and_then(|b| serde_json::from_slice::<Vec<ChannelDisplay>>(b).ok())
             .filter(|chs| chs.len() == tiff.meta().size_c as usize)
             .unwrap_or_else(|| default_channels_from_tiff(&tiff));
-        let ov = match ov_res {
-            Ok(o) => o,
-            Err(e) => {
-                evict_handle_caches(hid);
-                return Err(e);
-            }
-        };
-        if !self.has_persisted_display(&id_hash) {
+        if disp_bytes.is_none() {
             apply_overview_stats_to_channels(&mut channels, &ov);
         }
-        let png = render_thumbnail_png(&ov, &channels);
-        evict_handle_caches(hid);
-        let png = png?;
+        let png = render_thumbnail_png(&ov, &channels)?;
 
         let _ = fs::create_dir_all(&thumb_dir);
         let tmp_path = thumb_dir.join(format!("thumb_{cache_key}.{}.tmp", std::process::id()));

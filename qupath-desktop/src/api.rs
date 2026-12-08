@@ -276,7 +276,8 @@ fn handle_slide_route(
     if method == "GET" && endpoint == "thumbnail.png" {
         let z = query_u32(query, "z", 0);
         let t = query_u32(query, "t", 0);
-        return match state.slides.get_slide_thumbnail(idx, z, t) {
+        let live = query_u32(query, "live", 0) != 0;
+        return match state.slides.get_slide_thumbnail(idx, z, t, live) {
             Ok((content_type, body)) => ApiResponse {
                 status: "200 OK",
                 content_type,
@@ -696,12 +697,15 @@ pub(crate) fn pack_raw_planes_wire(
     }
 }
 
-fn downsample_plane_nearest(
+/// Area-averaging (box filter) downsampler for overview planes so small bright biological
+/// features (nuclei, puncta) never drop out or alias when resizing large overviews.
+fn downsample_plane_box(
     src: &[u8],
     src_w: u32,
     src_h: u32,
     dst_w: u32,
     dst_h: u32,
+    pixel_type_code: u32,
     bps: usize,
 ) -> Vec<u8> {
     let sw = src_w as usize;
@@ -709,36 +713,111 @@ fn downsample_plane_nearest(
     let dw = dst_w as usize;
     let dh = dst_h as usize;
     let mut out = vec![0u8; dw * dh * bps];
-    let x_map: Vec<usize> = (0..dw)
-        .map(|dx| (((dx as f64 + 0.5) * (sw as f64) / (dw as f64)) as usize).min(sw.saturating_sub(1)))
+    let x_spans: Vec<(usize, usize)> = (0..dw)
+        .map(|dx| {
+            let x0 = (dx * sw) / dw;
+            let x1 = (((dx + 1) * sw) / dw).max(x0 + 1).min(sw);
+            (x0, x1)
+        })
         .collect();
-    for dy in 0..dh {
-        let sy = (((dy as f64 + 0.5) * (sh as f64) / (dh as f64)) as usize).min(sh.saturating_sub(1));
-        let src_row = &src[sy * sw * bps..(sy + 1) * sw * bps];
-        let dst_row = &mut out[dy * dw * bps..(dy + 1) * dw * bps];
-        match bps {
-            1 => {
-                for (dx, &sx) in x_map.iter().enumerate() {
-                    dst_row[dx] = src_row[sx];
+
+    match pixel_type_code {
+        PIXEL_FLOAT32 => {
+            for dy in 0..dh {
+                let y0 = (dy * sh) / dh;
+                let y1 = (((dy + 1) * sh) / dh).max(y0 + 1).min(sh);
+                let dst_row = &mut out[dy * dw * 4..(dy + 1) * dw * 4];
+                for (dx, &(x0, x1)) in x_spans.iter().enumerate() {
+                    let mut sum = 0.0f64;
+                    let mut cnt = 0u32;
+                    for sy in y0..y1 {
+                        let row_off = sy * sw * 4;
+                        for sx in x0..x1 {
+                            let o = row_off + sx * 4;
+                            let v = f32::from_ne_bytes([src[o], src[o + 1], src[o + 2], src[o + 3]]);
+                            if v.is_finite() {
+                                sum += v as f64;
+                                cnt += 1;
+                            }
+                        }
+                    }
+                    let avg = if cnt > 0 { (sum / cnt as f64) as f32 } else { 0.0 };
+                    dst_row[dx * 4..dx * 4 + 4].copy_from_slice(&avg.to_ne_bytes());
                 }
             }
-            2 => {
-                for (dx, &sx) in x_map.iter().enumerate() {
-                    let s = sx * 2;
-                    let d = dx * 2;
-                    dst_row[d] = src_row[s];
-                    dst_row[d + 1] = src_row[s + 1];
+        }
+        PIXEL_FLOAT16 => {
+            for dy in 0..dh {
+                let y0 = (dy * sh) / dh;
+                let y1 = (((dy + 1) * sh) / dh).max(y0 + 1).min(sh);
+                let dst_row = &mut out[dy * dw * 2..(dy + 1) * dw * 2];
+                for (dx, &(x0, x1)) in x_spans.iter().enumerate() {
+                    let mut sum = 0.0f64;
+                    let mut cnt = 0u32;
+                    for sy in y0..y1 {
+                        let row_off = sy * sw * 2;
+                        for sx in x0..x1 {
+                            let o = row_off + sx * 2;
+                            let v = f16_bits_to_f32(u16::from_ne_bytes([src[o], src[o + 1]]));
+                            if v.is_finite() {
+                                sum += v as f64;
+                                cnt += 1;
+                            }
+                        }
+                    }
+                    let avg = if cnt > 0 { (sum / cnt as f64) as f32 } else { 0.0 };
+                    dst_row[dx * 2..dx * 2 + 2].copy_from_slice(&f32_to_f16_bits(avg).to_ne_bytes());
                 }
             }
-            4 => {
-                for (dx, &sx) in x_map.iter().enumerate() {
-                    let s = sx * 4;
-                    let d = dx * 4;
-                    dst_row[d..d + 4].copy_from_slice(&src_row[s..s + 4]);
+        }
+        PIXEL_UINT16 => {
+            for dy in 0..dh {
+                let y0 = (dy * sh) / dh;
+                let y1 = (((dy + 1) * sh) / dh).max(y0 + 1).min(sh);
+                let dst_row = &mut out[dy * dw * 2..(dy + 1) * dw * 2];
+                for (dx, &(x0, x1)) in x_spans.iter().enumerate() {
+                    let mut sum = 0u64;
+                    let mut cnt = 0u64;
+                    for sy in y0..y1 {
+                        let row_off = sy * sw * 2;
+                        for sx in x0..x1 {
+                            let o = row_off + sx * 2;
+                            sum += u16::from_ne_bytes([src[o], src[o + 1]]) as u64;
+                            cnt += 1;
+                        }
+                    }
+                    let avg = ((sum + cnt / 2) / cnt.max(1)).min(u16::MAX as u64) as u16;
+                    dst_row[dx * 2..dx * 2 + 2].copy_from_slice(&avg.to_ne_bytes());
                 }
             }
-            _ => {
-                for (dx, &sx) in x_map.iter().enumerate() {
+        }
+        PIXEL_UINT8 => {
+            for dy in 0..dh {
+                let y0 = (dy * sh) / dh;
+                let y1 = (((dy + 1) * sh) / dh).max(y0 + 1).min(sh);
+                let dst_row = &mut out[dy * dw..(dy + 1) * dw];
+                for (dx, &(x0, x1)) in x_spans.iter().enumerate() {
+                    let mut sum = 0u32;
+                    let mut cnt = 0u32;
+                    for sy in y0..y1 {
+                        let row_off = sy * sw;
+                        for sx in x0..x1 {
+                            sum += src[row_off + sx] as u32;
+                            cnt += 1;
+                        }
+                    }
+                    dst_row[dx] = ((sum + cnt / 2) / cnt.max(1)).min(255) as u8;
+                }
+            }
+        }
+        _ => {
+            for dy in 0..dh {
+                let sy = (((dy as f64 + 0.5) * (sh as f64) / (dh as f64)) as usize)
+                    .min(sh.saturating_sub(1));
+                let src_row = &src[sy * sw * bps..(sy + 1) * sw * bps];
+                let dst_row = &mut out[dy * dw * bps..(dy + 1) * dw * bps];
+                for (dx, &(x0, x1)) in x_spans.iter().enumerate() {
+                    let sx = ((x0 + x1) / 2).min(sw.saturating_sub(1));
                     let s = sx * bps;
                     let d = dx * bps;
                     dst_row[d..d + bps].copy_from_slice(&src_row[s..s + bps]);
@@ -820,7 +899,7 @@ fn handle_slide_overview_raw(state: &AppState, slide: &OpenedSlide, query: &str)
         };
         let planes = raw_slices
             .par_iter()
-            .map(|&p| downsample_plane_nearest(p, ov.width, ov.height, dw, dh, bps))
+            .map(|&p| downsample_plane_box(p, ov.width, ov.height, dw, dh, ov.pixel_type_code, bps))
             .collect();
         (dw, dh, planes)
     } else {
@@ -833,12 +912,18 @@ fn handle_slide_overview_raw(state: &AppState, slide: &OpenedSlide, query: &str)
         raw_slices
     };
 
+    // Match qupath-rust-core's F16 range guard: stay in full F32 if values exceed 60_000 or
+    // fall into F16's subnormal precision region (0 < max_abs < 2e-4).
     let can_pack_f16 = want_f16
         && ov.pixel_type_code == PIXEL_FLOAT32
         && channels.iter().all(|&c| {
-            ov.stats
-                .get(c as usize)
-                .is_some_and(|st| st.min.is_finite() && st.max.is_finite() && st.min.abs() <= 65504.0 && st.max.abs() <= 65504.0)
+            ov.stats.get(c as usize).is_some_and(|st| {
+                let max_abs = st.min.abs().max(st.max.abs());
+                st.min.is_finite()
+                    && st.max.is_finite()
+                    && max_abs <= 60_000.0
+                    && (max_abs == 0.0 || max_abs >= 2e-4)
+            })
         });
 
     let payload = if can_pack_f16 {

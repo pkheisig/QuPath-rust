@@ -3757,7 +3757,7 @@ impl TiffHandle {
         z: u32,
         t: u32,
     ) -> Result<Arc<crate::cache::OverviewData>, String> {
-        self.get_or_load_overview_inner(handle_id, z, t, false)
+        self.get_or_load_overview_inner(handle_id, z, t, false, true)
     }
 
     /// Background variant of `get_or_load_overview` that routes SMB reads through the dedicated
@@ -3768,7 +3768,17 @@ impl TiffHandle {
         z: u32,
         t: u32,
     ) -> Result<Arc<crate::cache::OverviewData>, String> {
-        self.get_or_load_overview_inner(handle_id, z, t, true)
+        self.get_or_load_overview_inner(handle_id, z, t, true, true)
+    }
+
+    /// Background overview loader that never inserts into `OVERVIEW_RAM` (so thumbnail generation
+    /// for closed slides can never evict the active slide's overview from memory).
+    pub fn load_overview_uncached_bg(
+        &self,
+        z: u32,
+        t: u32,
+    ) -> Result<Arc<crate::cache::OverviewData>, String> {
+        self.get_or_load_overview_inner(0, z, t, true, false)
     }
 
     fn get_or_load_overview_inner(
@@ -3777,6 +3787,7 @@ impl TiffHandle {
         z: u32,
         t: u32,
         background: bool,
+        cache_in_ram: bool,
     ) -> Result<Arc<crate::cache::OverviewData>, String> {
         let level = self.preferred_overview_level();
         let lvl = &self.levels[level];
@@ -3790,8 +3801,10 @@ impl TiffHandle {
             return Err("lowest level too large for overview cache".into());
         }
 
-        if let Some(hit) = crate::cache::get_overview_ram(handle_id, z, t) {
-            return Ok(hit);
+        if cache_in_ram {
+            if let Some(hit) = crate::cache::get_overview_ram(handle_id, z, t) {
+                return Ok(hit);
+            }
         }
 
         // Single-flight deduplication per (handle_id, z, t)
@@ -3821,8 +3834,10 @@ impl TiffHandle {
         };
 
         // Re-check RAM cache after acquiring single-flight lock (another thread may have populated it!)
-        if let Some(hit) = crate::cache::get_overview_ram(handle_id, z, t) {
-            return Ok(hit);
+        if cache_in_ram {
+            if let Some(hit) = crate::cache::get_overview_ram(handle_id, z, t) {
+                return Ok(hit);
+            }
         }
 
         let disk_path = crate::cache::overview_cache_path(
@@ -3836,7 +3851,9 @@ impl TiffHandle {
         if let Some(ref dp) = disk_path {
             if let Some(loaded) = crate::cache::load_overview_disk(dp) {
                 let arc = Arc::new(loaded);
-                crate::cache::put_overview_ram(handle_id, z, t, Arc::clone(&arc));
+                if cache_in_ram {
+                    crate::cache::put_overview_ram(handle_id, z, t, Arc::clone(&arc));
+                }
                 return Ok(arc);
             }
         }
@@ -3911,7 +3928,9 @@ impl TiffHandle {
             stats,
             stats_json,
         });
-        crate::cache::put_overview_ram(handle_id, z, t, Arc::clone(&arc));
+        if cache_in_ram {
+            crate::cache::put_overview_ram(handle_id, z, t, Arc::clone(&arc));
+        }
         if let Some(dp) = disk_path {
             crate::cache::save_overview_disk_async(dp, Arc::clone(&arc));
         }

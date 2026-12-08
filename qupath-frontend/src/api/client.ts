@@ -192,7 +192,8 @@ export const api = {
       disp: parts.length > 0 ? parts.join(',') : 'none',
     })}`;
   },
-  thumbnailUrl: (idx: number, z = 0, t = 0) => `${slide(idx)}/thumbnail.png?${qs({ z, t })}`,
+  thumbnailUrl: (idx: number, z = 0, t = 0, live = false) =>
+    `${slide(idx)}/thumbnail.png?${qs({ z, t, live: live ? 1 : undefined })}`,
   overlayTileUrl: (
     idx: number,
     p: { x: number; y: number; w: number; h: number; ds: number; z: number; t: number; flags: number; fillAlpha: number; hidden: string[] },

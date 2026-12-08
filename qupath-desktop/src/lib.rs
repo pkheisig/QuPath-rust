@@ -1579,7 +1579,12 @@ mod tests {
         assert_eq!(r_thumb.status, 200);
         assert_eq!(r_thumb.body, fake_jpg);
 
-        // 2. Resized + F16 overview-raw returns WIRE_FLOAT16 (4) with capped max_dim
+        // 1b. Live thumbnail (`live=1`, used by minimap) skips thumbnail.jpg and renders a PNG
+        let r_live_thumb = http_call(port, "GET", "/api/slide/0/thumbnail.png?live=1", &auth_hdr, &[]);
+        assert_eq!(r_live_thumb.status, 200);
+        assert!(r_live_thumb.body.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+        // 2. Resized + F16 overview-raw returns WIRE_FLOAT16 (4) with capped max_dim and valid decoded pixels
         let r_ov = http_call(
             port,
             "GET",
@@ -1597,6 +1602,79 @@ mod tests {
         assert_eq!(nc, 4);
         assert_eq!(ptype, api::WIRE_FLOAT16);
         assert_eq!(r_ov.body.len(), 16 + (w as usize) * (h as usize) * 4 * 2);
+
+        // Verify F16 pixels decode cleanly to finite non-zero values matching synthetic data (> 1.0)
+        let mut max_decoded = 0.0f32;
+        for chunk in r_ov.body[16..].chunks_exact(2) {
+            let v = qupath_rust_core::tiff::f16_bits_to_f32(u16::from_le_bytes([chunk[0], chunk[1]]));
+            assert!(v.is_finite(), "decoded F16 value must be finite");
+            if v > max_decoded {
+                max_decoded = v;
+            }
+        }
+        assert!(max_decoded > 1.0, "expected non-trivial synthetic pixel signal, got {max_decoded}");
+
+        request_shutdown(&state);
+        let _ = server_thread.join();
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn background_preloaded_slide_gets_auto_ranged_display_stats() {
+        let base = std::env::temp_dir().join(format!("qupath_preload_stats_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let proj_dir = base.join("proj");
+        let data_dir = base.join("appdata");
+        fs::create_dir_all(&proj_dir).unwrap();
+        fs::create_dir_all(&data_dir).unwrap();
+
+        let tiff0 = proj_dir.join("slide0.ome.tif");
+        let tiff1 = proj_dir.join("slide1.ome.tif");
+        write_synthetic_10ch_f32_bigtiff(&tiff0);
+        write_synthetic_10ch_f32_bigtiff(&tiff1);
+
+        let qpproj = json!({
+            "version": "0.7.0",
+            "images": [
+                {
+                    "entryID": 1,
+                    "imageName": "slide0.ome.tif",
+                    "serverBuilder": { "builderType": "uri", "uri": "slide0.ome.tif" }
+                },
+                {
+                    "entryID": 2,
+                    "imageName": "slide1.ome.tif",
+                    "serverBuilder": { "builderType": "uri", "uri": "slide1.ome.tif" }
+                }
+            ]
+        });
+        fs::write(proj_dir.join("project.qpproj"), serde_json::to_vec_pretty(&qpproj).unwrap()).unwrap();
+
+        let (port, state, server_thread) =
+            start_headless_server(0, data_dir.clone(), None, Some(&proj_dir)).unwrap();
+        let origin = format!("http://127.0.0.1:{port}");
+        let auth_hdr = [
+            ("Origin", origin.as_str()),
+            ("Sec-Fetch-Site", "same-origin"),
+            ("X-QuPath-Token", state.token.as_str()),
+        ];
+
+        // Open Slide 0 (which triggers background neighbor preload of Slide 1 after 500ms)
+        let r_info0 = http_call(port, "GET", "/api/slide/0/info", &auth_hdr, &[]);
+        assert_eq!(r_info0.status, 200);
+        // Wait for background neighbor preload to populate Slide 1
+        std::thread::sleep(std::time::Duration::from_millis(800));
+
+        // Fetch Slide 1 info and verify channels were auto-ranged from overview stats (not fallback 0..1)
+        let r_info1 = http_call(port, "GET", "/api/slide/1/info", &auth_hdr, &[]);
+        assert_eq!(r_info1.status, 200);
+        let info1: Value = serde_json::from_slice(&r_info1.body).unwrap();
+        let ch0 = &info1["channels"][0];
+        let max0 = ch0["max"].as_f64().unwrap();
+        assert!(
+            max0 > 5.0,
+            "preloaded Slide 1 ch0 max should reflect overview stats (> 5.0), got {max0}"
+        );
 
         request_shutdown(&state);
         let _ = server_thread.join();

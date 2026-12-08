@@ -156,7 +156,9 @@ function pumpThumbs(): void {
       .then((blob) => {
         if (projAtStart !== thumbProjectKey || ctrl.signal.aborted) return;
         const objUrl = blob && blob.size > 0 ? URL.createObjectURL(blob) : null;
-        thumbCache.set(job.key, objUrl);
+        if (objUrl) {
+          thumbCache.set(job.key, objUrl);
+        }
         if (!job.cancelled) job.resolve(objUrl);
       })
       .catch(() => {
@@ -173,7 +175,7 @@ function pumpThumbs(): void {
 }
 
 function Thumb({ entry, projectKey }: { entry: ProjectEntry; projectKey: string }) {
-  const cacheKey = `${projectKey}:${entry.index}`;
+  const cacheKey = `${projectKey}:${entry.id}:${entry.image_path}`;
   const [src, setSrc] = useState<string | null>(() => thumbCache.get(cacheKey) ?? null);
 
   useEffect(() => {
@@ -204,6 +206,7 @@ function Thumb({ entry, projectKey }: { entry: ProjectEntry; projectKey: string 
 
 function ProjectTab() {
   const project = useStore((s) => s.project);
+  const projectRev = useStore((s) => s.projectRev);
   const slideIndex = useStore((s) => s.slideIndex);
   const loading = useStore((s) => s.projectLoading);
   const [query, setQuery] = useState('');
@@ -281,7 +284,7 @@ function ProjectTab() {
                     onClick={() => void selectSlide(e.index)}
                     title={e.image_path}
                   >
-                    <Thumb entry={e} projectKey={project.path} />
+                    <Thumb entry={e} projectKey={`${projectRev}:${project.path}`} />
                     <span className="qp-tree-text">{e.name}</span>
                   </button>
                 );

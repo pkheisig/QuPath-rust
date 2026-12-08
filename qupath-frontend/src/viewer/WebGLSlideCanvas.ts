@@ -681,11 +681,20 @@ export class WebGLSlideCanvas {
     if (!src?.viewportUrl || this.lost || this.destroyed || this.display.channels.length === 0) return;
     const g = src.geometry;
     // When zoomed out to overview level (and within GPU channel limit), the GPU overview texture
-    // already renders at 0 ms with live B&C uniforms — skip network entirely!
+    // renders at 0 ms with live B&C uniforms — skip network ONLY when the overview texture is at
+    // least as sharp as the current screen demand (so downsampled overviews or single-level images
+    // seamlessly fall through to full-resolution viewport-rgba as soon as the user zooms in).
+    const ov = this.overview;
+    const ovLevel = src.overviewLevel !== undefined ? g.levels.find((l) => l.level === src.overviewLevel) : undefined;
+    const ovFullRes = !!ov && !!ovLevel && ov.width >= ovLevel.width && ov.height >= ovLevel.height;
+    const effDprCheck = Math.min(this.dpr, 1.5);
+    const ovDs = ov ? Math.max(g.width / Math.max(1, ov.width), g.height / Math.max(1, ov.height)) : Infinity;
+    const ovSharpEnough = ovFullRes || (!!ov && this.camera.ds / effDprCheck >= ovDs * 0.95);
     if (
-      this.overview &&
+      ov &&
       src.overviewLevel !== undefined &&
       target.level === src.overviewLevel &&
+      ovSharpEnough &&
       this.display.channels.length <= MAX_CHANNELS
     ) {
       this.vpImage = null;

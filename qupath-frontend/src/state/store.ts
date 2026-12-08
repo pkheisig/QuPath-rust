@@ -63,6 +63,7 @@ export interface ConfirmRequest {
 export interface AppState {
   status: Status | null;
   project: Project | null;
+  projectRev: number;
   projectLoading: boolean;
   slideIndex: number;
   info: SlideInfo | null;
@@ -125,6 +126,7 @@ function readNumber(key: string, fallback: number): number {
 const initial: AppState = {
   status: null,
   project: null,
+  projectRev: 0,
   projectLoading: false,
   slideIndex: -1,
   info: null,

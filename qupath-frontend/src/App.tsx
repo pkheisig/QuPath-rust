@@ -41,7 +41,9 @@ export function App() {
     const pending = window.__qupathPendingPath;
     if (pending) {
       window.__qupathPendingPath = null;
+      // Load status too so recent projects and Classic QuPath menu stay populated.
       void openProjectPath(pending);
+      void loadStatus();
     } else {
       void loadStatus();
     }

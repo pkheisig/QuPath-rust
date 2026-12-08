@@ -41,7 +41,8 @@ export async function loadStatus(): Promise<void> {
   try {
     const status = await api.status();
     setState({ status });
-    if (status.current_project_path && !getState().project) {
+    const cur = getState();
+    if (status.current_project_path && !cur.project && !cur.projectLoading) {
       await openProjectPath(status.current_project_path, true);
     }
   } catch (e) {
@@ -56,6 +57,7 @@ function applyProject(project: Project): void {
   hitCtrl?.abort();
   setState((s) => ({
     project,
+    projectRev: s.projectRev + 1,
     projectLoading: false,
     slideIndex: -1,
     infoLoading: false,
