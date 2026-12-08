@@ -159,6 +159,7 @@ struct PrefetchJob {
 pub struct SlideManager {
     data_dir: PathBuf,
     project: RwLock<Option<LoadedProject>>,
+    project_open_gen: AtomicU64,
     slides: Mutex<HashMap<usize, Arc<OpenedSlide>>>,
     lru_tick: AtomicU64,
     last_fg_slide: AtomicU64,
@@ -220,6 +221,7 @@ impl SlideManager {
         Self {
             data_dir,
             project: RwLock::new(None),
+            project_open_gen: AtomicU64::new(0),
             slides: Mutex::new(HashMap::new()),
             lru_tick: AtomicU64::new(1),
             last_fg_slide: AtomicU64::new(u64::MAX),
@@ -234,13 +236,33 @@ impl SlideManager {
         self.project.read().clone()
     }
 
-    pub fn set_project(&self, proj: LoadedProject) {
-        {
-            let mut p = self.project.write();
-            *p = Some(proj);
+    /// Claim a generation token for a project open/pick operation.
+    /// When `client_seq` is supplied, advances `project_open_gen` monotonically to `client_seq`
+    /// and returns `None` immediately if a newer sequence has already started.
+    /// When `client_seq` is `None`, allocates the next server-side generation.
+    pub fn begin_project_open(&self, client_seq: Option<u64>) -> Option<u64> {
+        match client_seq {
+            Some(seq) if seq > 0 => {
+                let prev = self.project_open_gen.fetch_max(seq, Ordering::AcqRel);
+                if prev >= seq {
+                    None
+                } else {
+                    Some(seq)
+                }
+            }
+            _ => Some(self.project_open_gen.fetch_add(1, Ordering::AcqRel) + 1),
         }
-        // Evict all previously opened slide handles cleanly
+    }
+
+    /// Commit `proj` only if `open_gen` is still the latest project-open generation (checked under
+    /// the project write lock so overlapping opens can never overwrite a newer project).
+    pub fn commit_project_if_latest(&self, open_gen: u64, proj: LoadedProject) -> bool {
         let old: Vec<Arc<OpenedSlide>> = {
+            let mut p = self.project.write();
+            if self.project_open_gen.load(Ordering::Acquire) != open_gen {
+                return false;
+            }
+            *p = Some(proj);
             let mut map = self.slides.lock();
             map.drain().map(|(_, v)| v).collect()
         };
@@ -248,6 +270,12 @@ impl SlideManager {
         self.preloading_set.lock().clear();
         self.preloaded_done.lock().clear();
         drop(old);
+        true
+    }
+
+    pub fn set_project(&self, proj: LoadedProject) {
+        let open_gen = self.project_open_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        let _ = self.commit_project_if_latest(open_gen, proj);
     }
 
     /// Lazily open slide `idx`, reusing an already-opened handle or loading from disk/SMB +

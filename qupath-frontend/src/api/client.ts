@@ -119,8 +119,10 @@ export function applyAnnotationChange(list: Annotation[], r: AnnotationChange): 
 export const api = {
   status: () => getJson<Status>('/api/status'),
 
-  pickProject: () => postJson<Project | { cancelled: true }>('/api/project/pick').then(normProject),
-  openProject: (path: string) => postJson<Project>('/api/project/open', { path }).then(normProject),
+  pickProject: (seq?: number) =>
+    postJson<Project | { cancelled: true }>('/api/project/pick', seq !== undefined ? { seq } : {}).then(normProject),
+  openProject: (path: string, seq?: number) =>
+    postJson<Project>('/api/project/open', seq !== undefined ? { path, seq } : { path }).then(normProject),
   openClassic: (path?: string) => postJson<{ ok: boolean }>('/api/project/open-classic', path ? { path } : {}),
 
   info: (idx: number, signal?: AbortSignal) =>

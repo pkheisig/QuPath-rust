@@ -1751,4 +1751,62 @@ mod tests {
         let _ = server_thread.join();
         let _ = fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn overlapping_project_opens_keep_latest_project() {
+        let base = std::env::temp_dir().join(format!("qupath_open_seq_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let dir_a = base.join("proj_a");
+        let dir_b = base.join("proj_b");
+        let data_dir = base.join("appdata");
+        fs::create_dir_all(&dir_a).unwrap();
+        fs::create_dir_all(&dir_b).unwrap();
+        fs::create_dir_all(&data_dir).unwrap();
+
+        let proj_a_path = dir_a.join("project.qpproj");
+        let proj_b_path = dir_b.join("project.qpproj");
+        fs::write(&proj_a_path, br#"{"version":"0.7.0","images":[]}"#).unwrap();
+        fs::write(&proj_b_path, br#"{"version":"0.7.0","images":[]}"#).unwrap();
+
+        let (port, state, server_thread) =
+            start_headless_server(0, data_dir.clone(), None, None).unwrap();
+        let origin = format!("http://127.0.0.1:{port}");
+        let auth_hdr = [
+            ("Origin", origin.as_str()),
+            ("Sec-Fetch-Site", "same-origin"),
+            ("X-QuPath-Token", state.token.as_str()),
+        ];
+
+        // 1. Direct SlideManager out-of-order commit: gen 1 starts, gen 2 starts & commits, gen 1 finishes last
+        let g1 = state.slides.begin_project_open(Some(1)).unwrap();
+        let g2 = state.slides.begin_project_open(Some(2)).unwrap();
+        let loaded_a = project::open_project_or_slide(&proj_a_path).unwrap();
+        let loaded_b = project::open_project_or_slide(&proj_b_path).unwrap();
+        assert!(state.slides.commit_project_if_latest(g2, loaded_b));
+        assert!(!state.slides.commit_project_if_latest(g1, loaded_a));
+        assert_eq!(
+            PathBuf::from(state.slides.current_project().unwrap().path),
+            proj_b_path
+        );
+
+        // 2. HTTP endpoint rejects stale seq (3 after 4) with 409 and preserves project B
+        let open_b = json!({ "path": proj_b_path.to_string_lossy(), "seq": 4 }).to_string();
+        let r_b = http_call(port, "POST", "/api/project/open", &auth_hdr, open_b.as_bytes());
+        assert_eq!(r_b.status, 200);
+
+        let open_a_stale = json!({ "path": proj_a_path.to_string_lossy(), "seq": 3 }).to_string();
+        let r_a = http_call(port, "POST", "/api/project/open", &auth_hdr, open_a_stale.as_bytes());
+        assert_eq!(r_a.status, 409);
+
+        let r_status = http_call(port, "GET", "/api/status", &auth_hdr, &[]);
+        let status_v: Value = serde_json::from_slice(&r_status.body).unwrap();
+        assert_eq!(
+            PathBuf::from(status_v["current_project_path"].as_str().unwrap()),
+            proj_b_path
+        );
+
+        request_shutdown(&state);
+        let _ = server_thread.join();
+        let _ = fs::remove_dir_all(&base);
+    }
 }

@@ -91,7 +91,7 @@ export async function pickProject(): Promise<void> {
   const seq = ++openSeq;
   setState({ projectLoading: true });
   try {
-    const res = await api.pickProject();
+    const res = await api.pickProject(seq);
     if (seq !== openSeq) return;
     // The backend sends `cancelled: false` alongside a picked project.
     if (!('entries' in res)) {
@@ -100,7 +100,7 @@ export async function pickProject(): Promise<void> {
     }
     applyProject(res);
   } catch (e) {
-    if (seq !== openSeq) return;
+    if (seq !== openSeq || (e instanceof ApiError && e.status === 409)) return;
     setState({ projectLoading: false });
     reportError(e);
   }
@@ -112,11 +112,11 @@ export async function openProjectPath(path: string, quiet = false): Promise<void
   const seq = ++openSeq;
   setState({ projectLoading: true });
   try {
-    const proj = await api.openProject(trimmed);
+    const proj = await api.openProject(trimmed, seq);
     if (seq !== openSeq) return;
     applyProject(proj);
   } catch (e) {
-    if (seq !== openSeq) return;
+    if (seq !== openSeq || (e instanceof ApiError && e.status === 409)) return;
     setState({ projectLoading: false });
     if (!quiet) reportError(e);
   }

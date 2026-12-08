@@ -150,7 +150,7 @@ pub fn handle_api(
     let rest = path.strip_prefix("/api/").unwrap_or("");
     match (method, rest) {
         ("GET", "status") => handle_status(state),
-        ("POST", "project/pick") => handle_project_pick(state),
+        ("POST", "project/pick") => handle_project_pick(state, body),
         ("POST", "project/open") => handle_project_open(state, body),
         ("POST", "project/open-classic") => handle_project_open_classic(state, body),
         _ => {
@@ -186,7 +186,13 @@ fn handle_status(state: &AppState) -> ApiResponse {
     }))
 }
 
-fn handle_project_pick(state: &AppState) -> ApiResponse {
+fn handle_project_pick(state: &AppState, body: &[u8]) -> ApiResponse {
+    let client_seq = serde_json::from_slice::<Value>(body)
+        .ok()
+        .and_then(|v| v.get("seq").and_then(|s| s.as_u64()));
+    let Some(open_gen) = state.slides.begin_project_open(client_seq) else {
+        return ApiResponse::err_json("409 Conflict", "Project open request superseded");
+    };
     let start_dir = state
         .slides
         .current_project()
@@ -197,9 +203,12 @@ fn handle_project_pick(state: &AppState) -> ApiResponse {
     };
     match open_project_or_slide(&chosen_path) {
         Ok(proj) => {
-            let _ = record_recent_project(&state.data_dir, &proj.path);
+            let path_for_recent = proj.path.clone();
             let payload = project_to_json(&proj, Some(false));
-            state.slides.set_project(proj);
+            if !state.slides.commit_project_if_latest(open_gen, proj) {
+                return ApiResponse::err_json("409 Conflict", "Project open request superseded");
+            }
+            let _ = record_recent_project(&state.data_dir, &path_for_recent);
             ApiResponse::ok_json(&payload)
         }
         Err(e) => ApiResponse::err_json("400 Bad Request", e),
@@ -216,11 +225,18 @@ fn handle_project_open(state: &AppState, body: &[u8]) -> ApiResponse {
     if path_str.is_empty() {
         return ApiResponse::err_json("400 Bad Request", "Empty `path` field");
     }
+    let client_seq = val.get("seq").and_then(|s| s.as_u64());
+    let Some(open_gen) = state.slides.begin_project_open(client_seq) else {
+        return ApiResponse::err_json("409 Conflict", "Project open request superseded");
+    };
     match open_project_or_slide(Path::new(path_str)) {
         Ok(proj) => {
-            let _ = record_recent_project(&state.data_dir, &proj.path);
+            let path_for_recent = proj.path.clone();
             let payload = project_to_json(&proj, None);
-            state.slides.set_project(proj);
+            if !state.slides.commit_project_if_latest(open_gen, proj) {
+                return ApiResponse::err_json("409 Conflict", "Project open request superseded");
+            }
+            let _ = record_recent_project(&state.data_dir, &path_for_recent);
             ApiResponse::ok_json(&payload)
         }
         Err(e) => ApiResponse::err_json("400 Bad Request", e),
