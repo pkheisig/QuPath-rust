@@ -1784,8 +1784,9 @@ mod tests {
         fs::write(&proj_a_path, br#"{"version":"0.7.0","images":[]}"#).unwrap();
         fs::write(&proj_b_path, br#"{"version":"0.7.0","images":[]}"#).unwrap();
 
+        // Start WITH initial_project (matching `--project <path>`) so project_open_gen starts at 1
         let (port, state, server_thread) =
-            start_headless_server(0, data_dir.clone(), None, None).unwrap();
+            start_headless_server(0, data_dir.clone(), None, Some(&proj_a_path)).unwrap();
         let origin = format!("http://127.0.0.1:{port}");
         let auth_hdr = [
             ("Origin", origin.as_str()),
@@ -1793,9 +1794,19 @@ mod tests {
             ("X-QuPath-Token", state.token.as_str()),
         ];
 
-        // 1. Direct SlideManager out-of-order commit: gen 1 starts, gen 2 starts & commits, gen 1 finishes last
-        let g1 = state.slides.begin_project_open(Some(1)).unwrap();
-        let g2 = state.slides.begin_project_open(Some(2)).unwrap();
+        // 1. Startup project open from fresh page session (`seq: 1`) must succeed with 200 (not 409!)
+        let open_startup = json!({
+            "path": proj_a_path.to_string_lossy(),
+            "client_id": "tab-1",
+            "seq": 1
+        })
+        .to_string();
+        let r_startup = http_call(port, "POST", "/api/project/open", &auth_hdr, open_startup.as_bytes());
+        assert_eq!(r_startup.status, 200, "startup seq=1 must not clash with server initial_project");
+
+        // 2. Direct SlideManager out-of-order commit: gen 1 starts, gen 2 starts & commits, gen 1 finishes last
+        let g1 = state.slides.begin_project_open(Some("tab-1"), Some(2)).unwrap();
+        let g2 = state.slides.begin_project_open(Some("tab-1"), Some(3)).unwrap();
         let loaded_a = project::open_project_or_slide(&proj_a_path).unwrap();
         let loaded_b = project::open_project_or_slide(&proj_b_path).unwrap();
         assert!(state.slides.commit_project_if_latest(g2, loaded_b));
@@ -1805,12 +1816,22 @@ mod tests {
             proj_b_path
         );
 
-        // 2. HTTP endpoint rejects stale seq (3 after 4) with 409 and preserves project B
-        let open_b = json!({ "path": proj_b_path.to_string_lossy(), "seq": 4 }).to_string();
+        // 3. HTTP endpoint rejects stale seq from the same client session (`seq: 2` after `seq: 4`) with 409
+        let open_b = json!({
+            "path": proj_b_path.to_string_lossy(),
+            "client_id": "tab-1",
+            "seq": 4
+        })
+        .to_string();
         let r_b = http_call(port, "POST", "/api/project/open", &auth_hdr, open_b.as_bytes());
         assert_eq!(r_b.status, 200);
 
-        let open_a_stale = json!({ "path": proj_a_path.to_string_lossy(), "seq": 3 }).to_string();
+        let open_a_stale = json!({
+            "path": proj_a_path.to_string_lossy(),
+            "client_id": "tab-1",
+            "seq": 2
+        })
+        .to_string();
         let r_a = http_call(port, "POST", "/api/project/open", &auth_hdr, open_a_stale.as_bytes());
         assert_eq!(r_a.status, 409);
 
@@ -1819,6 +1840,22 @@ mod tests {
         assert_eq!(
             PathBuf::from(status_v["current_project_path"].as_str().unwrap()),
             proj_b_path
+        );
+
+        // 4. Page reload / new client session (`tab-2`) starting again at `seq: 1` must succeed with 200
+        let open_reloaded = json!({
+            "path": proj_a_path.to_string_lossy(),
+            "client_id": "tab-2",
+            "seq": 1
+        })
+        .to_string();
+        let r_reloaded = http_call(port, "POST", "/api/project/open", &auth_hdr, open_reloaded.as_bytes());
+        assert_eq!(r_reloaded.status, 200, "reloaded frontend starting at seq=1 must succeed");
+        let r_status2 = http_call(port, "GET", "/api/status", &auth_hdr, &[]);
+        let status_v2: Value = serde_json::from_slice(&r_status2.body).unwrap();
+        assert_eq!(
+            PathBuf::from(status_v2["current_project_path"].as_str().unwrap()),
+            proj_a_path
         );
 
         request_shutdown(&state);

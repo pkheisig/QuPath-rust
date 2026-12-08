@@ -85,13 +85,17 @@ function applyProject(project: Project): void {
   if (project.entries.length > 0) void selectSlide(project.entries[0].index);
 }
 
+const CLIENT_ID =
+  typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+    ? crypto.randomUUID()
+    : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 let openSeq = 0;
 
 export async function pickProject(): Promise<void> {
   const seq = ++openSeq;
   setState({ projectLoading: true });
   try {
-    const res = await api.pickProject(seq);
+    const res = await api.pickProject(CLIENT_ID, seq);
     if (seq !== openSeq) return;
     // The backend sends `cancelled: false` alongside a picked project.
     if (!('entries' in res)) {
@@ -100,8 +104,9 @@ export async function pickProject(): Promise<void> {
     }
     applyProject(res);
   } catch (e) {
-    if (seq !== openSeq || (e instanceof ApiError && e.status === 409)) return;
+    if (seq !== openSeq) return;
     setState({ projectLoading: false });
+    if (e instanceof ApiError && e.status === 409) return;
     reportError(e);
   }
 }
@@ -112,12 +117,13 @@ export async function openProjectPath(path: string, quiet = false): Promise<void
   const seq = ++openSeq;
   setState({ projectLoading: true });
   try {
-    const proj = await api.openProject(trimmed, seq);
+    const proj = await api.openProject(trimmed, CLIENT_ID, seq);
     if (seq !== openSeq) return;
     applyProject(proj);
   } catch (e) {
-    if (seq !== openSeq || (e instanceof ApiError && e.status === 409)) return;
+    if (seq !== openSeq) return;
     setState({ projectLoading: false });
+    if (e instanceof ApiError && e.status === 409) return;
     if (!quiet) reportError(e);
   }
 }

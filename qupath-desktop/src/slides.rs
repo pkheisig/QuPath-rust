@@ -160,6 +160,7 @@ pub struct SlideManager {
     data_dir: PathBuf,
     project: RwLock<Option<LoadedProject>>,
     project_open_gen: AtomicU64,
+    client_open_seq: Mutex<(Option<String>, u64)>,
     slides: Mutex<HashMap<usize, Arc<OpenedSlide>>>,
     lru_tick: AtomicU64,
     last_fg_slide: AtomicU64,
@@ -222,6 +223,7 @@ impl SlideManager {
             data_dir,
             project: RwLock::new(None),
             project_open_gen: AtomicU64::new(0),
+            client_open_seq: Mutex::new((None, 0)),
             slides: Mutex::new(HashMap::new()),
             lru_tick: AtomicU64::new(1),
             last_fg_slide: AtomicU64::new(u64::MAX),
@@ -236,22 +238,26 @@ impl SlideManager {
         self.project.read().clone()
     }
 
-    /// Claim a generation token for a project open/pick operation.
-    /// When `client_seq` is supplied, advances `project_open_gen` monotonically to `client_seq`
-    /// and returns `None` immediately if a newer sequence has already started.
-    /// When `client_seq` is `None`, allocates the next server-side generation.
-    pub fn begin_project_open(&self, client_seq: Option<u64>) -> Option<u64> {
-        match client_seq {
-            Some(seq) if seq > 0 => {
-                let prev = self.project_open_gen.fetch_max(seq, Ordering::AcqRel);
-                if prev >= seq {
-                    None
-                } else {
-                    Some(seq)
+    /// Claim a server-allocated generation token for a project open/pick operation.
+    /// Ordering by `(client_id, client_seq)` is scoped to a single frontend page session so
+    /// `--project` startup opens, page reloads, or second windows starting at `seq = 1` never
+    /// clash with prior opens, while out-of-order requests from the same page session are rejected.
+    pub fn begin_project_open(&self, client_id: Option<&str>, client_seq: Option<u64>) -> Option<u64> {
+        if let (Some(cid), Some(seq)) = (client_id.filter(|s| !s.is_empty()), client_seq.filter(|&s| s > 0)) {
+            let mut guard = self.client_open_seq.lock();
+            if guard.0.as_deref() == Some(cid) {
+                if guard.1 >= seq {
+                    return None;
                 }
+                guard.1 = seq;
+            } else {
+                guard.0 = Some(cid.to_string());
+                guard.1 = seq;
             }
-            _ => Some(self.project_open_gen.fetch_add(1, Ordering::AcqRel) + 1),
+            let open_gen = self.project_open_gen.fetch_add(1, Ordering::AcqRel) + 1;
+            return Some(open_gen);
         }
+        Some(self.project_open_gen.fetch_add(1, Ordering::AcqRel) + 1)
     }
 
     /// Commit `proj` only if `open_gen` is still the latest project-open generation (checked under

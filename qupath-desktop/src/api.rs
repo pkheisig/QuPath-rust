@@ -187,10 +187,14 @@ fn handle_status(state: &AppState) -> ApiResponse {
 }
 
 fn handle_project_pick(state: &AppState, body: &[u8]) -> ApiResponse {
-    let client_seq = serde_json::from_slice::<Value>(body)
-        .ok()
+    let parsed = serde_json::from_slice::<Value>(body).ok();
+    let client_id = parsed
+        .as_ref()
+        .and_then(|v| v.get("client_id").and_then(|s| s.as_str()));
+    let client_seq = parsed
+        .as_ref()
         .and_then(|v| v.get("seq").and_then(|s| s.as_u64()));
-    let Some(open_gen) = state.slides.begin_project_open(client_seq) else {
+    let Some(open_gen) = state.slides.begin_project_open(client_id, client_seq) else {
         return ApiResponse::err_json("409 Conflict", "Project open request superseded");
     };
     let start_dir = state
@@ -225,8 +229,9 @@ fn handle_project_open(state: &AppState, body: &[u8]) -> ApiResponse {
     if path_str.is_empty() {
         return ApiResponse::err_json("400 Bad Request", "Empty `path` field");
     }
+    let client_id = val.get("client_id").and_then(|s| s.as_str());
     let client_seq = val.get("seq").and_then(|s| s.as_u64());
-    let Some(open_gen) = state.slides.begin_project_open(client_seq) else {
+    let Some(open_gen) = state.slides.begin_project_open(client_id, client_seq) else {
         return ApiResponse::err_json("409 Conflict", "Project open request superseded");
     };
     match open_project_or_slide(Path::new(path_str)) {
