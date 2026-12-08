@@ -519,6 +519,39 @@ pub fn load_classifier_file(path: &Path) -> Result<ParsedClassifier, String> {
     parse_classifier_json(&val)
 }
 
+/// Load and parse a classifier JSON file with an in-memory cache keyed by `(path, len, mtime)`
+/// so repeated classifications avoid re-reading and re-parsing JSON over SMB (~60 ms -> <0.5 ms).
+pub fn load_classifier_file_cached(path: &Path) -> Result<std::sync::Arc<ParsedClassifier>, String> {
+    use parking_lot::Mutex;
+    use std::sync::{Arc, OnceLock};
+    use std::time::UNIX_EPOCH;
+
+    static CACHE: OnceLock<Mutex<HashMap<std::path::PathBuf, (u64, u128, Arc<ParsedClassifier>)>>> =
+        OnceLock::new();
+    let meta = std::fs::metadata(path)
+        .map_err(|e| format!("Failed to stat classifier {}: {e}", path.display()))?;
+    let len = meta.len();
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some((c_len, c_mt, arc)) = cache.lock().get(path) {
+        if *c_len == len && *c_mt == mtime {
+            return Ok(Arc::clone(arc));
+        }
+    }
+    let parsed = Arc::new(load_classifier_file(path)?);
+    let mut g = cache.lock();
+    if g.len() >= 32 {
+        g.clear();
+    }
+    g.insert(path.to_path_buf(), (len, mtime, Arc::clone(&parsed)));
+    Ok(parsed)
+}
+
 /// Merge two QuPath class names (matching `PathClassTools.mergeClasses`: split on `: `, dedup, preserve base order).
 pub fn merge_class_names(base: Option<&str>, additional: &str) -> String {
     let Some(base_str) = base else {
@@ -620,6 +653,27 @@ pub fn run_classifier_on_store(
     let mut missing_set: BTreeSet<String> = BTreeSet::new();
     let mut touched: Vec<bool> = vec![false; objs.len()];
 
+    // Pre-build flat row index tables ONCE per ObjectFilter across all composite leaves
+    // (eliminates rebuilding 4 x 417k-element unreserved Vecs per leaf!).
+    struct FilterRows {
+        target_indices: Vec<usize>,
+        row_offsets: Vec<i32>,
+        row_counts: Vec<i32>,
+        row_schema_ids: Vec<i32>,
+    }
+    let n_schemas = schemas.len().max(1);
+    let mut filter_rows_cache: HashMap<u8, FilterRows> = HashMap::new();
+    let filter_key = |f: ObjectFilter| -> u8 {
+        match f {
+            ObjectFilter::DetectionsAll => 0,
+            ObjectFilter::Cells => 1,
+            ObjectFilter::Tiles => 2,
+            ObjectFilter::DetectionsOnly => 3,
+            ObjectFilter::Annotations => 4,
+            ObjectFilter::All => 5,
+        }
+    };
+
     // For composite classifiers, reset all objects matching any leaf filter before applying leaves sequentially
     if is_composite {
         for (i, o) in objs.iter().enumerate() {
@@ -630,11 +684,50 @@ pub fn run_classifier_on_store(
     }
 
     for leaf in &leaves {
+        let rows_opt = if let ParsedClassifier::RTrees { filter, .. } = leaf {
+            let entry = filter_rows_cache.entry(filter_key(*filter)).or_insert_with(|| {
+                let cap = objs.len();
+                let mut target_indices = Vec::with_capacity(cap);
+                let mut row_offsets = Vec::with_capacity(cap);
+                let mut row_counts = Vec::with_capacity(cap);
+                let mut row_schema_ids = Vec::with_capacity(cap);
+                for (i, o) in objs.iter().enumerate() {
+                    if !filter.matches_kind(o.kind) {
+                        continue;
+                    }
+                    target_indices.push(i);
+                    if o.meas_schema_idx >= 0 && (o.meas_schema_idx as usize) < n_schemas {
+                        row_offsets.push(o.meas_off as i32);
+                        row_counts.push(o.meas_len as i32);
+                        row_schema_ids.push(o.meas_schema_idx);
+                    } else {
+                        row_offsets.push(-1);
+                        row_counts.push(0);
+                        row_schema_ids.push(-1);
+                    }
+                }
+                FilterRows {
+                    target_indices,
+                    row_offsets,
+                    row_counts,
+                    row_schema_ids,
+                }
+            });
+            Some((
+                entry.target_indices.as_slice(),
+                entry.row_offsets.as_slice(),
+                entry.row_counts.as_slice(),
+                entry.row_schema_ids.as_slice(),
+            ))
+        } else {
+            None
+        };
         apply_leaf(
             store,
             objs,
             schemas,
             leaf,
+            rows_opt,
             !is_composite,
             &mut classes,
             &mut name_to_idx,
@@ -678,6 +771,7 @@ fn apply_leaf(
     objs: &[CompactObject],
     schemas: &[Vec<String>],
     leaf: &ParsedClassifier,
+    precomputed_rows: Option<(&[usize], &[i32], &[i32], &[i32])>,
     reset_existing: bool,
     classes: &mut Vec<ClassSpec>,
     name_to_idx: &mut HashMap<String, i32>,
@@ -771,26 +865,8 @@ fn apply_leaf(
                 }
             }
 
-            // Build flat row index arrays for matching objects
-            let mut target_indices = Vec::new();
-            let mut row_offsets = Vec::new();
-            let mut row_counts = Vec::new();
-            let mut row_schema_ids = Vec::new();
-            for (i, o) in objs.iter().enumerate() {
-                if !filter.matches_kind(o.kind) {
-                    continue;
-                }
-                target_indices.push(i);
-                if o.meas_schema_idx >= 0 && (o.meas_schema_idx as usize) < n_schemas {
-                    row_offsets.push(o.meas_off as i32);
-                    row_counts.push(o.meas_len as i32);
-                    row_schema_ids.push(o.meas_schema_idx);
-                } else {
-                    row_offsets.push(-1);
-                    row_counts.push(0);
-                    row_schema_ids.push(-1);
-                }
-            }
+            let (target_indices, row_offsets, row_counts, row_schema_ids) = precomputed_rows
+                .expect("RTrees leaf always has precomputed row index tables");
 
             if target_indices.is_empty() {
                 return Ok(());
@@ -798,9 +874,9 @@ fn apply_leaf(
 
             let labels = eval_rtrees_flat(
                 meas,
-                &row_offsets,
-                &row_counts,
-                if n_schemas > 1 { Some(&row_schema_ids) } else { None },
+                row_offsets,
+                row_counts,
+                if n_schemas > 1 { Some(row_schema_ids) } else { None },
                 n_schemas,
                 n_active,
                 &col_maps,

@@ -65,9 +65,14 @@ precision highp float;
 in vec2 vUv;
 out vec4 outColor;
 uniform highp sampler2D uTex;
+uniform float uGamma;
+uniform int uInvert;
 uniform float uOpacity;
 void main() {
-  outColor = vec4(texture(uTex, vUv).rgb, uOpacity);
+  vec3 c = texture(uTex, vUv).rgb;
+  if (uInvert == 1) c = 1.0 - c;
+  if (abs(uGamma - 1.0) > 1e-4) c = pow(max(c, vec3(0.0)), vec3(uGamma));
+  outColor = vec4(c, uOpacity);
 }`;
   }
   const head = `#version 300 es

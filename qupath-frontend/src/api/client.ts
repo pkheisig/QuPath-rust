@@ -120,6 +120,7 @@ function normChange(r: AnnotationChange): AnnotationChange {
     ...r,
     annotation: r.annotation ? normAnnotation(r.annotation) : undefined,
     annotations: r.annotations ? r.annotations.map(normAnnotation) : undefined,
+    class_counts: r.class_counts ? r.class_counts.map(withColor) : undefined,
   };
 }
 
@@ -257,7 +258,7 @@ export const api = {
         max_y: Math.ceil(b.maxY),
         z,
         t,
-        max: 8000,
+        max: 1500,
       })}`,
       signal,
     );

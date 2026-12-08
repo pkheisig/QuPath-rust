@@ -136,7 +136,7 @@ export function SlideViewer() {
   );
 
   const applyCamera = useCallback(
-    (next: Camera, opts?: { interactive?: boolean; sync?: boolean }) => {
+    (next: Camera, opts?: { interactive?: boolean; sync?: boolean; immediateAnn?: boolean }) => {
       const i = getState().info;
       const c = i ? clampCamera(next, i.width, i.height, vp.current) : next;
       cam.current = c;
@@ -155,7 +155,7 @@ export function SlideViewer() {
         setView({ ds: c.ds });
       }
       if (!interactive) {
-        maybeRefreshAnnotations(c.ds, false);
+        maybeRefreshAnnotations(c.ds, opts?.immediateAnn ?? false);
       }
     },
     [notifyCamListeners, maybeRefreshAnnotations],
@@ -179,7 +179,7 @@ export function SlideViewer() {
     window.clearTimeout(settleTimer.current);
     glCanvas.current?.setInteraction('idle');
     overlay.current?.setInteracting(false);
-    applyCamera(fitCamera(i.width, i.height, vp.current));
+    applyCamera(fitCamera(i.width, i.height, vp.current), { immediateAnn: true });
   }, [applyCamera, stopAnim]);
 
   const showBBox = useCallback(
@@ -191,7 +191,7 @@ export function SlideViewer() {
       const w = Math.max(b[2] - b[0], 1);
       const h = Math.max(b[3] - b[1], 1);
       const ds = Math.max(w / (vp.current.width * 0.7), h / (vp.current.height * 0.7), 0.25);
-      applyCamera({ cx: (b[0] + b[2]) / 2, cy: (b[1] + b[3]) / 2, ds });
+      applyCamera({ cx: (b[0] + b[2]) / 2, cy: (b[1] + b[3]) / 2, ds }, { immediateAnn: true });
     },
     [applyCamera, stopAnim],
   );
@@ -208,7 +208,7 @@ export function SlideViewer() {
       fit,
       oneToOne: () => {
         resetIdle();
-        applyCamera({ ...cam.current, ds: 1 });
+        applyCamera({ ...cam.current, ds: 1 }, { immediateAnn: true });
       },
       showBBox,
       centerOn: (x, y) => {
@@ -217,7 +217,7 @@ export function SlideViewer() {
       },
       setDownsample: (ds) => {
         resetIdle();
-        applyCamera({ ...cam.current, ds });
+        applyCamera({ ...cam.current, ds }, { immediateAnn: true });
       },
     });
     return () => registerViewer(null);
@@ -571,18 +571,20 @@ export function SlideViewer() {
     }
     if (anim.current) return;
     const img = screenToImage(cam.current, vp.current, sx, sy);
-    const i = getState().info;
-    const now = performance.now();
-    if (i && now - lastCursorReport.current >= 50) {
-      lastCursorReport.current = now;
-      setView({ cursor: img[0] >= 0 && img[1] >= 0 && img[0] <= i.width && img[1] <= i.height ? img : null });
-    }
     const s = getState();
     if (draft.current?.kind === 'polygon') setDraft({ ...draft.current, cursor: img });
-    if (activeTool(s) === 'move' || activeTool(s) === 'select') {
-      const tol = 5 * cam.current.ds;
-      const a = s.overlays.annotations ? annotationAt(s.annotations, new Set(s.hiddenAnnotations), img[0], img[1], tol) : null;
-      overlay.current?.setHover(a ? String(a.id) : null);
+    const now = performance.now();
+    if (now - lastCursorReport.current >= 50) {
+      lastCursorReport.current = now;
+      const i = s.info;
+      if (i) {
+        setView({ cursor: img[0] >= 0 && img[1] >= 0 && img[0] <= i.width && img[1] <= i.height ? img : null });
+      }
+      if (activeTool(s) === 'move' || activeTool(s) === 'select') {
+        const tol = 5 * cam.current.ds;
+        const a = s.overlays.annotations ? annotationAt(s.annotations, new Set(s.hiddenAnnotations), img[0], img[1], tol) : null;
+        overlay.current?.setHover(a ? String(a.id) : null);
+      }
     }
   };
 

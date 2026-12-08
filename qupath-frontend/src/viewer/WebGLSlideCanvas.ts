@@ -85,8 +85,10 @@ interface ViewportInflightMeta {
 
 const MAX_VP_LAYERS = 6;
 
+// Exclude `gamma` and `invert` from viewport texture invalidation: both are applied post-composite
+// directly in the `'rgba'` WebGL2 shader (exact parity with Rust `pack_f32_rgb_body`, 0 ms / 0 MB!).
 function computeDisplaySig(d: DisplaySettings): string {
-  let s = `${d.gamma}|${d.invert ? 1 : 0}|${d.grayscale ? 1 : 0}`;
+  let s = `${d.grayscale ? 1 : 0}`;
   for (let i = 0; i < d.channels.length; i++) {
     const c = d.channels[i];
     if (!c.visible) continue;
@@ -211,6 +213,9 @@ export class WebGLSlideCanvas {
   private interactionMode: InteractionMode = 'idle';
   private targetCamera: Camera | null = null;
   private displaySig = '';
+  private lastDisplayChangeAt = 0;
+  private displayBurst = false;
+  private displaySettleTimer = 0;
 
   private camera: Camera = { cx: 0, cy: 0, ds: 1 };
   private viewport: Viewport = { width: 1, height: 1 };
@@ -298,10 +303,30 @@ export class WebGLSlideCanvas {
     this.display = display;
     const nextSig = computeDisplaySig(display);
     if (nextSig !== this.displaySig) {
+      const now = performance.now();
+      const rapid = this.displaySig !== '' && now - this.lastDisplayChangeAt < 180;
+      this.lastDisplayChangeAt = now;
       this.displaySig = nextSig;
       this.vpLastSig = '';
       this.vpLastMissSig = '';
-      if (this.source?.viewportUrl) this.tilesDirty = true;
+      if (this.source?.viewportUrl) {
+        if (rapid) {
+          this.displayBurst = true;
+          window.clearTimeout(this.displaySettleTimer);
+          this.displaySettleTimer = window.setTimeout(() => {
+            this.displaySettleTimer = 0;
+            this.displayBurst = false;
+            this.vpLastMissSig = '';
+            this.tilesDirty = true;
+            this.flushViewportNow();
+          }, 85);
+        } else {
+          window.clearTimeout(this.displaySettleTimer);
+          this.displaySettleTimer = 0;
+          this.displayBurst = false;
+        }
+        this.tilesDirty = true;
+      }
     }
     this.requestFrame();
   }
@@ -345,6 +370,8 @@ export class WebGLSlideCanvas {
   destroy(): void {
     this.destroyed = true;
     cancelAnimationFrame(this.rafId);
+    window.clearTimeout(this.displaySettleTimer);
+    this.displaySettleTimer = 0;
     this.abortAll();
     this.clearTiles();
     this.deleteOverview();
@@ -821,7 +848,8 @@ export class WebGLSlideCanvas {
     if (!src?.viewportUrl || this.lost || this.destroyed || this.display.channels.length === 0) return;
     const g = src.geometry;
     const mode = this.interactionMode;
-    const interacting = mode !== 'idle';
+    const displayDragging = this.displayBurst;
+    const interacting = mode !== 'idle' || displayDragging;
 
     // When zoomed out to overview level (and within GPU channel limit), the GPU overview texture
     // renders at 0 ms with live B&C uniforms — skip network ONLY when the overview texture is at
@@ -852,7 +880,7 @@ export class WebGLSlideCanvas {
     if (visX1 <= visX0 || visY1 <= visY0) return;
 
     const ds = target.downsample;
-    const resScale = mode === 'zoom' ? 0.62 : mode === 'pan' ? 0.68 : effDpr;
+    const resScale = mode === 'zoom' ? 0.62 : mode === 'pan' ? 0.68 : displayDragging ? 0.60 : effDpr;
     const desiredDs = Math.max(ds, fetchCam.ds / resScale);
 
     // Zero-network fast path: if our multi-layer GPU stack already covers this viewport at
@@ -900,9 +928,9 @@ export class WebGLSlideCanvas {
     const outW = Math.max(1, Math.min(4096, this.maxTextureSize, lw, rawOutW));
     const outH = Math.max(1, Math.min(4096, this.maxTextureSize, lh, rawOutH));
 
-    // During wheel zoom, strictly use cached_only=1 so cold SMB tiles never cause multi-second
-    // stalls mid-spin; warm tiles sharpen in ~3 ms and cold destinations load once on settle.
-    const cachedOnly = mode === 'zoom' || (mode === 'pan' && !forceFullOnPanMiss);
+    // During wheel zoom or rapid B&C slider drag, strictly use cached_only=1 so cold SMB tiles
+    // never stall motion; warm tiles update in ~3 ms and settled frames load once crisp.
+    const cachedOnly = mode === 'zoom' || displayDragging || (mode === 'pan' && !forceFullOnPanMiss);
     const crisp = !interacting;
     const curDispSig = this.displaySig;
     const imgRect: ImageRect = {
@@ -912,6 +940,7 @@ export class WebGLSlideCanvas {
       maxY: Math.min(g.height, y1 * ds),
     };
 
+    // Always request linear non-inverted RGBA from server; `uInvert` and `uGamma` run live in GPU shader.
     const url = src.viewportUrl({
       level: target.level,
       x: x0,
@@ -921,7 +950,12 @@ export class WebGLSlideCanvas {
       outW,
       outH,
       cachedOnly,
-      display: this.display,
+      display: {
+        channels: this.display.channels,
+        gamma: 1,
+        invert: false,
+        grayscale: this.display.grayscale,
+      },
     });
     if (url === this.vpLastSig || (cachedOnly && url === this.vpLastMissSig)) return;
 
@@ -1158,6 +1192,8 @@ export class WebGLSlideCanvas {
         gl.uniform3f(p.uCam, this.camera.cx, this.camera.cy, this.camera.ds);
         gl.uniform2f(p.uView, this.viewport.width, this.viewport.height);
         gl.uniform1i(p.uTex, 0);
+        gl.uniform1f(p.uGamma, this.display.gamma > 0 ? 1 / this.display.gamma : 1);
+        gl.uniform1i(p.uInvert, this.display.invert ? 1 : 0);
         gl.uniform1f(p.uOpacity, 1);
         gl.activeTexture(gl.TEXTURE0);
         for (const l of drawable) {

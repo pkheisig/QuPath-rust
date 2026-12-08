@@ -16,7 +16,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::classifier::{deterministic_class_color, load_classifier_file};
+use crate::classifier::{deterministic_class_color, load_classifier_file_cached};
 use crate::geometry::{point_in_rings, simplify_ring_rdp, Ring};
 use crate::project::{
     find_classic_qupath, launch_classic_qupath, load_project_classes_public,
@@ -24,9 +24,8 @@ use crate::project::{
     record_recent_project,
 };
 use crate::slides::{
-    compute_class_counts, compute_object_counts, extract_nucleus_ring, extract_object_measurements,
-    extract_object_rings, format_uuid, generate_uuid, subtract_artefact_from_annotations,
-    ChannelDisplay, LiveAnnotation, OpenedSlide,
+    extract_nucleus_ring, extract_object_measurements, extract_object_rings, format_uuid,
+    generate_uuid, subtract_artefact_from_annotations, ChannelDisplay, LiveAnnotation, OpenedSlide,
 };
 use crate::AppState;
 
@@ -225,6 +224,10 @@ fn handle_update_apply(state: &AppState) -> ApiResponse {
 }
 
 fn handle_project_classifiers(state: &AppState) -> ApiResponse {
+    use parking_lot::Mutex;
+    use std::sync::OnceLock;
+    use std::time::UNIX_EPOCH;
+
     let Some(proj) = state.slides.current_project() else {
         return ApiResponse::ok_json(&json!({ "classifiers": [], "classes": [] }));
     };
@@ -232,9 +235,51 @@ fn handle_project_classifiers(state: &AppState) -> ApiResponse {
         return ApiResponse::ok_json(&json!({ "classifiers": [], "classes": proj.classes }));
     }
     let dir = Path::new(&proj.dir);
+    let mtime_of = |p: &Path| -> u128 {
+        std::fs::metadata(p)
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    };
+    let cls_dir = dir.join("classifiers").join("object_classifiers");
+    let cls_dir_mt = mtime_of(&cls_dir);
+    let classes_mt = mtime_of(&dir.join("classifiers").join("classes.json"));
+    let proj_mt = mtime_of(Path::new(&proj.path));
+
+    static CACHE: OnceLock<Mutex<HashMap<String, (u128, u128, u128, Vec<u8>)>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some((m1, m2, m3, bytes)) = cache.lock().get(&proj.dir) {
+        if *m1 == cls_dir_mt && *m2 == classes_mt && *m3 == proj_mt {
+            return ApiResponse {
+                status: "200 OK",
+                content_type: "application/json; charset=utf-8",
+                headers: Vec::new(),
+                body: bytes.clone(),
+                shutdown_after_reply: false,
+            };
+        }
+    }
+
     let loaded = load_project_classifiers(dir);
     let classes = load_project_classes_public(dir);
-    ApiResponse::ok_json(&json!({ "classifiers": loaded, "classes": classes }))
+    let body = serde_json::to_vec(&json!({ "classifiers": loaded, "classes": classes }))
+        .unwrap_or_else(|_| b"{}".to_vec());
+    {
+        let mut g = cache.lock();
+        if g.len() >= 16 {
+            g.clear();
+        }
+        g.insert(proj.dir.clone(), (cls_dir_mt, classes_mt, proj_mt, body.clone()));
+    }
+    ApiResponse {
+        status: "200 OK",
+        content_type: "application/json; charset=utf-8",
+        headers: Vec::new(),
+        body,
+        shutdown_after_reply: false,
+    }
 }
 
 fn handle_project_pick(state: &AppState, body: &[u8]) -> ApiResponse {
@@ -435,8 +480,7 @@ fn slide_info_json(slide: &OpenedSlide) -> Value {
         .map(|s| s.is_rtree_ready())
         .unwrap_or(true);
     let live = slide.live.read();
-    let object_counts = compute_object_counts(store_opt.as_ref(), &live);
-    let class_counts = compute_class_counts(store_opt.as_ref(), &live);
+    let (object_counts, class_counts) = slide.cached_counts(store_opt.as_ref(), &live);
 
     json!({
         "index": slide.index,
@@ -1160,7 +1204,7 @@ fn handle_slide_overlay_tile(slide: &OpenedSlide, query: &str) -> ApiResponse {
     let n_pix = (w as usize) * (h as usize);
     let store_opt = slide.store.read().clone();
     let Some(store) = store_opt else {
-        return ApiResponse::binary(vec![0u8; n_pix * 4])
+        return ApiResponse::binary(Vec::new())
             .with_header("X-Width", w.to_string())
             .with_header("X-Height", h.to_string())
             .with_header("X-Drawn", "0");
@@ -1215,14 +1259,21 @@ fn handle_slide_overlay_tile(slide: &OpenedSlide, query: &str) -> ApiResponse {
         &mut argb,
     );
 
-    // Convert ARGB `u32` (0xAARRGGBB) -> raw RGBA `[R, G, B, A]` bytes in-place (zero second alloc)
+    if drawn <= 0 {
+        return ApiResponse::binary(Vec::new())
+            .with_header("X-Width", w.to_string())
+            .with_header("X-Height", h.to_string())
+            .with_header("X-Drawn", "0");
+    }
+
+    // Convert ARGB `u32` (0xAARRGGBB) -> raw RGBA `[R, G, B, A]` bytes in-place.
     qupath_rust_core::tiff::argb_to_rgba_in_place(&mut argb);
     let rgba = bytemuck::cast_slice::<u32, u8>(&argb).to_vec();
 
     ApiResponse::binary(rgba)
         .with_header("X-Width", w.to_string())
         .with_header("X-Height", h.to_string())
-        .with_header("X-Drawn", drawn.max(0).to_string())
+        .with_header("X-Drawn", drawn.to_string())
 }
 
 fn kind_to_str(kind: u8) -> &'static str {
@@ -1305,29 +1356,47 @@ fn handle_slide_cells_vector(slide: &OpenedSlide, query: &str) -> ApiResponse {
     }))
 }
 
-fn annotation_to_json(ann: &LiveAnnotation, ds: f32) -> Value {
-    let rings: Vec<Ring> = if ds >= 2.0 {
+#[derive(serde::Serialize)]
+struct AnnotationWire<'a> {
+    id: &'a str,
+    name: &'a Option<String>,
+    class_name: &'a Option<String>,
+    color: i32,
+    locked: bool,
+    area_px: f64,
+    rings: std::borrow::Cow<'a, [Ring]>,
+    bbox: [f32; 4],
+}
+
+fn annotation_wire(ann: &LiveAnnotation, ds: f32) -> AnnotationWire<'_> {
+    let rings = if ds >= 2.0 {
         let eps = 0.75 * ds;
-        ann.rings
-            .iter()
-            .map(|r| simplify_ring_rdp(r, eps))
-            .collect()
+        std::borrow::Cow::Owned(ann.rings.iter().map(|r| simplify_ring_rdp(r, eps)).collect())
     } else {
-        ann.rings.clone()
+        std::borrow::Cow::Borrowed(ann.rings.as_slice())
     };
-    json!({
-        "id": ann.id,
-        "name": ann.name,
-        "class_name": ann.class_name,
-        "color": ann.color,
-        "locked": ann.locked,
-        "area_px": ann.area_px,
-        "rings": rings,
-        "bbox": ann.bbox,
-    })
+    AnnotationWire {
+        id: &ann.id,
+        name: &ann.name,
+        class_name: &ann.class_name,
+        color: ann.color,
+        locked: ann.locked,
+        area_px: ann.area_px,
+        rings,
+        bbox: ann.bbox,
+    }
 }
 
 fn handle_slide_annotations_get(slide: &OpenedSlide, query: &str) -> ApiResponse {
+    #[derive(serde::Serialize)]
+    struct AnnotationsResp<'a> {
+        annotations: Vec<AnnotationWire<'a>>,
+        object_counts: Value,
+        class_counts: Vec<Value>,
+        rtree_ready: bool,
+        dirty: bool,
+    }
+
     let _pin = slide.pin_store();
     let z = query_i32(query, "z", 0);
     let t = query_i32(query, "t", 0);
@@ -1338,21 +1407,28 @@ fn handle_slide_annotations_get(slide: &OpenedSlide, query: &str) -> ApiResponse
         .map(|s| s.is_rtree_ready())
         .unwrap_or(true);
     let live = slide.live.read();
-    let annotations: Vec<Value> = live
+    let annotations: Vec<AnnotationWire<'_>> = live
         .annotations
         .iter()
         .filter(|a| (z < 0 || a.z == z) && (t < 0 || a.t == t))
-        .map(|a| annotation_to_json(a, ds))
+        .map(|a| annotation_wire(a, ds))
         .collect();
-    let object_counts = compute_object_counts(store_opt.as_ref(), &live);
-    let class_counts = compute_class_counts(store_opt.as_ref(), &live);
-    ApiResponse::ok_json(&json!({
-        "annotations": annotations,
-        "object_counts": object_counts,
-        "class_counts": class_counts,
-        "rtree_ready": rtree_ready,
-        "dirty": live.dirty,
-    }))
+    let (object_counts, class_counts) = slide.cached_counts(store_opt.as_ref(), &live);
+    let body = serde_json::to_vec(&AnnotationsResp {
+        annotations,
+        object_counts,
+        class_counts,
+        rtree_ready,
+        dirty: live.dirty,
+    })
+    .unwrap_or_else(|_| b"{}".to_vec());
+    ApiResponse {
+        status: "200 OK",
+        content_type: "application/json; charset=utf-8",
+        headers: Vec::new(),
+        body,
+        shutdown_after_reply: false,
+    }
 }
 
 fn parse_rings_from_json(val: &Value) -> Vec<Ring> {
@@ -1453,49 +1529,95 @@ fn handle_slide_annotations_post(slide: &OpenedSlide, body: &[u8]) -> ApiRespons
                 measurements: Vec::new(),
             };
             ann.recompute_metrics();
-            let ann_json = annotation_to_json(&ann, 1.0);
             live.annotations.push(ann);
             live.dirty = true;
-            ApiResponse::ok_json(&json!({
-                "ok": true,
-                "annotation": ann_json,
-                "annotations_count": live.annotations.len(),
-            }))
+            live.edit_gen = live.edit_gen.wrapping_add(1);
+            let store_opt = slide.store.read().clone();
+            let (object_counts, class_counts) = slide.cached_counts(store_opt.as_ref(), &live);
+            #[derive(serde::Serialize)]
+            struct AddResp<'a> {
+                ok: bool,
+                annotation: AnnotationWire<'a>,
+                annotations_count: usize,
+                object_counts: Value,
+                class_counts: Vec<Value>,
+                dirty: bool,
+            }
+            let body = serde_json::to_vec(&AddResp {
+                ok: true,
+                annotation: annotation_wire(live.annotations.last().unwrap(), 1.0),
+                annotations_count: live.annotations.len(),
+                object_counts,
+                class_counts,
+                dirty: live.dirty,
+            })
+            .unwrap_or_else(|_| b"{}".to_vec());
+            ApiResponse {
+                status: "200 OK",
+                content_type: "application/json; charset=utf-8",
+                headers: Vec::new(),
+                body,
+                shutdown_after_reply: false,
+            }
         }
         "update" => {
             let Some(id) = val.get("id").and_then(|v| v.as_str()) else {
                 return ApiResponse::err_json("400 Bad Request", "Missing `id` for update");
             };
-            let Some(ann) = live.annotations.iter_mut().find(|a| a.id == id) else {
+            let Some(pos) = live.annotations.iter().position(|a| a.id == id) else {
                 return ApiResponse::err_json("404 Not Found", format!("Annotation '{id}' not found"));
             };
-            if let Some(v) = val.get("name") {
-                ann.name = v.as_str().map(ToString::to_string);
+            {
+                let ann = &mut live.annotations[pos];
+                if let Some(v) = val.get("name") {
+                    ann.name = v.as_str().map(ToString::to_string);
+                }
+                if let Some(v) = val.get("class_name") {
+                    ann.class_name = v
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string);
+                }
+                if let Some(c) = val.get("color").and_then(|v| v.as_i64()) {
+                    ann.color = c as i32;
+                }
+                if let Some(l) = val.get("locked").and_then(|v| v.as_bool()) {
+                    ann.locked = l;
+                }
+                let new_rings = parse_rings_from_json(&val);
+                if !new_rings.is_empty() {
+                    ann.hole_flags = vec![false; new_rings.len()];
+                    ann.rings = new_rings;
+                    ann.recompute_metrics();
+                }
             }
-            if let Some(v) = val.get("class_name") {
-                ann.class_name = v
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .map(ToString::to_string);
-            }
-            if let Some(c) = val.get("color").and_then(|v| v.as_i64()) {
-                ann.color = c as i32;
-            }
-            if let Some(l) = val.get("locked").and_then(|v| v.as_bool()) {
-                ann.locked = l;
-            }
-            let new_rings = parse_rings_from_json(&val);
-            if !new_rings.is_empty() {
-                ann.hole_flags = vec![false; new_rings.len()];
-                ann.rings = new_rings;
-                ann.recompute_metrics();
-            }
-            let ann_json = annotation_to_json(ann, 1.0);
             live.dirty = true;
-            ApiResponse::ok_json(&json!({
-                "ok": true,
-                "annotation": ann_json,
-            }))
+            live.edit_gen = live.edit_gen.wrapping_add(1);
+            let store_opt = slide.store.read().clone();
+            let (object_counts, class_counts) = slide.cached_counts(store_opt.as_ref(), &live);
+            #[derive(serde::Serialize)]
+            struct UpdResp<'a> {
+                ok: bool,
+                annotation: AnnotationWire<'a>,
+                object_counts: Value,
+                class_counts: Vec<Value>,
+                dirty: bool,
+            }
+            let body = serde_json::to_vec(&UpdResp {
+                ok: true,
+                annotation: annotation_wire(&live.annotations[pos], 1.0),
+                object_counts,
+                class_counts,
+                dirty: live.dirty,
+            })
+            .unwrap_or_else(|_| b"{}".to_vec());
+            ApiResponse {
+                status: "200 OK",
+                content_type: "application/json; charset=utf-8",
+                headers: Vec::new(),
+                body,
+                shutdown_after_reply: false,
+            }
         }
         "delete" => {
             let Some(id) = val.get("id").and_then(|v| v.as_str()) else {
@@ -1507,10 +1629,16 @@ fn handle_slide_annotations_post(slide: &OpenedSlide, body: &[u8]) -> ApiRespons
                 return ApiResponse::err_json("404 Not Found", format!("Annotation '{id}' not found"));
             }
             live.dirty = true;
+            live.edit_gen = live.edit_gen.wrapping_add(1);
+            let store_opt = slide.store.read().clone();
+            let (object_counts, class_counts) = slide.cached_counts(store_opt.as_ref(), &live);
             ApiResponse::ok_json(&json!({
                 "ok": true,
                 "deleted_id": id,
                 "annotations_count": live.annotations.len(),
+                "object_counts": object_counts,
+                "class_counts": class_counts,
+                "dirty": live.dirty,
             }))
         }
         "subtract_artefact" => {
@@ -1537,17 +1665,39 @@ fn handle_slide_annotations_post(slide: &OpenedSlide, body: &[u8]) -> ApiRespons
                 subtract_artefact_from_annotations(&mut live.annotations, target_id, &art_rings);
             if !updated_ids.is_empty() {
                 live.dirty = true;
+                live.edit_gen = live.edit_gen.wrapping_add(1);
             }
-            let anns_json: Vec<Value> = live
-                .annotations
-                .iter()
-                .map(|a| annotation_to_json(a, 1.0))
-                .collect();
-            ApiResponse::ok_json(&json!({
-                "ok": true,
-                "updated_ids": updated_ids,
-                "annotations": anns_json,
-            }))
+            let store_opt = slide.store.read().clone();
+            let (object_counts, class_counts) = slide.cached_counts(store_opt.as_ref(), &live);
+            #[derive(serde::Serialize)]
+            struct SubResp<'a> {
+                ok: bool,
+                updated_ids: Vec<String>,
+                annotations: Vec<AnnotationWire<'a>>,
+                object_counts: Value,
+                class_counts: Vec<Value>,
+                dirty: bool,
+            }
+            let body = serde_json::to_vec(&SubResp {
+                ok: true,
+                updated_ids,
+                annotations: live
+                    .annotations
+                    .iter()
+                    .map(|a| annotation_wire(a, 1.0))
+                    .collect(),
+                object_counts,
+                class_counts,
+                dirty: live.dirty,
+            })
+            .unwrap_or_else(|_| b"{}".to_vec());
+            ApiResponse {
+                status: "200 OK",
+                content_type: "application/json; charset=utf-8",
+                headers: Vec::new(),
+                body,
+                shutdown_after_reply: false,
+            }
         }
         other => ApiResponse::err_json(
             "400 Bad Request",
@@ -1567,7 +1717,7 @@ fn handle_slide_hit_test(slide: &OpenedSlide, query: &str) -> ApiResponse {
     let t = query_i32(query, "t", 0);
 
     let store_opt = slide.store.read().clone();
-    let meta = slide.store_meta.read().clone();
+    let meta = slide.store_meta.read();
     let live = slide.live.read();
 
     // 1. Check cells / detections via 16-shard R*-tree first (prefer smallest containing object)
@@ -1693,7 +1843,7 @@ fn handle_slide_measurements(slide: &OpenedSlide, query: &str) -> ApiResponse {
         .filter(|s| !s.is_empty());
 
     let store_opt = slide.store.read().clone();
-    let meta = slide.store_meta.read().clone();
+    let meta = slide.store_meta.read();
     let live = slide.live.read();
 
     if kind == "annotations" {
@@ -1764,10 +1914,10 @@ fn handle_slide_measurements(slide: &OpenedSlide, query: &str) -> ApiResponse {
     };
 
     let mut meas_cols: Vec<String> = Vec::new();
-    let mut seen_cols: HashSet<String> = HashSet::new();
+    let mut seen_cols: HashSet<&str> = HashSet::new();
     for sc in &meta.measSchemas {
         for col in sc {
-            if seen_cols.insert(col.clone()) {
+            if seen_cols.insert(col.as_str()) {
                 meas_cols.push(col.clone());
             }
         }
@@ -1783,53 +1933,86 @@ fn handle_slide_measurements(slide: &OpenedSlide, query: &str) -> ApiResponse {
     ];
     columns.extend(meas_cols);
 
+    // Zero-allocation single-pass count + window capture over up to 417k cells!
+    // Pre-resolve `class_filter` once to an integer class index so inner loop is O(1) integer cmp.
+    enum ClassFilterKind {
+        All,
+        Unclassified,
+        Index(i32),
+        NoMatch,
+    }
+    let cf_kind = match class_filter.as_deref() {
+        None => ClassFilterKind::All,
+        Some("Unclassified") => ClassFilterKind::Unclassified,
+        Some(cf) => match live.classes.iter().position(|c| c.name == cf) {
+            Some(ci) => ClassFilterKind::Index(ci as i32),
+            None => ClassFilterKind::NoMatch,
+        },
+    };
+
     let objs = store.objects();
-    let mut matching_indices: Vec<usize> = Vec::new();
-    for (i, o) in objs.iter().enumerate() {
-        if !matches!(o.kind, KIND_CELL | KIND_DETECTION | KIND_TILE) {
-            continue;
+    let overrides = live.object_class_overrides.as_slice();
+    let has_ov = overrides.len() == objs.len();
+    let end_offset = offset.saturating_add(limit);
+    let mut total = 0usize;
+    let mut page_indices: Vec<usize> = Vec::with_capacity(limit);
+
+    if !matches!(cf_kind, ClassFilterKind::NoMatch) {
+        for (i, o) in objs.iter().enumerate() {
+            if !matches!(o.kind, KIND_CELL | KIND_DETECTION | KIND_TILE) {
+                continue;
+            }
+            let keep = match cf_kind {
+                ClassFilterKind::All => true,
+                ClassFilterKind::Unclassified => {
+                    let cidx = if has_ov { overrides[i] } else { o.class_idx };
+                    cidx < 0 || (cidx as usize) >= live.classes.len()
+                }
+                ClassFilterKind::Index(target) => {
+                    let cidx = if has_ov { overrides[i] } else { o.class_idx };
+                    cidx == target
+                }
+                ClassFilterKind::NoMatch => false,
+            };
+            if keep {
+                if total >= offset && total < end_offset {
+                    page_indices.push(i);
+                }
+                total += 1;
+            }
         }
-        let cidx = live
-            .object_class_overrides
-            .get(i)
-            .copied()
-            .unwrap_or(o.class_idx);
-        let cname = if cidx >= 0 {
+    }
+
+    let meas_buf = store.meas();
+    let mut rows = Vec::with_capacity(page_indices.len());
+    for i in page_indices {
+        let o = &objs[i];
+        let cidx = if has_ov { overrides[i] } else { o.class_idx };
+        let class_name = if cidx >= 0 {
             live.classes.get(cidx as usize).map(|c| c.name.as_str())
         } else {
             None
         };
-        let keep = match class_filter.as_deref() {
-            None => true,
-            Some("Unclassified") => cname.is_none(),
-            Some(cf) => cname == Some(cf),
-        };
-        if keep {
-            matching_indices.push(i);
-        }
-    }
-    let total = matching_indices.len();
-    let mut rows = Vec::with_capacity(limit.min(total.saturating_sub(offset)));
-    for &i in matching_indices.iter().skip(offset).take(limit) {
-        let o = &objs[i];
-        let cidx = live
-            .object_class_overrides
-            .get(i)
-            .copied()
-            .unwrap_or(o.class_idx);
-        let class_name = if cidx >= 0 {
-            live.classes.get(cidx as usize).map(|c| c.name.clone())
-        } else {
-            None
-        };
         let name = if o.name_idx >= 0 {
-            meta.names.get(o.name_idx as usize).cloned()
+            meta.names.get(o.name_idx as usize).map(|s| s.as_str())
         } else {
             None
         };
         let mut vals = serde_json::Map::new();
-        for (k, v) in extract_object_measurements(&store, &meta, o) {
-            vals.insert(k, if v.is_finite() { json!(v) } else { Value::Null });
+        if o.meas_schema_idx >= 0 {
+            if let Some(sc) = meta.measSchemas.get(o.meas_schema_idx as usize) {
+                let off = o.meas_off as usize;
+                let len = (o.meas_len as usize).min(sc.len());
+                if off + len <= meas_buf.len() {
+                    for j in 0..len {
+                        let v = meas_buf[off + j];
+                        vals.insert(
+                            sc[j].clone(),
+                            if v.is_finite() { json!(v) } else { Value::Null },
+                        );
+                    }
+                }
+            }
         }
         rows.push(json!({
             "idx": i,
@@ -1863,7 +2046,7 @@ fn handle_slide_export_csv(slide: &OpenedSlide, query: &str) -> ApiResponse {
     let _pin = slide.pin_store();
     let kind = query_param(query, "kind").unwrap_or_else(|| "cells".to_string());
     let store_opt = slide.store.read().clone();
-    let meta = slide.store_meta.read().clone();
+    let meta = slide.store_meta.read();
     let live = slide.live.read();
 
     let mut out = String::new();
@@ -2071,7 +2254,7 @@ fn handle_slide_classify(state: &AppState, slide: &OpenedSlide, body: &[u8]) -> 
         );
     }
 
-    let parsed = match load_classifier_file(&classifier_path) {
+    let parsed = match load_classifier_file_cached(&classifier_path) {
         Ok(p) => p,
         Err(e) => return ApiResponse::err_json("400 Bad Request", e),
     };
@@ -2115,12 +2298,38 @@ fn handle_slide_threshold_tissue(
         .slides
         .threshold_tissue(slide, channel, threshold, min_area_px, class_name)
     {
-        Ok((ann, polygons_count, total_area_px)) => ApiResponse::ok_json(&json!({
-            "ok": true,
-            "annotation": annotation_to_json(&ann, 1.0),
-            "polygons_count": polygons_count,
-            "total_area_px": total_area_px,
-        })),
+        Ok((ann, polygons_count, total_area_px)) => {
+            let store_opt = slide.store.read().clone();
+            let live = slide.live.read();
+            let (object_counts, class_counts) = slide.cached_counts(store_opt.as_ref(), &live);
+            #[derive(serde::Serialize)]
+            struct TissueResp<'a> {
+                ok: bool,
+                annotation: AnnotationWire<'a>,
+                polygons_count: usize,
+                total_area_px: f64,
+                object_counts: Value,
+                class_counts: Vec<Value>,
+                dirty: bool,
+            }
+            let body = serde_json::to_vec(&TissueResp {
+                ok: true,
+                annotation: annotation_wire(&ann, 1.0),
+                polygons_count,
+                total_area_px,
+                object_counts,
+                class_counts,
+                dirty: live.dirty,
+            })
+            .unwrap_or_else(|_| b"{}".to_vec());
+            ApiResponse {
+                status: "200 OK",
+                content_type: "application/json; charset=utf-8",
+                headers: Vec::new(),
+                body,
+                shutdown_after_reply: false,
+            }
+        }
         Err(e) => ApiResponse::err_json("400 Bad Request", e),
     }
 }

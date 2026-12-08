@@ -1070,10 +1070,40 @@ mod tests {
                 headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
             }
         }
+        let raw_body = &raw[split + 4..];
+        let body = if headers
+            .get("transfer-encoding")
+            .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"))
+        {
+            let mut decoded = Vec::new();
+            let mut pos = 0usize;
+            while pos < raw_body.len() {
+                let Some(rel_end) = raw_body[pos..].windows(2).position(|w| w == b"\r\n") else {
+                    break;
+                };
+                let size_str = std::str::from_utf8(&raw_body[pos..pos + rel_end])
+                    .unwrap_or("0")
+                    .split(';')
+                    .next()
+                    .unwrap_or("0")
+                    .trim();
+                let chunk_len = usize::from_str_radix(size_str, 16).unwrap_or(0);
+                pos += rel_end + 2;
+                if chunk_len == 0 {
+                    break;
+                }
+                let end = (pos + chunk_len).min(raw_body.len());
+                decoded.extend_from_slice(&raw_body[pos..end]);
+                pos = (end + 2).min(raw_body.len());
+            }
+            decoded
+        } else {
+            raw_body.to_vec()
+        };
         RawHttpResp {
             status,
             headers,
-            body: raw[split + 4..].to_vec(),
+            body,
         }
     }
 

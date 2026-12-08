@@ -12,7 +12,6 @@ use qupath_rust_core::tiff::{
     f16_bits_to_f32, PIXEL_FLOAT16, PIXEL_FLOAT32, PIXEL_FLOAT64, PIXEL_INT16, PIXEL_INT32,
     PIXEL_INT8, PIXEL_UINT16, PIXEL_UINT32, PIXEL_UINT8,
 };
-use std::collections::HashMap;
 
 pub type Ring = Vec<[f32; 2]>;
 
@@ -426,38 +425,63 @@ pub fn threshold_overview_contours(
     let plane_bytes = w * h * bps;
     let slice = &ov.planes[channel * plane_bytes..(channel + 1) * plane_bytes];
 
-    // 1. Threshold plane into binary mask
-    let mut mask = vec![0u8; w * h];
+    // 1. Threshold plane into binary mask (Rayon-parallel on large overviews)
+    use rayon::prelude::*;
+    let n_pix = w * h;
+    let mut mask = vec![0u8; n_pix];
+    let parallel = n_pix >= 250_000;
     match ov.pixel_type_code {
         PIXEL_FLOAT32 => {
-            for (dst, chunk) in mask.iter_mut().zip(slice.chunks_exact(4)) {
-                let v = f32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) as f64;
-                if v.is_finite() && v >= threshold {
+            let th = threshold as f32;
+            let f = |(dst, chunk): (&mut u8, &[u8])| {
+                let v = f32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                if v.is_finite() && v >= th {
                     *dst = 1;
                 }
+            };
+            if parallel {
+                mask.par_iter_mut().zip(slice.par_chunks_exact(4)).for_each(f);
+            } else {
+                mask.iter_mut().zip(slice.chunks_exact(4)).for_each(f);
             }
         }
         PIXEL_FLOAT16 => {
-            for (dst, chunk) in mask.iter_mut().zip(slice.chunks_exact(2)) {
-                let v = f16_bits_to_f32(u16::from_ne_bytes([chunk[0], chunk[1]])) as f64;
-                if v.is_finite() && v >= threshold {
+            let th = threshold as f32;
+            let f = |(dst, chunk): (&mut u8, &[u8])| {
+                let v = f16_bits_to_f32(u16::from_ne_bytes([chunk[0], chunk[1]]));
+                if v.is_finite() && v >= th {
                     *dst = 1;
                 }
+            };
+            if parallel {
+                mask.par_iter_mut().zip(slice.par_chunks_exact(2)).for_each(f);
+            } else {
+                mask.iter_mut().zip(slice.chunks_exact(2)).for_each(f);
             }
         }
         PIXEL_UINT16 => {
-            for (dst, chunk) in mask.iter_mut().zip(slice.chunks_exact(2)) {
+            let f = |(dst, chunk): (&mut u8, &[u8])| {
                 let v = u16::from_ne_bytes([chunk[0], chunk[1]]) as f64;
                 if v >= threshold {
                     *dst = 1;
                 }
+            };
+            if parallel {
+                mask.par_iter_mut().zip(slice.par_chunks_exact(2)).for_each(f);
+            } else {
+                mask.iter_mut().zip(slice.chunks_exact(2)).for_each(f);
             }
         }
         PIXEL_UINT8 => {
-            for (dst, &b) in mask.iter_mut().zip(slice.iter()) {
+            let f = |(dst, &b): (&mut u8, &u8)| {
                 if (b as f64) >= threshold {
                     *dst = 1;
                 }
+            };
+            if parallel {
+                mask.par_iter_mut().zip(slice.par_iter()).for_each(f);
+            } else {
+                mask.iter_mut().zip(slice.iter()).for_each(f);
             }
         }
         PIXEL_INT16 => {
@@ -504,112 +528,105 @@ pub fn threshold_overview_contours(
         _ => return Err(format!("Unsupported pixel type {}", ov.pixel_type_code)),
     }
 
-    // 2. Collect directed boundary edges around foreground pixels (pixel `(x, y)` spans `[x..x+1, y..y+1]`):
-    //    Exterior boundaries wind clockwise in image space (y down), interior holes counter-clockwise.
-    let mut adj: HashMap<(u32, u32), Vec<(u32, u32)>> = HashMap::new();
-    let is_fg = |x: isize, y: isize| -> bool {
-        if x < 0 || y < 0 || x >= w as isize || y >= h as isize {
-            false
-        } else {
-            mask[(y as usize) * w + (x as usize)] != 0
-        }
-    };
-    for y in 0..h as isize {
-        for x in 0..w as isize {
-            if !is_fg(x, y) {
+    // 2. Collect directed boundary edges into a flat 4-bit grid (`(w+1) * (h+1)` bytes, zero HashMap/Vec!):
+    //    dir 0 (bit 0 = 1): East  (+1,  0)
+    //    dir 1 (bit 1 = 2): South ( 0, +1)
+    //    dir 2 (bit 2 = 4): West  (-1,  0)
+    //    dir 3 (bit 3 = 8): North ( 0, -1)
+    //    Exterior boundaries wind clockwise in image space (y down); interior holes counter-clockwise.
+    let gw = w + 1;
+    let gh = h + 1;
+    let mut edges = vec![0u8; gw * gh];
+    for y in 0..h {
+        let row = y * w;
+        let top_edge_row = y * gw;
+        let bot_edge_row = (y + 1) * gw;
+        for x in 0..w {
+            if mask[row + x] == 0 {
                 continue;
             }
-            let x0 = x as u32;
-            let y0 = y as u32;
-            let x1 = x0 + 1;
-            let y1 = y0 + 1;
-            // Top edge: left -> right
-            if !is_fg(x, y - 1) {
-                adj.entry((x0, y0)).or_default().push((x1, y0));
+            // Top edge: (x, y) -> (x+1, y) = East (bit 0)
+            if y == 0 || mask[row - w + x] == 0 {
+                edges[top_edge_row + x] |= 1;
             }
-            // Right edge: top -> bottom
-            if !is_fg(x + 1, y) {
-                adj.entry((x1, y0)).or_default().push((x1, y1));
+            // Right edge: (x+1, y) -> (x+1, y+1) = South (bit 1)
+            if x + 1 == w || mask[row + x + 1] == 0 {
+                edges[top_edge_row + x + 1] |= 2;
             }
-            // Bottom edge: right -> left
-            if !is_fg(x, y + 1) {
-                adj.entry((x1, y1)).or_default().push((x0, y1));
+            // Bottom edge: (x+1, y+1) -> (x, y+1) = West (bit 2)
+            if y + 1 == h || mask[row + w + x] == 0 {
+                edges[bot_edge_row + x + 1] |= 4;
             }
-            // Left edge: bottom -> top
-            if !is_fg(x - 1, y) {
-                adj.entry((x0, y1)).or_default().push((x0, y0));
+            // Left edge: (x, y+1) -> (x, y) = North (bit 3)
+            if x == 0 || mask[row + x - 1] == 0 {
+                edges[bot_edge_row + x] |= 8;
             }
         }
     }
 
-    // 3. Stitch directed edges into closed loops, simplifying collinear runs on the fly
+    // 3. Stitch directed edges into closed loops, emitting ONLY corner vertices on the fly!
+    const DX: [isize; 4] = [1, 0, -1, 0];
+    const DY: [isize; 4] = [0, 1, 0, -1];
     let ds = downsample.max(1.0) as f32;
-    let ds_area_scale = (downsample.max(1.0)) * (downsample.max(1.0));
+    let ds_area_scale = downsample.max(1.0) * downsample.max(1.0);
+    let min_area = min_area_px.max(ds_area_scale);
     let mut exteriors: Vec<(Ring, f64)> = Vec::new();
+    let max_steps = gw * gh * 4;
 
-    let keys: Vec<(u32, u32)> = adj.keys().copied().collect();
-    for start in keys {
-        loop {
-            let next_opt = adj.get_mut(&start).and_then(|v| v.pop());
-            let Some(mut curr) = next_opt else {
-                break;
-            };
-            let mut loop_pts: Vec<(u32, u32)> = vec![start];
-            let mut prev = start;
-            let mut guard = 0usize;
-            while curr != start && guard < (w + 1) * (h + 1) * 4 {
-                guard += 1;
-                loop_pts.push(curr);
-                let Some(nexts) = adj.get_mut(&curr) else {
-                    break;
-                };
-                if nexts.is_empty() {
-                    break;
-                }
-                // On saddle vertices (degree 2), prefer turning right to keep components cleanly separated
-                let chosen = if nexts.len() == 1 {
-                    nexts.pop().unwrap()
-                } else {
-                    let dx_in = curr.0 as i64 - prev.0 as i64;
-                    let dy_in = curr.1 as i64 - prev.1 as i64;
-                    // Right turn in image-coords (y down): (dx, dy) -> (-dy, dx)
-                    let want = (-dy_in, dx_in);
-                    let pos = nexts
-                        .iter()
-                        .position(|&(nx, ny)| {
-                            (nx as i64 - curr.0 as i64, ny as i64 - curr.1 as i64) == want
-                        })
-                        .unwrap_or(0);
-                    nexts.swap_remove(pos)
-                };
-                prev = curr;
-                curr = chosen;
-            }
+    for sy in 0..gh {
+        let row_off = sy * gw;
+        for sx in 0..gw {
+            let start_idx = row_off + sx;
+            while edges[start_idx] != 0 {
+                let first_dir = edges[start_idx].trailing_zeros() as usize;
+                edges[start_idx] &= !(1u8 << first_dir);
 
-            if loop_pts.len() < 3 {
-                continue;
-            }
-            // Compress collinear grid points
-            let mut simplified: Ring = Vec::with_capacity(loop_pts.len());
-            let m = loop_pts.len();
-            for i in 0..m {
-                let p_prev = loop_pts[(i + m - 1) % m];
-                let p_curr = loop_pts[i];
-                let p_next = loop_pts[(i + 1) % m];
-                let collinear = (p_prev.0 == p_curr.0 && p_curr.0 == p_next.0)
-                    || (p_prev.1 == p_curr.1 && p_curr.1 == p_next.1);
-                if !collinear {
-                    simplified.push([p_curr.0 as f32 * ds, p_curr.1 as f32 * ds]);
+                let mut cx = (sx as isize + DX[first_dir]) as usize;
+                let mut cy = (sy as isize + DY[first_dir]) as usize;
+                let mut prev_dir = first_dir;
+                let mut corners: Ring = Vec::with_capacity(64);
+                let mut steps = 0usize;
+
+                while (cx != sx || cy != sy) && steps < max_steps {
+                    steps += 1;
+                    let idx = cy * gw + cx;
+                    let bits = edges[idx];
+                    if bits == 0 {
+                        break;
+                    }
+                    // On saddle vertices (degree 2), prefer turning right ((prev_dir + 1) & 3) to
+                    // keep components cleanly separated; otherwise take the unique outgoing edge.
+                    let right_dir = (prev_dir + 1) & 3;
+                    let next_dir = if (bits & (1u8 << right_dir)) != 0 {
+                        right_dir
+                    } else if (bits & (1u8 << prev_dir)) != 0 {
+                        prev_dir
+                    } else {
+                        bits.trailing_zeros() as usize
+                    };
+                    edges[idx] &= !(1u8 << next_dir);
+                    if next_dir != prev_dir {
+                        corners.push([cx as f32 * ds, cy as f32 * ds]);
+                    }
+                    cx = (cx as isize + DX[next_dir]) as usize;
+                    cy = (cy as isize + DY[next_dir]) as usize;
+                    prev_dir = next_dir;
                 }
-            }
-            if simplified.len() < 3 {
-                continue;
-            }
-            let signed = ring_signed_area(&simplified);
-            // Only keep exterior loops (positive signed area in image coords y-down) above min_area_px
-            if signed > 0.0 && signed >= min_area_px.max(ds_area_scale) {
-                let smoothed = simplify_ring_rdp(&simplified, ds * 0.5);
-                exteriors.push((smoothed, signed));
+                if first_dir != prev_dir {
+                    corners.push([sx as f32 * ds, sy as f32 * ds]);
+                }
+
+                if corners.len() < 3 {
+                    continue;
+                }
+                let signed = ring_signed_area(&corners);
+                // Only keep exterior loops (positive signed area in image coords y-down) above min_area
+                if signed > 0.0 && signed >= min_area {
+                    let smoothed = simplify_ring_rdp(&corners, ds * 0.75);
+                    if smoothed.len() >= 3 {
+                        exteriors.push((smoothed, signed));
+                    }
+                }
             }
         }
     }

@@ -47,7 +47,7 @@ interface RasterTile {
 
 const RASTER_SPAN = 512;
 const RASTER_CACHE = 48;
-const RASTER_INFLIGHT = 2;
+const RASTER_INFLIGHT = 4;
 // QuPath defaults: objects red, selection yellow, no halo.
 const SELECT = '#ffff00';
 const HALO = 'rgba(0, 0, 0, 0)';
@@ -67,6 +67,7 @@ export class OverlayLayer {
   private dpr = 1;
   private opts: OverlayOptions | null = null;
   private signature = '';
+  private vecOptSig = '';
 
   private annotations: Annotation[] = [];
   private annPaths = new Map<string, Path2D>();
@@ -114,6 +115,15 @@ export class OverlayLayer {
       opts.fillAlpha,
       [...opts.hiddenClasses].sort().join('|'),
     ].join(':');
+    const vecOptSig = [
+      opts.projectKey ?? '',
+      opts.slideIndex,
+      opts.z,
+      opts.t,
+      opts.detections ? 1 : 0,
+      opts.nuclei ? 1 : 0,
+      [...opts.hiddenClasses].sort().join('|'),
+    ].join(':');
     const slideChanged =
       !this.opts ||
       (this.opts.projectKey ?? '') !== (opts.projectKey ?? '') ||
@@ -124,6 +134,9 @@ export class OverlayLayer {
     if (sig !== this.signature) {
       this.signature = sig;
       this.clearRasters();
+    }
+    if (vecOptSig !== this.vecOptSig) {
+      this.vecOptSig = vecOptSig;
       this.vecPathsDirty = true;
     }
     if (slideChanged) {
@@ -378,10 +391,9 @@ export class OverlayLayer {
           if (sig !== this.signature || this.destroyed) return;
           const ow = Number(headers.get('X-Width')) || outW;
           const oh = Number(headers.get('X-Height')) || outH;
-          if (ow * oh * 4 > buffer.byteLength || ow <= 0 || oh <= 0) return;
           const drawn = headers.get('X-Drawn');
           if (drawn === '0') {
-            // Empty tile — keep a 1x1 transparent placeholder so it is not requested again.
+            // Empty tile (0-byte backend response) — keep a 1x1 transparent placeholder so it is not requested again.
             const bm = await createImageBitmap(new ImageData(1, 1));
             if (sig !== this.signature || this.destroyed) {
               bm.close();
@@ -390,6 +402,7 @@ export class OverlayLayer {
             this.storeRaster(req.key, { key: req.key, rect, bitmap: bm, dsq: req.dsq });
             return;
           }
+          if (ow * oh * 4 > buffer.byteLength || ow <= 0 || oh <= 0) return;
           const data = new Uint8ClampedArray(buffer, 0, ow * oh * 4);
           const bm = await createImageBitmap(new ImageData(data, ow, oh));
           if (sig !== this.signature || this.destroyed) {
@@ -509,8 +522,12 @@ export class OverlayLayer {
     const view = visibleRect(this.camera, this.viewport);
 
     if (this.wantsObjects()) {
-      if (!this.useVectors() || this.vector?.truncated || !this.vector) this.drawRasters(view);
-      if (this.useVectors() && this.vector) this.drawVectors(view);
+      // Use Canvas2D vector outlines ONLY when <= 1,500 cells are in view (`!truncated`); dense
+      // multi-thousand-cell views at ds=1 use Rust's 5 ms rasterized overlay tiles to avoid
+      // 400+ ms Canvas2D Path2D/dashed-stroke freezes!
+      const showVec = this.useVectors() && !!this.vector && !this.vector.truncated;
+      if (!showVec) this.drawRasters(view);
+      else this.drawVectors(view);
     }
     this.drawHit();
     if (o.annotations) this.drawAnnotations(view);
@@ -529,24 +546,58 @@ export class OverlayLayer {
   }
 
   private drawRasters(view: ImageRect): void {
+    const o = this.opts;
+    if (!o) return;
     const ctx = this.ctx;
     const dsq = this.rasterDsq();
-    ctx.imageSmoothingEnabled = true;
-    // Draw intersecting cached raster tiles coarsest-to-finest so rapid multi-octave zoom
-    // never drops detections into a blank gap while the final level loads.
-    const hits: RasterTile[] = [];
-    for (const tile of this.rasters.values()) {
-      if (!rectsIntersect(tile.rect, view)) continue;
-      if (tile.dsq < dsq / 2) continue;
-      hits.push(tile);
+    const span = RASTER_SPAN * dsq;
+    const x0 = Math.max(0, Math.floor(view.minX / span));
+    const y0 = Math.max(0, Math.floor(view.minY / span));
+    const x1 = Math.min(Math.ceil(o.imageWidth / span) - 1, Math.floor(view.maxX / span));
+    const y1 = Math.min(Math.ceil(o.imageHeight / span) - 1, Math.floor(view.maxY / span));
+
+    const exact: RasterTile[] = [];
+    const missingCells: ImageRect[] = [];
+    for (let ty = y0; ty <= y1; ty++) {
+      for (let tx = x0; tx <= x1; tx++) {
+        const hit = this.rasters.get(`${dsq}/${tx}/${ty}`);
+        if (hit) {
+          exact.push(hit);
+        } else {
+          missingCells.push({
+            minX: tx * span,
+            minY: ty * span,
+            maxX: Math.min(o.imageWidth, (tx + 1) * span),
+            maxY: Math.min(o.imageHeight, (ty + 1) * span),
+          });
+        }
+      }
     }
-    hits.sort((a, b) => {
-      const aMatch = a.dsq === dsq ? 1 : 0;
-      const bMatch = b.dsq === dsq ? 1 : 0;
-      if (aMatch !== bMatch) return aMatch - bMatch;
-      return b.dsq - a.dsq;
-    });
-    for (const tile of hits) this.blit(tile);
+
+    ctx.imageSmoothingEnabled = true;
+    // Draw coarser fallback tiles ONLY inside uncovered target-grid cells (zero double-blending
+    // of semi-transparent fills and zero redundant drawImage overdraw once target tiles arrive!).
+    if (missingCells.length > 0) {
+      const fallback: RasterTile[] = [];
+      for (const tile of this.rasters.values()) {
+        if (tile.dsq === dsq || tile.dsq < dsq / 2 || !rectsIntersect(tile.rect, view)) continue;
+        fallback.push(tile);
+      }
+      if (fallback.length > 0) {
+        fallback.sort((a, b) => b.dsq - a.dsq);
+        ctx.save();
+        ctx.beginPath();
+        for (const c of missingCells) {
+          const [ax, ay] = this.toScreen(c.minX, c.minY);
+          const [bx, by] = this.toScreen(c.maxX, c.maxY);
+          ctx.rect(ax, ay, bx - ax, by - ay);
+        }
+        ctx.clip();
+        for (const tile of fallback) this.blit(tile);
+        ctx.restore();
+      }
+    }
+    for (const tile of exact) this.blit(tile);
   }
 
   private blit(tile: RasterTile): void {

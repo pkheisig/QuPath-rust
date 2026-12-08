@@ -396,11 +396,16 @@ export async function mutateAnnotations(body: AnnotationAction): Promise<boolean
         return {
           annotations,
           dirty: res.dirty ?? true,
+          classCounts: res.class_counts ?? st.classCounts,
+          info:
+            st.info && res.object_counts
+              ? { ...st.info, object_counts: res.object_counts, class_counts: res.class_counts ?? st.info.class_counts, dirty: res.dirty ?? true }
+              : st.info,
           selectedAnnotation:
             st.selectedAnnotation && annotations.some((a) => String(a.id) === st.selectedAnnotation) ? st.selectedAnnotation : null,
         };
       });
-      void refreshCounts();
+      if (!res.object_counts) void refreshCounts();
     }
     return true;
   } catch (e) {
@@ -420,8 +425,16 @@ export async function detectTissue(params: { channel: number; threshold: number;
       return false;
     }
     if (getState().slideIndex === idx) {
-      setState((st) => ({ annotations: applyAnnotationChange(st.annotations, res), dirty: true }));
-      void refreshCounts();
+      setState((st) => ({
+        annotations: applyAnnotationChange(st.annotations, res),
+        dirty: res.dirty ?? true,
+        classCounts: res.class_counts ?? st.classCounts,
+        info:
+          st.info && res.object_counts
+            ? { ...st.info, object_counts: res.object_counts, class_counts: res.class_counts ?? st.info.class_counts, dirty: res.dirty ?? true }
+            : st.info,
+      }));
+      if (!res.object_counts) void refreshCounts();
     }
     return true;
   } catch (e) {

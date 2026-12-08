@@ -21,10 +21,11 @@ export function AnalysisPane() {
   const open = useStore((s) => s.leftOpen);
   const tab = useStore((s) => s.leftTab);
   const width = useStore((s) => s.leftWidth);
+  const asideRef = useRef<HTMLElement>(null);
   if (!open) return null;
   return (
     <>
-      <aside className="fx-tabpane" style={{ width }} aria-label="Analysis">
+      <aside ref={asideRef} className="fx-tabpane" style={{ width }} aria-label="Analysis">
         <div className="fx-tab-header" role="tablist">
           {TABS.map((t) => (
             <button
@@ -47,14 +48,15 @@ export function AnalysisPane() {
           {tab === 'workflow' && <WorkflowTab />}
         </div>
       </aside>
-      <SplitDivider />
+      <SplitDivider asideRef={asideRef} />
     </>
   );
 }
 
-function SplitDivider() {
+function SplitDivider({ asideRef }: { asideRef: React.RefObject<HTMLElement | null> }) {
   const width = useStore((s) => s.leftWidth);
-  const start = useRef<{ x: number; w: number } | null>(null);
+  const start = useRef<{ x: number; w: number; curW: number } | null>(null);
+  const dragRaf = useRef(0);
   const clamp = (w: number) => Math.min(640, Math.max(200, w));
   const persist = (w: number) => {
     try {
@@ -63,6 +65,7 @@ function SplitDivider() {
       /* per-viewer convenience */
     }
   };
+  useEffect(() => () => cancelAnimationFrame(dragRaf.current), []);
   return (
     <div
       className="fx-divider"
@@ -81,14 +84,45 @@ function SplitDivider() {
       }}
       onPointerDown={(e) => {
         e.currentTarget.setPointerCapture(e.pointerId);
-        start.current = { x: e.clientX, w: width };
+        start.current = { x: e.clientX, w: width, curW: width };
       }}
       onPointerMove={(e) => {
-        if (start.current) setState({ leftWidth: clamp(start.current.w + e.clientX - start.current.x) });
+        if (!start.current) return;
+        const nextW = clamp(start.current.w + e.clientX - start.current.x);
+        start.current.curW = nextW;
+        // Update aside width imperatively inside a single rAF during drag (0 React commits!).
+        if (!dragRaf.current) {
+          dragRaf.current = requestAnimationFrame(() => {
+            dragRaf.current = 0;
+            if (start.current && asideRef.current) {
+              asideRef.current.style.width = `${start.current.curW}px`;
+            }
+          });
+        }
       }}
       onPointerUp={() => {
-        if (start.current) persist(width);
-        start.current = null;
+        if (dragRaf.current) {
+          cancelAnimationFrame(dragRaf.current);
+          dragRaf.current = 0;
+        }
+        if (start.current) {
+          const finalW = start.current.curW;
+          start.current = null;
+          setState({ leftWidth: finalW });
+          persist(finalW);
+        }
+      }}
+      onPointerCancel={() => {
+        if (dragRaf.current) {
+          cancelAnimationFrame(dragRaf.current);
+          dragRaf.current = 0;
+        }
+        if (start.current) {
+          const finalW = start.current.curW;
+          start.current = null;
+          setState({ leftWidth: finalW });
+          persist(finalW);
+        }
       }}
     />
   );
