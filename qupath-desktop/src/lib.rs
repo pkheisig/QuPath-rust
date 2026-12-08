@@ -2457,4 +2457,197 @@ mod tests {
         let _ = server_thread.join();
         let _ = fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn slow_csv_export_does_not_block_annotation_updates_or_saves() {
+        let base = std::env::temp_dir().join(format!(
+            "qp_csv_nolock_{}_{}",
+            std::process::id(),
+            &random_token_hex()[..8]
+        ));
+        let proj_dir = base.join("proj");
+        let data_dir = base.join("appdata");
+        fs::create_dir_all(proj_dir.join("data").join("1")).unwrap();
+        fs::create_dir_all(&data_dir).unwrap();
+
+        let tiff_path = proj_dir.join("slide.ome.tif");
+        write_synthetic_10ch_f32_bigtiff(&tiff_path);
+
+        // Build a large synthetic .qprust (~40k cells, >4 MB CSV) so TCP send buffer fills when
+        // the client pauses reading, reliably exercising in-flight server socket writes!
+        let mut objs = Vec::with_capacity(40_002);
+        let mut verts = Vec::new();
+        let mut meas = Vec::with_capacity(40_000 * 4);
+        objs.push(CompactObject {
+            uuid_hi: 0x1000,
+            uuid_lo: 0x2000,
+            parent_idx: -1,
+            class_idx: -1,
+            meas_schema_idx: -1,
+            kind: KIND_ROOT,
+            roi_kind: ROI_NONE,
+            name_idx: -1,
+            metadata_idx: -1,
+            ..Zeroable::zeroed()
+        });
+        let ann_off = verts.len() as u32;
+        verts.extend_from_slice(&[10.0, 10.0, 50.0, 10.0, 50.0, 50.0, 10.0, 50.0]);
+        objs.push(CompactObject {
+            uuid_hi: 0xaaaa_1111,
+            uuid_lo: 0xbbbb_2222,
+            parent_idx: 0,
+            class_idx: 0,
+            color: 0xFFC8_0000u32 as i32,
+            roi_off: ann_off,
+            roi_len: 8,
+            meas_schema_idx: -1,
+            min_x: 10.0,
+            min_y: 10.0,
+            max_x: 50.0,
+            max_y: 50.0,
+            centroid_x: 30.0,
+            centroid_y: 30.0,
+            area: 1600.0,
+            perimeter: 160.0,
+            kind: KIND_ANNOTATION,
+            roi_kind: ROI_POLYGON,
+            obj_flags: 2,
+            name_idx: 0,
+            metadata_idx: -1,
+            ..Zeroable::zeroed()
+        });
+        for i in 0..40_000u32 {
+            let m_off = meas.len() as u32;
+            meas.extend_from_slice(&[i as f32, 12.5, 34.25, 56.75]);
+            objs.push(CompactObject {
+                uuid_hi: 0x5555_0000 + i as u64,
+                uuid_lo: 0x9999_0000 + i as u64,
+                parent_idx: 1,
+                class_idx: 0,
+                meas_schema_idx: 0,
+                meas_off: m_off,
+                meas_len: 4,
+                centroid_x: 20.0,
+                centroid_y: 20.0,
+                area: 25.0,
+                kind: KIND_CELL,
+                roi_kind: ROI_NONE,
+                nuc_kind: ROI_NONE,
+                name_idx: -1,
+                metadata_idx: -1,
+                ..Zeroable::zeroed()
+            });
+        }
+        let meta = json!({
+            "imageType": "Fluorescence",
+            "classes": [{ "name": "Tumor", "color": -3670016 }],
+            "measSchemas": [["M1", "M2", "M3", "M4"]],
+            "names": ["Region A"],
+            "metadatas": []
+        });
+        let qprust_path = proj_dir.join("data").join("1").join("data.qprust");
+        write_store_file_rust(
+            &qprust_path,
+            0,
+            0,
+            &serde_json::to_vec(&meta).unwrap(),
+            &objs,
+            &verts,
+            &[],
+            &meas,
+        )
+        .unwrap();
+        let qpdata_path = proj_dir.join("data").join("1").join("data.qpdata");
+        {
+            let st = qupath_rust_core::qpdata::QpRustStore::open(&qprust_path, 0, 0).unwrap();
+            qupath_rust_core::qpdata_write::write_store_to_qpdata(&st, &qpdata_path, None, false)
+                .unwrap();
+        }
+        let _ = fs::remove_file(&qprust_path);
+
+        let qpproj = json!({
+            "version": "0.7.0",
+            "images": [{
+                "entryID": 1,
+                "imageName": "slide.ome.tif",
+                "serverBuilder": { "builderType": "uri", "uri": "slide.ome.tif" }
+            }]
+        });
+        fs::write(
+            proj_dir.join("project.qpproj"),
+            serde_json::to_vec_pretty(&qpproj).unwrap(),
+        )
+        .unwrap();
+
+        let (port, state, server_thread) =
+            start_headless_server(0, data_dir.clone(), None, Some(&proj_dir)).unwrap();
+        let origin = format!("http://127.0.0.1:{port}");
+        let hdr = [
+            ("Origin", origin.as_str()),
+            ("Sec-Fetch-Site", "same-origin"),
+            ("X-QuPath-Token", state.token.as_str()),
+        ];
+
+        // Fetch initial annotation ID
+        let r_anns = http_call(port, "GET", "/api/slide/0/annotations", &hdr, &[]);
+        assert_eq!(r_anns.status, 200);
+        let anns_v: Value = serde_json::from_slice(&r_anns.body).unwrap();
+        let ann_id = anns_v["annotations"][0]["id"].as_str().unwrap().to_string();
+
+        // Start a streaming cells CSV export and pause after reading only the first 64 bytes so
+        // the server blocks on TCP backpressure mid-export.
+        let mut slow_sock = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let req = format!(
+            "GET /api/slide/0/export-csv?kind=cells HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: {origin}\r\nSec-Fetch-Site: same-origin\r\nX-QuPath-Token: {}\r\nConnection: close\r\n\r\n",
+            state.token
+        );
+        slow_sock.write_all(req.as_bytes()).unwrap();
+        let mut head_buf = [0u8; 64];
+        slow_sock.read_exact(&mut head_buf).unwrap();
+        assert!(
+            std::str::from_utf8(&head_buf).unwrap_or("").starts_with("HTTP/1.1 200 OK"),
+            "export-csv must start streaming immediately"
+        );
+
+        // While the slow CSV client is paused mid-stream, an annotation update MUST NOT block!
+        let (tx, rx) = std::sync::mpsc::channel();
+        let o2 = origin.clone();
+        let tok2 = state.token.clone();
+        let id2 = ann_id.clone();
+        let upd_thr = std::thread::spawn(move || {
+            let h = [
+                ("Origin", o2.as_str()),
+                ("Sec-Fetch-Site", "same-origin"),
+                ("X-QuPath-Token", tok2.as_str()),
+            ];
+            let body = json!({
+                "action": "update",
+                "id": id2,
+                "name": "Renamed while CSV paused"
+            })
+            .to_string();
+            let r = http_call(port, "POST", "/api/slide/0/annotations", &h, body.as_bytes());
+            let _ = tx.send(r.status);
+        });
+
+        let status = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("annotation update stalled behind paused CSV export (locks held across I/O!)");
+        assert_eq!(status, 200);
+        upd_thr.join().unwrap();
+
+        // Drain the rest of the CSV stream and confirm all 40,000 cells arrived.
+        let mut rest = Vec::new();
+        slow_sock.read_to_end(&mut rest).unwrap();
+        let mut full = head_buf.to_vec();
+        full.extend_from_slice(&rest);
+        let full_str = String::from_utf8_lossy(&full);
+        assert!(full_str.contains("Object ID,Kind,Name,Class"));
+        let line_count = full_str.matches(",cell,").count();
+        assert_eq!(line_count, 40_000);
+
+        request_shutdown(&state);
+        let _ = server_thread.join();
+        let _ = fs::remove_dir_all(&base);
+    }
 }

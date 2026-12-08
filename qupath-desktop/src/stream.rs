@@ -1052,11 +1052,7 @@ fn stream_export_csv(
         Ok(s) => s,
         Err(e) => return write_error(out, "404 Not Found", &e, keep_alive),
     };
-    let _pin = slide.pin_store();
     let kind = query_param(query, "kind").unwrap_or_else(|| "cells".to_string());
-    let store_opt = slide.store.read().clone();
-    let meta = slide.store_meta.read();
-    let live = slide.live.read();
 
     let safe_name: String = slide
         .entry
@@ -1071,78 +1067,89 @@ fn stream_export_csv(
         })
         .collect();
     let filename = format!("{safe_name}_{kind}.csv");
-    write_head(
-        out,
-        "200 OK",
-        "text/csv; charset=utf-8",
-        &format!("Content-Disposition: attachment; filename=\"{filename}\"\r\nTransfer-Encoding: chunked\r\n"),
-        keep_alive,
-    )?;
 
     if kind == "annotations" {
-        let mut meas_cols: BTreeSet<String> = BTreeSet::new();
-        for ann in &live.annotations {
-            for (k, _) in &ann.measurements {
-                meas_cols.insert(k.clone());
-            }
-        }
-        let meas_vec: Vec<String> = meas_cols.into_iter().collect();
-        let mut buf = String::with_capacity(4096);
-        buf.push_str("Object ID,Kind,Name,Class,Centroid X px,Centroid Y px,Area px");
-        for col in &meas_vec {
-            buf.push(',');
-            buf.push_str(&csv_escape_owned(col));
-        }
-        buf.push('\n');
-        for ann in &live.annotations {
-            let map: HashMap<&str, f32> = ann
-                .measurements
-                .iter()
-                .map(|(k, v)| (k.as_str(), *v))
-                .collect();
-            buf.push_str(&csv_escape_owned(&ann.id));
-            buf.push_str(",annotation,");
-            buf.push_str(&csv_escape_owned(ann.name.as_deref().unwrap_or("")));
-            buf.push(',');
-            buf.push_str(&csv_escape_owned(ann.class_name.as_deref().unwrap_or("")));
-            let _ = write!(buf, ",{},{},{}", ann.centroid[0], ann.centroid[1], ann.area_px);
-            for col in &meas_vec {
-                buf.push(',');
-                if let Some(&v) = map.get(col.as_str()) {
-                    if v.is_finite() {
-                        let _ = write!(buf, "{v}");
-                    }
+        // Build the compact annotations CSV while holding `live.read()`, then drop all locks
+        // BEFORE writing any bytes to the socket so a slow/stalled client never blocks edits/saves.
+        let buf = {
+            let _pin = slide.pin_store();
+            let live = slide.live.read();
+            let mut meas_cols: BTreeSet<String> = BTreeSet::new();
+            for ann in &live.annotations {
+                for (k, _) in &ann.measurements {
+                    meas_cols.insert(k.clone());
                 }
             }
+            let meas_vec: Vec<String> = meas_cols.into_iter().collect();
+            let mut buf = String::with_capacity(4096);
+            buf.push_str("Object ID,Kind,Name,Class,Centroid X px,Centroid Y px,Area px");
+            for col in &meas_vec {
+                buf.push(',');
+                buf.push_str(&csv_escape_owned(col));
+            }
             buf.push('\n');
-        }
+            for ann in &live.annotations {
+                let map: HashMap<&str, f32> = ann
+                    .measurements
+                    .iter()
+                    .map(|(k, v)| (k.as_str(), *v))
+                    .collect();
+                buf.push_str(&csv_escape_owned(&ann.id));
+                buf.push_str(",annotation,");
+                buf.push_str(&csv_escape_owned(ann.name.as_deref().unwrap_or("")));
+                buf.push(',');
+                buf.push_str(&csv_escape_owned(ann.class_name.as_deref().unwrap_or("")));
+                let _ = write!(buf, ",{},{},{}", ann.centroid[0], ann.centroid[1], ann.area_px);
+                for col in &meas_vec {
+                    buf.push(',');
+                    if let Some(&v) = map.get(col.as_str()) {
+                        if v.is_finite() {
+                            let _ = write!(buf, "{v}");
+                        }
+                    }
+                }
+                buf.push('\n');
+            }
+            buf
+        };
+        write_head(
+            out,
+            "200 OK",
+            "text/csv; charset=utf-8",
+            &format!("Content-Disposition: attachment; filename=\"{filename}\"\r\nTransfer-Encoding: chunked\r\n"),
+            keep_alive,
+        )?;
         write_http_chunk(out, buf.as_bytes())?;
         out.write_all(b"0\r\n\r\n")?;
         return out.flush();
     }
 
-    let mut meas_cols: Vec<String> = Vec::new();
-    let mut seen: HashSet<&str> = HashSet::new();
-    for sc in &meta.measSchemas {
-        for col in sc {
-            if seen.insert(col.as_str()) {
-                meas_cols.push(col.clone());
+    // Snapshot lightweight metadata/overrides into owned buffers and release `store_meta`, `live`,
+    // and `_pin` BEFORE writing any bytes to the socket. `store_opt` (`Arc<QpRustStore>`) keeps the
+    // mmap alive independently while streaming so edits, overlays, and saves never stall on TCP I/O.
+    let (store_opt, header, schema_col_maps, escaped_classes, escaped_names, overrides, n_meas_cols) = {
+        let _pin = slide.pin_store();
+        let store_opt = slide.store.read().clone();
+        let meta = slide.store_meta.read();
+        let live = slide.live.read();
+
+        let mut meas_cols: Vec<String> = Vec::new();
+        let mut seen: HashSet<&str> = HashSet::new();
+        for sc in &meta.measSchemas {
+            for col in sc {
+                if seen.insert(col.as_str()) {
+                    meas_cols.push(col.clone());
+                }
             }
         }
-    }
-    let mut header = String::with_capacity(128 + meas_cols.len() * 24);
-    header.push_str("Object ID,Kind,Name,Class,Centroid X px,Centroid Y px,Area px");
-    for col in &meas_cols {
-        header.push(',');
-        header.push_str(&csv_escape_owned(col));
-    }
-    header.push('\n');
-    write_http_chunk(out, header.as_bytes())?;
+        let mut header = String::with_capacity(128 + meas_cols.len() * 24);
+        header.push_str("Object ID,Kind,Name,Class,Centroid X px,Centroid Y px,Area px");
+        for col in &meas_cols {
+            header.push(',');
+            header.push_str(&csv_escape_owned(col));
+        }
+        header.push('\n');
 
-    if let Some(ref store) = store_opt {
-        qupath_rust_core::init_rayon_once();
-        let objs = store.objects();
-        let meas_buf = store.meas();
         let schema_col_maps: Vec<Vec<Option<usize>>> = meta
             .measSchemas
             .iter()
@@ -1165,9 +1172,40 @@ fn stream_export_csv(
             .iter()
             .map(|n| csv_escape_owned(n))
             .collect();
-        let overrides = live.object_class_overrides.as_slice();
-        let has_ov = overrides.len() == objs.len();
+        let overrides = if store_opt
+            .as_ref()
+            .is_some_and(|s| live.object_class_overrides.len() == s.objects().len())
+        {
+            live.object_class_overrides.clone()
+        } else {
+            Vec::new()
+        };
         let n_meas_cols = meas_cols.len();
+        (
+            store_opt,
+            header,
+            schema_col_maps,
+            escaped_classes,
+            escaped_names,
+            overrides,
+            n_meas_cols,
+        )
+    };
+
+    write_head(
+        out,
+        "200 OK",
+        "text/csv; charset=utf-8",
+        &format!("Content-Disposition: attachment; filename=\"{filename}\"\r\nTransfer-Encoding: chunked\r\n"),
+        keep_alive,
+    )?;
+    write_http_chunk(out, header.as_bytes())?;
+
+    if let Some(ref store) = store_opt {
+        qupath_rust_core::init_rayon_once();
+        let objs = store.objects();
+        let meas_buf = store.meas();
+        let has_ov = overrides.len() == objs.len();
         let est_row_bytes = 96 + n_meas_cols * 9;
         let kind_str = |k: u8| -> &'static str {
             match k {
