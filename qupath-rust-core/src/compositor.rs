@@ -254,6 +254,21 @@ fn has_avx2_fma() -> bool {
     ok
 }
 
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn has_avx2_fma_f16c() -> bool {
+    static DETECTED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    let v = DETECTED.load(std::sync::atomic::Ordering::Relaxed);
+    if v != 0 {
+        return v == 2;
+    }
+    let ok = std::is_x86_feature_detected!("avx2")
+        && std::is_x86_feature_detected!("fma")
+        && std::is_x86_feature_detected!("f16c");
+    DETECTED.store(if ok { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+    ok
+}
+
 macro_rules! fma_mode {
     (fma, $a:expr, $b:expr, $c:expr) => {
         ($a).mul_add($b, $c)
@@ -485,6 +500,163 @@ fn accumulate_u16_masked(
     accumulate_u16_body!(generic, src, p, acc_r, acc_g, acc_b);
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn accumulate_f16_masked_avx2_f16c(
+    src: &[u16],
+    p: ChannelParam,
+    acc_r: &mut [f32],
+    acc_g: &mut [f32],
+    acc_b: &mut [f32],
+) {
+    use std::arch::x86_64::{
+        _mm256_add_ps, _mm256_cvtph_ps, _mm256_fmadd_ps, _mm256_loadu_ps, _mm256_max_ps,
+        _mm256_min_ps, _mm256_mul_ps, _mm256_set1_ps, _mm256_setzero_ps, _mm256_storeu_ps,
+        _mm_loadu_si128,
+    };
+    let len = src
+        .len()
+        .min(acc_r.len())
+        .min(acc_g.len())
+        .min(acc_b.len());
+    let chunks = len / 8;
+    let sp = src.as_ptr();
+    let rp = acc_r.as_mut_ptr();
+    let gp = acc_g.as_mut_ptr();
+    let bp = acc_b.as_mut_ptr();
+    let v_sc = _mm256_set1_ps(p.scale);
+    let v_off = _mm256_set1_ps(p.offset);
+    let v_zero = _mm256_setzero_ps();
+    let v_one = _mm256_set1_ps(1.0);
+    let v_rw = _mm256_set1_ps(p.rw);
+    let v_gw = _mm256_set1_ps(p.gw);
+    let v_bw = _mm256_set1_ps(p.bw);
+
+    macro_rules! f16_loop {
+        ($body:expr) => {
+            for k in 0..chunks {
+                let off = k * 8;
+                let h = unsafe { _mm_loadu_si128(sp.add(off) as *const _) };
+                let v = _mm256_cvtph_ps(h);
+                let norm = _mm256_min_ps(_mm256_max_ps(_mm256_fmadd_ps(v, v_sc, v_off), v_zero), v_one);
+                ($body)(off, norm);
+            }
+        };
+    }
+
+    match p.mask {
+        0 => return,
+        1 => f16_loop!(|off: usize, norm| {
+            let r = unsafe { _mm256_loadu_ps(rp.add(off)) };
+            unsafe { _mm256_storeu_ps(rp.add(off), _mm256_fmadd_ps(norm, v_rw, r)) };
+        }),
+        2 => f16_loop!(|off: usize, norm| {
+            let g = unsafe { _mm256_loadu_ps(gp.add(off)) };
+            unsafe { _mm256_storeu_ps(gp.add(off), _mm256_fmadd_ps(norm, v_gw, g)) };
+        }),
+        3 => f16_loop!(|off: usize, norm| {
+            let r = unsafe { _mm256_loadu_ps(rp.add(off)) };
+            let g = unsafe { _mm256_loadu_ps(gp.add(off)) };
+            unsafe { _mm256_storeu_ps(rp.add(off), _mm256_fmadd_ps(norm, v_rw, r)) };
+            unsafe { _mm256_storeu_ps(gp.add(off), _mm256_fmadd_ps(norm, v_gw, g)) };
+        }),
+        4 => f16_loop!(|off: usize, norm| {
+            let b = unsafe { _mm256_loadu_ps(bp.add(off)) };
+            unsafe { _mm256_storeu_ps(bp.add(off), _mm256_fmadd_ps(norm, v_bw, b)) };
+        }),
+        5 => f16_loop!(|off: usize, norm| {
+            let r = unsafe { _mm256_loadu_ps(rp.add(off)) };
+            let b = unsafe { _mm256_loadu_ps(bp.add(off)) };
+            unsafe { _mm256_storeu_ps(rp.add(off), _mm256_fmadd_ps(norm, v_rw, r)) };
+            unsafe { _mm256_storeu_ps(bp.add(off), _mm256_fmadd_ps(norm, v_bw, b)) };
+        }),
+        6 => f16_loop!(|off: usize, norm| {
+            let g = unsafe { _mm256_loadu_ps(gp.add(off)) };
+            let b = unsafe { _mm256_loadu_ps(bp.add(off)) };
+            unsafe { _mm256_storeu_ps(gp.add(off), _mm256_fmadd_ps(norm, v_gw, g)) };
+            unsafe { _mm256_storeu_ps(bp.add(off), _mm256_fmadd_ps(norm, v_bw, b)) };
+        }),
+        _ => {
+            if p.rw == p.gw && p.gw == p.bw {
+                f16_loop!(|off: usize, norm| {
+                    let w = _mm256_mul_ps(norm, v_rw);
+                    let r = unsafe { _mm256_loadu_ps(rp.add(off)) };
+                    let g = unsafe { _mm256_loadu_ps(gp.add(off)) };
+                    let b = unsafe { _mm256_loadu_ps(bp.add(off)) };
+                    unsafe { _mm256_storeu_ps(rp.add(off), _mm256_add_ps(r, w)) };
+                    unsafe { _mm256_storeu_ps(gp.add(off), _mm256_add_ps(g, w)) };
+                    unsafe { _mm256_storeu_ps(bp.add(off), _mm256_add_ps(b, w)) };
+                });
+            } else {
+                f16_loop!(|off: usize, norm| {
+                    let r = unsafe { _mm256_loadu_ps(rp.add(off)) };
+                    let g = unsafe { _mm256_loadu_ps(gp.add(off)) };
+                    let b = unsafe { _mm256_loadu_ps(bp.add(off)) };
+                    unsafe { _mm256_storeu_ps(rp.add(off), _mm256_fmadd_ps(norm, v_rw, r)) };
+                    unsafe { _mm256_storeu_ps(gp.add(off), _mm256_fmadd_ps(norm, v_gw, g)) };
+                    unsafe { _mm256_storeu_ps(bp.add(off), _mm256_fmadd_ps(norm, v_bw, b)) };
+                });
+            }
+        }
+    }
+
+    let tail_start = chunks * 8;
+    if tail_start < len {
+        let mut tail = [0.0f32; 8];
+        let rem = len - tail_start;
+        for i in 0..rem {
+            tail[i] = crate::tiff::f16_bits_to_f32(src[tail_start + i]);
+        }
+        accumulate_f32_body!(
+            fma,
+            &tail[..rem],
+            p,
+            &mut acc_r[tail_start..len],
+            &mut acc_g[tail_start..len],
+            &mut acc_b[tail_start..len]
+        );
+    }
+}
+
+#[inline(always)]
+fn accumulate_f16_masked(
+    src: &[u16],
+    p: ChannelParam,
+    acc_r: &mut [f32],
+    acc_g: &mut [f32],
+    acc_b: &mut [f32],
+) {
+    if p.mask == 0 || src.is_empty() {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if has_avx2_fma_f16c() {
+        unsafe {
+            accumulate_f16_masked_avx2_f16c(src, p, acc_r, acc_g, acc_b);
+        }
+        return;
+    }
+    let len = src
+        .len()
+        .min(acc_r.len())
+        .min(acc_g.len())
+        .min(acc_b.len());
+    let mut off = 0usize;
+    let mut tmp = [0.0f32; COMPOSITE_TILE_PIXELS];
+    while off < len {
+        let n = (len - off).min(COMPOSITE_TILE_PIXELS);
+        crate::tiff::unpack_f16_to_f32_slice(&src[off..off + n], &mut tmp[..n]);
+        accumulate_f32_masked(
+            &tmp[..n],
+            p,
+            &mut acc_r[off..off + n],
+            &mut acc_g[off..off + n],
+            &mut acc_b[off..off + n],
+        );
+        off += n;
+    }
+}
+
 #[inline(always)]
 fn accumulate_u8_lut_masked(
     src: &[u8],
@@ -576,6 +748,12 @@ fn accumulate_generic_pixel_bytes_masked(
                 return;
             }
         }
+        crate::tiff::PIXEL_FLOAT16 => {
+            if let Ok(hp) = bytemuck::try_cast_slice::<u8, u16>(plane) {
+                accumulate_f16_masked(&hp[start_px..start_px + len], p, acc_r, acc_g, acc_b);
+                return;
+            }
+        }
         crate::tiff::PIXEL_UINT16 => {
             if let Ok(up) = bytemuck::try_cast_slice::<u8, u16>(plane) {
                 accumulate_u16_masked(&up[start_px..start_px + len], p, acc_r, acc_g, acc_b);
@@ -649,6 +827,12 @@ fn accumulate_generic_pixel_bytes_masked(
             for i in 0..n {
                 let o = (start_px + i) * 4;
                 tmp[i] = f32::from_ne_bytes([plane[o], plane[o + 1], plane[o + 2], plane[o + 3]]);
+            }
+        }
+        crate::tiff::PIXEL_FLOAT16 => {
+            for i in 0..n {
+                let o = (start_px + i) * 2;
+                tmp[i] = crate::tiff::f16_bits_to_f32(u16::from_ne_bytes([plane[o], plane[o + 1]]));
             }
         }
         crate::tiff::PIXEL_FLOAT64 => {
@@ -831,6 +1015,68 @@ fn composite_f32_slices(
 
             for c in 0..params.len() {
                 accumulate_f32_masked(
+                    &planes[c][base..base + len],
+                    params[c],
+                    &mut acc_r[..len],
+                    &mut acc_g[..len],
+                    &mut acc_b[..len],
+                );
+            }
+
+            pack_f32_rgb(
+                &acc_r[..len],
+                &acc_g[..len],
+                &acc_b[..len],
+                do_invert,
+                use_gamma,
+                &gamma_lut,
+                dst,
+            );
+        }
+    };
+
+    if n_pixels >= PARALLEL_GRAIN_PIXELS {
+        out.par_chunks_mut(PARALLEL_GRAIN_PIXELS)
+            .enumerate()
+            .for_each(|(idx, dst)| process_grain(idx, dst));
+    } else {
+        process_grain(0, out);
+    }
+}
+
+fn composite_f16_slices(
+    planes: &[&[u16]],
+    params: &[ChannelParam],
+    do_invert: bool,
+    gamma: f32,
+    out: &mut [u32],
+) {
+    let n_pixels = out.len();
+    if n_pixels == 0 {
+        return;
+    }
+    let use_gamma = should_apply_gamma(gamma);
+    let gamma_lut = if use_gamma {
+        build_gamma_lut(gamma)
+    } else {
+        [0u8; 256]
+    };
+
+    let process_grain = |grain_idx: usize, grain_dst: &mut [u32]| {
+        let grain_base = grain_idx * PARALLEL_GRAIN_PIXELS;
+        let mut acc_r = [0.0f32; COMPOSITE_TILE_PIXELS];
+        let mut acc_g = [0.0f32; COMPOSITE_TILE_PIXELS];
+        let mut acc_b = [0.0f32; COMPOSITE_TILE_PIXELS];
+
+        for (sub_idx, dst) in grain_dst.chunks_mut(COMPOSITE_TILE_PIXELS).enumerate() {
+            let base = grain_base + sub_idx * COMPOSITE_TILE_PIXELS;
+            let len = dst.len();
+            acc_r[..len].fill(0.0);
+            acc_g[..len].fill(0.0);
+            acc_b[..len].fill(0.0);
+
+            for c in 0..params.len() {
+                accumulate_f16_masked(
                     &planes[c][base..base + len],
                     params[c],
                     &mut acc_r[..len],
@@ -1196,6 +1442,27 @@ pub(crate) fn composite_planar_bytes_1to1(
                 return Ok(());
             }
         }
+        crate::tiff::PIXEL_FLOAT16 => {
+            let mut typed = SmallPlanes::<u16>::with_len(nc);
+            let mut all_aligned = true;
+            {
+                let dst = typed.as_mut_slice();
+                for c in 0..nc {
+                    if let Ok(s) = bytemuck::try_cast_slice::<u8, u16>(planes[c]) {
+                        if s.len() >= n_pixels {
+                            dst[c] = &s[..n_pixels];
+                            continue;
+                        }
+                    }
+                    all_aligned = false;
+                    break;
+                }
+            }
+            if all_aligned {
+                composite_f16_slices(typed.as_slice(), params.as_slice(), invert, gamma, out);
+                return Ok(());
+            }
+        }
         crate::tiff::PIXEL_UINT16 => {
             let mut typed = SmallPlanes::<u16>::with_len(nc);
             let mut all_aligned = true;
@@ -1284,6 +1551,7 @@ pub(crate) fn composite_planar_bytes_1to1(
 /// Pre-cast planar channel slices so alignment checks happen ONCE per composite call (not per row!).
 enum TypedChannelPlanes<'a> {
     F32(SmallPlanes<'a, f32>),
+    F16(SmallPlanes<'a, u16>),
     U16(SmallPlanes<'a, u16>),
     U8(SmallPlanes<'a, u8>),
     Generic {
@@ -1312,6 +1580,24 @@ impl<'a> TypedChannelPlanes<'a> {
                 }
                 if ok {
                     return Self::F32(typed);
+                }
+            }
+            crate::tiff::PIXEL_FLOAT16 => {
+                let mut typed = SmallPlanes::<u16>::with_len(nc);
+                let mut ok = true;
+                {
+                    let dst = typed.as_mut_slice();
+                    for c in 0..nc {
+                        if let Ok(s) = bytemuck::try_cast_slice::<u8, u16>(slices[c]) {
+                            dst[c] = s;
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if ok {
+                    return Self::F16(typed);
                 }
             }
             crate::tiff::PIXEL_UINT16 => {
@@ -1465,6 +1751,12 @@ fn gather_generic_resampled(
                 gather[i] = f32::from_ne_bytes([plane[o], plane[o + 1], plane[o + 2], plane[o + 3]]);
             }
         }
+        crate::tiff::PIXEL_FLOAT16 => {
+            for i in 0..len {
+                let o = (s_row + seg_x_map[i] as usize) * 2;
+                gather[i] = crate::tiff::f16_bits_to_f32(u16::from_ne_bytes([plane[o], plane[o + 1]]));
+            }
+        }
         crate::tiff::PIXEL_FLOAT64 => {
             if let Ok(dp) = bytemuck::try_cast_slice::<u8, f64>(plane) {
                 let row = &dp[s_row..];
@@ -1515,6 +1807,30 @@ fn composite_segment_1to1(
             scratch.acc_b[..len].fill(0.0);
             for c in 0..nc {
                 accumulate_f32_masked(
+                    &p_slices[c][s_start..s_start + len],
+                    params[c],
+                    &mut scratch.acc_r[..len],
+                    &mut scratch.acc_g[..len],
+                    &mut scratch.acc_b[..len],
+                );
+            }
+            pack_f32_rgb(
+                &scratch.acc_r[..len],
+                &scratch.acc_g[..len],
+                &scratch.acc_b[..len],
+                invert,
+                use_gamma,
+                gamma_lut,
+                dst,
+            );
+        }
+        TypedChannelPlanes::F16(planes) => {
+            let p_slices = planes.as_slice();
+            scratch.acc_r[..len].fill(0.0);
+            scratch.acc_g[..len].fill(0.0);
+            scratch.acc_b[..len].fill(0.0);
+            for c in 0..nc {
+                accumulate_f16_masked(
                     &p_slices[c][s_start..s_start + len],
                     params[c],
                     &mut scratch.acc_r[..len],
@@ -1663,6 +1979,37 @@ fn composite_segment_resampled(
                 }
                 accumulate_f32_masked(
                     &scratch.gather_f32[..len],
+                    params[c],
+                    &mut scratch.acc_r[..len],
+                    &mut scratch.acc_g[..len],
+                    &mut scratch.acc_b[..len],
+                );
+            }
+            pack_f32_rgb(
+                &scratch.acc_r[..len],
+                &scratch.acc_g[..len],
+                &scratch.acc_b[..len],
+                invert,
+                use_gamma,
+                gamma_lut,
+                &mut dst[..len],
+            );
+        }
+        TypedChannelPlanes::F16(planes) => {
+            let p_slices = planes.as_slice();
+            scratch.acc_r[..len].fill(0.0);
+            scratch.acc_g[..len].fill(0.0);
+            scratch.acc_b[..len].fill(0.0);
+            for c in 0..nc {
+                if params[c].mask == 0 {
+                    continue;
+                }
+                let row = &p_slices[c][s_row..];
+                for i in 0..len {
+                    scratch.gather_u16[i] = row[seg_x_map[i] as usize];
+                }
+                accumulate_f16_masked(
+                    &scratch.gather_u16[..len],
                     params[c],
                     &mut scratch.acc_r[..len],
                     &mut scratch.acc_g[..len],
@@ -2039,6 +2386,8 @@ pub(crate) struct TileGridEntry<'a> {
     /// Valid pixel extent inside this tile (clamped to image bounds).
     pub valid_w: u32,
     pub valid_h: u32,
+    /// Actual pixel type stored in `channel_planes` (may be `PIXEL_FLOAT16` for packed `FLOAT32` tiles).
+    pub pixel_type_code: u32,
     /// One planar byte slice per requested channel (matching `mins`/`maxs`/`colors` order).
     pub channel_planes: Vec<&'a [u8]>,
 }
@@ -2163,7 +2512,7 @@ pub(crate) fn composite_tile_grid_1to1(
         {
             return composite_planar_bytes_1to1(
                 &t.channel_planes,
-                pixel_type,
+                t.pixel_type_code,
                 n_out,
                 mins,
                 maxs,
@@ -2210,7 +2559,7 @@ pub(crate) fn composite_tile_grid_1to1(
                     let bh = (ch - y_off).min(rows_per_band);
                     composite_single_tile_subrect(
                         t,
-                        pixel_type,
+                        t.pixel_type_code,
                         p_slice,
                         u8_luts,
                         invert,
@@ -2228,8 +2577,21 @@ pub(crate) fn composite_tile_grid_1to1(
                 });
             } else {
                 composite_single_tile_subrect(
-                    t, pixel_type, p_slice, u8_luts, invert, use_gamma, &gamma_lut, src_x0, src_y0,
-                    dst_x0, dst_y0, cw, ch, dw, sync_out,
+                    t,
+                    t.pixel_type_code,
+                    p_slice,
+                    u8_luts,
+                    invert,
+                    use_gamma,
+                    &gamma_lut,
+                    src_x0,
+                    src_y0,
+                    dst_x0,
+                    dst_y0,
+                    cw,
+                    ch,
+                    dw,
+                    sync_out,
                 );
             }
         }
@@ -2252,8 +2614,21 @@ pub(crate) fn composite_tile_grid_1to1(
         let cw = (copy_x1 - copy_x0) as usize;
         let ch = (copy_y1 - copy_y0) as usize;
         composite_single_tile_subrect(
-            t, pixel_type, p_slice, u8_luts, invert, use_gamma, &gamma_lut, src_x0, src_y0, dst_x0,
-            dst_y0, cw, ch, dw, sync_out,
+            t,
+            t.pixel_type_code,
+            p_slice,
+            u8_luts,
+            invert,
+            use_gamma,
+            &gamma_lut,
+            src_x0,
+            src_y0,
+            dst_x0,
+            dst_y0,
+            cw,
+            ch,
+            dw,
+            sync_out,
         );
     });
 
@@ -2315,10 +2690,15 @@ pub(crate) fn composite_tile_grid_resampled(
         [0u8; 256]
     };
 
-    // Pre-cast all tile channel planes ONCE outside the row loop!
+    // Pre-cast all tile channel planes ONCE outside the row loop (respecting per-tile F16/F32)!
     let typed_tiles: Vec<(usize, TypedChannelPlanes<'_>)> = tiles
         .iter()
-        .map(|t| (t.tile_w as usize, TypedChannelPlanes::from_slices(&t.channel_planes, pixel_type)))
+        .map(|t| {
+            (
+                t.tile_w as usize,
+                TypedChannelPlanes::from_slices(&t.channel_planes, t.pixel_type_code),
+            )
+        })
         .collect();
 
     let sx_step = req_w as f64 / dw as f64;
@@ -2813,6 +3193,7 @@ mod tests {
                     tile_h: th,
                     valid_w: (img_w - tx * tw).min(tw),
                     valid_h: (img_h - ty * th).min(th),
+                    pixel_type_code: crate::tiff::PIXEL_FLOAT32,
                     channel_planes: tile_bufs[idx].iter().map(|v| v.as_slice()).collect(),
                 });
             }
@@ -2923,6 +3304,7 @@ mod tests {
                     tile_h: 512,
                     valid_w: 512,
                     valid_h: 512,
+                    pixel_type_code: crate::tiff::PIXEL_FLOAT32,
                     channel_planes: tile_slices.clone(),
                 });
             }
@@ -3078,5 +3460,140 @@ mod tests {
         );
         assert_ne!(out_512[0], 0);
         assert_ne!(out_1600[0], 0);
+    }
+
+    #[test]
+    fn f16_roundtrip_and_compositor_parity() {
+        // 1. Exact IEEE-754 SIMD vs scalar round-trip across normals, zero, negatives, subnormals
+        let samples: Vec<f32> = vec![
+            0.0, -0.0, 1.0, -1.0, 0.5, 0.25, 12.345, 250.75, 1024.0, 60000.0, -42.5,
+            0.0001, 0.001, 0.01, 3.14159, 99.9, 17.125, 0.00003, 512.25, 4095.5,
+            0.0, 2.0, 7.5, 128.0, 32768.0,
+        ];
+        let mut h_simd = vec![0u16; samples.len()];
+        crate::tiff::pack_f32_to_f16_slice(&samples, &mut h_simd);
+        for (i, &v) in samples.iter().enumerate() {
+            let h_scalar = crate::tiff::f32_to_f16_bits(v);
+            assert_eq!(h_simd[i], h_scalar, "pack mismatch at {i} for {v}");
+        }
+        let mut out_simd = vec![0.0f32; samples.len()];
+        crate::tiff::unpack_f16_to_f32_slice(&h_simd, &mut out_simd);
+        for (i, &h) in h_simd.iter().enumerate() {
+            let f_scalar = crate::tiff::f16_bits_to_f32(h);
+            assert_eq!(out_simd[i].to_bits(), f_scalar.to_bits(), "unpack mismatch at {i}");
+            let orig = samples[i];
+            let err = (out_simd[i] - orig).abs();
+            let tol = orig.abs() * 0.001 + 1e-6;
+            assert!(err <= tol, "roundtrip error too large for {orig}: got {}", out_simd[i]);
+        }
+
+        // 2. 10-channel F16 vs F32 compositor parity (1:1 and resampled, with gamma & invert)
+        let tw = 64u32;
+        let th = 48u32;
+        let n = (tw * th) as usize;
+        let nc = 10usize;
+        let mins = [2.0f32; 10];
+        let maxs = [250.0f32; 10];
+        let colors: [u32; 10] = [
+            0x000000FF, 0x0000FF00, 0x00FF0000, 0x00FFFF00, 0x00FF00FF,
+            0x0000FFFF, 0x00FFFFFF, 0x00FF8000, 0x0080FF00, 0x008000FF,
+        ];
+        let mut f32_planes: Vec<Vec<u8>> = Vec::with_capacity(nc);
+        let mut f16_planes: Vec<Vec<u8>> = Vec::with_capacity(nc);
+        for c in 0..nc {
+            let mut b32 = vec![0u8; n * 4];
+            let fp = bytemuck::cast_slice_mut::<u8, f32>(&mut b32);
+            for (i, dst) in fp.iter_mut().enumerate() {
+                *dst = ((i.wrapping_mul(37) + c * 53) % 300) as f32 * 0.85;
+            }
+            let mut b16 = vec![0u8; n * 2];
+            crate::tiff::pack_f32_to_f16_slice(
+                bytemuck::cast_slice::<u8, f32>(&b32),
+                bytemuck::cast_slice_mut::<u8, u16>(&mut b16),
+            );
+            f32_planes.push(b32);
+            f16_planes.push(b16);
+        }
+        let s32: Vec<&[u8]> = f32_planes.iter().map(|v| v.as_slice()).collect();
+        let s16: Vec<&[u8]> = f16_planes.iter().map(|v| v.as_slice()).collect();
+
+        for &(invert, gamma) in &[(false, 1.0f32), (true, 1.25f32)] {
+            let mut out32 = vec![0u32; n];
+            let mut out16 = vec![0u32; n];
+            composite_planar_bytes_1to1(&s32, crate::tiff::PIXEL_FLOAT32, n, &mins, &maxs, &colors, invert, gamma, &mut out32).unwrap();
+            composite_planar_bytes_1to1(&s16, crate::tiff::PIXEL_FLOAT16, n, &mins, &maxs, &colors, invert, gamma, &mut out16).unwrap();
+            for i in 0..n {
+                for shift in [0u32, 8, 16, 24] {
+                    let a = ((out32[i] >> shift) & 0xFF) as i32;
+                    let b = ((out16[i] >> shift) & 0xFF) as i32;
+                    assert!((a - b).abs() <= 1, "1:1 pixel {i} ch-shift {shift}: f32={a} f16={b}");
+                }
+            }
+        }
+
+        // 3. Mixed tile grid (tile 0 = F16, tile 1 = F32) resampled parity against all-F32 grid
+        let mixed_grid = vec![
+            TileGridEntry {
+                tile_x0: 0,
+                tile_y0: 0,
+                tile_w: tw,
+                tile_h: th,
+                valid_w: tw,
+                valid_h: th,
+                pixel_type_code: crate::tiff::PIXEL_FLOAT16,
+                channel_planes: s16.clone(),
+            },
+            TileGridEntry {
+                tile_x0: tw,
+                tile_y0: 0,
+                tile_w: tw,
+                tile_h: th,
+                valid_w: tw,
+                valid_h: th,
+                pixel_type_code: crate::tiff::PIXEL_FLOAT32,
+                channel_planes: s32.clone(),
+            },
+        ];
+        let ref_grid = vec![
+            TileGridEntry {
+                tile_x0: 0,
+                tile_y0: 0,
+                tile_w: tw,
+                tile_h: th,
+                valid_w: tw,
+                valid_h: th,
+                pixel_type_code: crate::tiff::PIXEL_FLOAT32,
+                channel_planes: s32.clone(),
+            },
+            TileGridEntry {
+                tile_x0: tw,
+                tile_y0: 0,
+                tile_w: tw,
+                tile_h: th,
+                valid_w: tw,
+                valid_h: th,
+                pixel_type_code: crate::tiff::PIXEL_FLOAT32,
+                channel_planes: s32.clone(),
+            },
+        ];
+        let dw = 96u32;
+        let dh = 36u32;
+        let mut out_mixed = vec![0u32; (dw * dh) as usize];
+        let mut out_ref = vec![0u32; (dw * dh) as usize];
+        composite_tile_grid_resampled(
+            &mixed_grid, 0, 0, 2, 1, tw, th, tw * 2, th, 0, 0, tw * 2, th,
+            crate::tiff::PIXEL_FLOAT32, &mins, &maxs, &colors, false, 1.0, dw, dh, &mut out_mixed,
+        ).unwrap();
+        composite_tile_grid_resampled(
+            &ref_grid, 0, 0, 2, 1, tw, th, tw * 2, th, 0, 0, tw * 2, th,
+            crate::tiff::PIXEL_FLOAT32, &mins, &maxs, &colors, false, 1.0, dw, dh, &mut out_ref,
+        ).unwrap();
+        for i in 0..out_mixed.len() {
+            for shift in [0u32, 8, 16, 24] {
+                let a = ((out_ref[i] >> shift) & 0xFF) as i32;
+                let b = ((out_mixed[i] >> shift) & 0xFF) as i32;
+                assert!((a - b).abs() <= 1, "mixed grid px {i} shift {shift}: ref={a} mixed={b}");
+            }
+        }
     }
 }

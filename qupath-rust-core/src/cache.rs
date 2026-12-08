@@ -30,7 +30,6 @@ const QPOV_MAGIC: &[u8; 8] = b"QPOV0001";
 const QPTL_MAGIC: &[u8; 8] = b"QPTL0001";
 const DEFAULT_DISK_CAP_BYTES: u64 = 16 * 1024 * 1024 * 1024; // 16 GiB
 const DEFAULT_TILE_DISK_CAP_BYTES: u64 = 8 * 1024 * 1024 * 1024; // 8 GiB
-const DEFAULT_RAM_CAP_FALLBACK_BYTES: usize = 768 * 1024 * 1024; // 768 MiB fallback if RAM detection fails
 const BG_DISK_QUEUE_CAP: usize = 2;
 const BG_TILE_DISK_QUEUE_CAP: usize = 128;
 
@@ -229,7 +228,7 @@ fn disk_cap_bytes() -> u64 {
 }
 
 #[cfg(target_os = "windows")]
-pub(crate) fn detect_system_ram_bytes() -> Option<u64> {
+pub fn detect_system_ram_bytes() -> Option<u64> {
     #[repr(C)]
     struct MemoryStatusEx {
         dw_length: u32,
@@ -265,7 +264,7 @@ pub(crate) fn detect_system_ram_bytes() -> Option<u64> {
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) fn detect_system_ram_bytes() -> Option<u64> {
+pub fn detect_system_ram_bytes() -> Option<u64> {
     unsafe extern "C" {
         fn sysctlbyname(
             name: *const std::os::raw::c_char,
@@ -294,7 +293,7 @@ pub(crate) fn detect_system_ram_bytes() -> Option<u64> {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn detect_system_ram_bytes() -> Option<u64> {
+pub fn detect_system_ram_bytes() -> Option<u64> {
     let text = fs::read_to_string("/proc/meminfo").ok()?;
     for line in text.lines() {
         if let Some(rest) = line.strip_prefix("MemTotal:") {
@@ -306,7 +305,7 @@ pub(crate) fn detect_system_ram_bytes() -> Option<u64> {
 }
 
 #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
-pub(crate) fn detect_system_ram_bytes() -> Option<u64> {
+pub fn detect_system_ram_bytes() -> Option<u64> {
     None
 }
 
@@ -314,11 +313,11 @@ pub(crate) fn overview_ram_cap_for_total_bytes(total: Option<u64>) -> usize {
     const GIB: u64 = 1024 * 1024 * 1024;
     const MIB: usize = 1024 * 1024;
     match total {
-        Some(t) if t > 36 * GIB => 1536 * MIB,
-        Some(t) if t >= 16 * GIB => 768 * MIB,
-        Some(t) if t >= 8 * GIB => 384 * MIB,
-        Some(_) => 192 * MIB,
-        None => DEFAULT_RAM_CAP_FALLBACK_BYTES,
+        Some(t) if t > 36 * GIB => 512 * MIB,
+        Some(t) if t >= 16 * GIB => 256 * MIB,
+        Some(t) if t >= 8 * GIB => 160 * MIB,
+        Some(_) => 128 * MIB,
+        None => 256 * MIB,
     }
 }
 
@@ -1166,12 +1165,12 @@ mod tests {
 
         const GIB: u64 = 1024 * 1024 * 1024;
         const MIB: usize = 1024 * 1024;
-        assert_eq!(overview_ram_cap_for_total_bytes(Some(4 * GIB)), 192 * MIB);
-        assert_eq!(overview_ram_cap_for_total_bytes(Some(8 * GIB)), 384 * MIB);
-        assert_eq!(overview_ram_cap_for_total_bytes(Some(12 * GIB)), 384 * MIB);
-        assert_eq!(overview_ram_cap_for_total_bytes(Some(16 * GIB)), 768 * MIB);
-        assert_eq!(overview_ram_cap_for_total_bytes(Some(36 * GIB)), 768 * MIB);
-        assert_eq!(overview_ram_cap_for_total_bytes(Some(48 * GIB)), 1536 * MIB);
+        assert_eq!(overview_ram_cap_for_total_bytes(Some(4 * GIB)), 128 * MIB);
+        assert_eq!(overview_ram_cap_for_total_bytes(Some(8 * GIB)), 160 * MIB);
+        assert_eq!(overview_ram_cap_for_total_bytes(Some(12 * GIB)), 160 * MIB);
+        assert_eq!(overview_ram_cap_for_total_bytes(Some(16 * GIB)), 256 * MIB);
+        assert_eq!(overview_ram_cap_for_total_bytes(Some(36 * GIB)), 256 * MIB);
+        assert_eq!(overview_ram_cap_for_total_bytes(Some(48 * GIB)), 512 * MIB);
     }
 
     #[test]

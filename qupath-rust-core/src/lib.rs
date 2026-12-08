@@ -24,7 +24,7 @@ static RAYON_INIT: Once = Once::new();
 /// Initialize the global Rayon compute thread pool once with a bounded thread count (`2..=16`)
 /// and named worker threads so high-core-count workstations (e.g. 112-thread Xeons) do not spawn
 /// 100+ unnamed threads, thrash futexes, or bloat per-thread decode TLS buffers.
-pub(crate) fn init_rayon_once() {
+pub fn init_rayon_once() {
     RAYON_INIT.call_once(|| {
         let cores = std::thread::available_parallelism()
             .map(|n| n.get())

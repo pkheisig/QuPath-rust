@@ -1,0 +1,1508 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Paul Heisig — QuPath-Rust
+
+//! Lazy slide manager with LRU `TiffHandle` & `QpRustStore` lifecycle, live mutable annotation
+//! and cell-classification overlay state, background neighbor preloading (yielding cleanly during
+//! foreground tile reads), per-slide display settings persistence, and lossless `.qpdata` saving.
+
+use bytemuck::Zeroable;
+use parking_lot::{Mutex, RwLock};
+use qupath_rust_core::cache::{self, OverviewData};
+use qupath_rust_core::qpdata::{
+    write_store_file_rust, CompactObject, QpRustStore, KIND_ANNOTATION, KIND_CELL, KIND_DETECTION,
+    KIND_ROOT, KIND_TILE, ROI_ELLIPSE, ROI_NONE, ROI_POLYGON, ROI_RECTANGLE, ROI_WKB_GEOMETRY,
+};
+use qupath_rust_core::qpdata_transcode::transcode_qpdata_to_qprust;
+use qupath_rust_core::qpdata_write::write_store_to_qpdata;
+use qupath_rust_core::tiff::{
+    evict_handle_caches, next_tiff_handle_id, RawTileArcs, RawTileResult, TiffHandle,
+    PIXEL_FLOAT32, PIXEL_UINT16, PIXEL_UINT8,
+};
+use rand::TryRngCore;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Instant, UNIX_EPOCH};
+
+use crate::classifier::{deterministic_class_color, run_classifier_on_store, ClassSpec, ParsedClassifier};
+use crate::geometry::{
+    encode_wkb_rings, flat_verts_to_ring, parse_wkb_all_rings, point_in_rings, ring_area,
+    ring_perimeter, rings_area_and_bbox, threshold_overview_contours, Ring,
+};
+use crate::project::{LoadedProject, ProjectEntry};
+
+fn max_open_slides_lru() -> usize {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    if cache::detect_system_ram_bytes().is_some_and(|b| b >= 16 * GIB) {
+        4
+    } else {
+        2
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ChannelDisplay {
+    pub index: usize,
+    pub name: String,
+    pub color: i32,
+    pub min: f64,
+    pub max: f64,
+    pub visible: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct LiveAnnotation {
+    pub id: String,
+    pub uuid_hi: u64,
+    pub uuid_lo: u64,
+    pub name: Option<String>,
+    pub class_name: Option<String>,
+    pub color: i32,
+    pub locked: bool,
+    pub z: i32,
+    pub t: i32,
+    pub rings: Vec<Ring>,
+    pub hole_flags: Vec<bool>,
+    pub area_px: f64,
+    pub bbox: [f32; 4],
+    pub centroid: [f32; 2],
+    pub measurements: Vec<(String, f32)>,
+}
+
+impl LiveAnnotation {
+    pub fn recompute_metrics(&mut self) {
+        let (area, bbox, centroid) = rings_area_and_bbox(&self.rings, Some(&self.hole_flags));
+        self.area_px = area;
+        self.bbox = bbox;
+        self.centroid = centroid;
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[allow(non_snake_case)]
+pub struct StoreMetaParsed {
+    #[serde(default)]
+    pub imageType: Option<String>,
+    #[serde(default)]
+    pub serverBuilderJson: Option<String>,
+    #[serde(default)]
+    pub stainsJson: Option<String>,
+    #[serde(default)]
+    pub workflowJson: Option<String>,
+    #[serde(default)]
+    pub properties: Option<serde_json::Map<String, Value>>,
+    #[serde(default)]
+    pub serializedPropertiesBase64: Option<String>,
+    #[serde(default)]
+    pub classes: Vec<StoreClassEntry>,
+    #[serde(default)]
+    pub measSchemas: Vec<Vec<String>>,
+    #[serde(default)]
+    pub names: Vec<String>,
+    #[serde(default)]
+    pub metadatas: Vec<HashMap<String, String>>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct StoreClassEntry {
+    pub name: String,
+    #[serde(default)]
+    pub color: Option<i32>,
+}
+
+pub struct LiveSlideState {
+    pub classes: Vec<ClassSpec>,
+    /// Per-object live `class_idx` matching `store.objects()` length (or empty if no store).
+    pub object_class_overrides: Vec<i32>,
+    pub annotations: Vec<LiveAnnotation>,
+    pub channels: Vec<ChannelDisplay>,
+    pub dirty: bool,
+}
+
+pub struct OpenedSlide {
+    pub index: usize,
+    pub entry: ProjectEntry,
+    pub handle_id: u64,
+    pub tiff: Arc<TiffHandle>,
+    pub store: RwLock<Option<Arc<QpRustStore>>>,
+    pub store_meta: RwLock<StoreMetaParsed>,
+    pub qprust_path: RwLock<Option<PathBuf>>,
+    pub live: RwLock<LiveSlideState>,
+    last_used: AtomicU64,
+}
+
+impl Drop for OpenedSlide {
+    fn drop(&mut self) {
+        evict_handle_caches(self.handle_id);
+    }
+}
+
+struct PrefetchJob {
+    slide: Arc<OpenedSlide>,
+    level: usize,
+    tx0: u32,
+    ty0: u32,
+    tx1: u32,
+    ty1: u32,
+    z: u32,
+    t: u32,
+    channels: Vec<u32>,
+}
+
+pub struct SlideManager {
+    data_dir: PathBuf,
+    project: RwLock<Option<LoadedProject>>,
+    slides: Mutex<HashMap<usize, Arc<OpenedSlide>>>,
+    lru_tick: AtomicU64,
+    fg_active_tiles: AtomicU64,
+    preloading_set: Mutex<HashSet<usize>>,
+    prefetch_slot: Arc<(std::sync::Mutex<Option<PrefetchJob>>, std::sync::Condvar)>,
+}
+
+impl SlideManager {
+    pub fn new(data_dir: PathBuf) -> Self {
+        let prefetch_slot = Arc::new((std::sync::Mutex::new(None::<PrefetchJob>), std::sync::Condvar::new()));
+        let slot_bg = Arc::clone(&prefetch_slot);
+        let _ = std::thread::Builder::new()
+            .name("qupath-halo-prefetch".into())
+            .spawn(move || loop {
+                let job = {
+                    let (lock, cv) = &*slot_bg;
+                    let mut g = match lock.lock() {
+                        Ok(g) => g,
+                        Err(_) => return,
+                    };
+                    while g.is_none() {
+                        g = match cv.wait(g) {
+                            Ok(g) => g,
+                            Err(_) => return,
+                        };
+                    }
+                    g.take()
+                };
+                let Some(mut job) = job else { continue };
+                // Brief debounce so rapid pan/zoom/B&C requests never contend with background warming.
+                std::thread::sleep(std::time::Duration::from_millis(45));
+                if let Ok(mut g) = slot_bg.0.lock() {
+                    if let Some(newer) = g.take() {
+                        job = newer;
+                    }
+                }
+                let mut waited = 0u32;
+                while cache::is_foreground_busy() && waited < 200 {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                    waited += 2;
+                }
+                if cache::is_foreground_busy() {
+                    continue;
+                }
+                let _ = job.slide.tiff.warm_tiles_region(
+                    job.slide.handle_id,
+                    job.level,
+                    job.tx0,
+                    job.ty0,
+                    job.tx1,
+                    job.ty1,
+                    job.z,
+                    job.t,
+                    &job.channels,
+                );
+            });
+        Self {
+            data_dir,
+            project: RwLock::new(None),
+            slides: Mutex::new(HashMap::new()),
+            lru_tick: AtomicU64::new(1),
+            fg_active_tiles: AtomicU64::new(0),
+            preloading_set: Mutex::new(HashSet::new()),
+            prefetch_slot,
+        }
+    }
+
+    pub fn current_project(&self) -> Option<LoadedProject> {
+        self.project.read().clone()
+    }
+
+    pub fn set_project(&self, proj: LoadedProject) {
+        {
+            let mut p = self.project.write();
+            *p = Some(proj);
+        }
+        // Evict all previously opened slide handles cleanly
+        let old: Vec<Arc<OpenedSlide>> = {
+            let mut map = self.slides.lock();
+            map.drain().map(|(_, v)| v).collect()
+        };
+        self.preloading_set.lock().clear();
+        drop(old);
+    }
+
+    /// Lazily open slide `idx`, reusing an already-opened handle or loading from disk/SMB +
+    /// local NVMe `.qprust` cache. Also kicks off non-blocking R*-tree warmup and background
+    /// neighbor preloading.
+    pub fn get_or_open_slide(self: &Arc<Self>, idx: usize) -> Result<Arc<OpenedSlide>, String> {
+        let tick = self.lru_tick.fetch_add(1, Ordering::Relaxed);
+        if let Some(existing) = self.slides.lock().get(&idx).cloned() {
+            existing.last_used.store(tick, Ordering::Relaxed);
+            return Ok(existing);
+        }
+
+        let entry = {
+            let guard = self.project.read();
+            let proj = guard
+                .as_ref()
+                .ok_or_else(|| "No project is currently open".to_string())?;
+            proj.entries
+                .get(idx)
+                .cloned()
+                .ok_or_else(|| format!("Slide index {idx} out of range (count {})", proj.entries.len()))?
+        };
+
+        let opened = self.open_slide_entry(idx, entry, tick, false)?;
+
+        // Insert & enforce LRU cap (never evicting dirty slides!)
+        let mut evicted = Vec::new();
+        {
+            let mut map = self.slides.lock();
+            if let Some(race_winner) = map.get(&idx).cloned() {
+                race_winner.last_used.store(tick, Ordering::Relaxed);
+                return Ok(race_winner);
+            }
+            map.insert(idx, Arc::clone(&opened));
+            let lru_cap = max_open_slides_lru();
+            while map.len() > lru_cap {
+                let candidate = map
+                    .iter()
+                    .filter(|(k, s)| **k != idx && !s.live.read().dirty)
+                    .min_by_key(|(_, s)| s.last_used.load(Ordering::Relaxed))
+                    .map(|(k, _)| *k);
+                if let Some(ek) = candidate {
+                    if let Some(old) = map.remove(&ek) {
+                        evicted.push(old);
+                    }
+                } else {
+                    break;
+                }
+            }
+        }
+        drop(evicted);
+
+        // Background R*-tree warmup for the opened slide
+        if let Some(store_arc) = opened.store.read().clone() {
+            std::thread::Builder::new()
+                .name(format!("qupath-rtree-{idx}"))
+                .spawn(move || {
+                    store_arc.warm_rtree();
+                })
+                .ok();
+        }
+
+        // Background neighbor preloading (next slide only, >= 16 GiB RAM) that yields during foreground fetches
+        self.spawn_neighbor_preload(idx);
+
+        Ok(opened)
+    }
+
+    fn spawn_neighbor_preload(self: &Arc<Self>, current_idx: usize) {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        if !cache::detect_system_ram_bytes().is_some_and(|b| b >= 16 * GIB) {
+            return;
+        }
+        let proj = self.current_project();
+        let Some(proj) = proj else { return };
+        let mut neighbors = Vec::new();
+        if current_idx + 1 < proj.entries.len() {
+            neighbors.push(current_idx + 1);
+        }
+        for n_idx in neighbors {
+            if self.slides.lock().contains_key(&n_idx) {
+                continue;
+            }
+            {
+                let mut set = self.preloading_set.lock();
+                if !set.insert(n_idx) {
+                    continue;
+                }
+            }
+            let mgr = Arc::clone(self);
+            let entry = proj.entries[n_idx].clone();
+            let _ = std::thread::Builder::new()
+                .name(format!("qupath-preload-{n_idx}"))
+                .spawn(move || {
+                    // Brief idle grace so opening/rendering the active slide never contends with neighbor preloading
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                    let mut waited = 0u64;
+                    while cache::is_foreground_busy() && waited < 4000 {
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                        waited += 50;
+                    }
+                    if cache::is_foreground_busy() {
+                        mgr.preloading_set.lock().remove(&n_idx);
+                        return;
+                    }
+                    // Never eagerly transcode a multi-hundred-MB `.qpdata` for an unopened neighbor slide
+                    // (that spikes PrivateBytes by 500+ MB and saturates SMB). Warm its `.qpov` disk overview
+                    // if uncached; only retain an in-RAM OpenedSlide when its `.qprust` is already cached or absent.
+                    if has_uncached_qpdata(&entry) {
+                        if let Ok(tiff) = TiffHandle::open(&entry.image_path, entry.series) {
+                            let hid = next_tiff_handle_id();
+                            let _ = tiff.get_or_load_overview_bg(hid, 0, 0);
+                            evict_handle_caches(hid);
+                        }
+                    } else {
+                        let tick = mgr.lru_tick.fetch_add(1, Ordering::Relaxed);
+                        if let Ok(slide) = mgr.open_slide_entry(n_idx, entry, tick, true) {
+                            let _ = slide.tiff.get_or_load_overview_bg(slide.handle_id, 0, 0);
+                            let mut map = mgr.slides.lock();
+                            if !map.contains_key(&n_idx) && map.len() < max_open_slides_lru() {
+                                map.insert(n_idx, slide);
+                            }
+                        }
+                    }
+                    mgr.preloading_set.lock().remove(&n_idx);
+                });
+        }
+    }
+
+    fn open_slide_entry(
+        &self,
+        idx: usize,
+        entry: ProjectEntry,
+        tick: u64,
+        background: bool,
+    ) -> Result<Arc<OpenedSlide>, String> {
+        if entry.image_path.is_empty() {
+            return Err(format!("Slide '{}' has no image path", entry.name));
+        }
+        let tiff = Arc::new(TiffHandle::open(&entry.image_path, entry.series)?);
+        let handle_id = next_tiff_handle_id();
+
+        // Load or transcode `.qpdata` -> `.qprust` (or direct `.qprust` sibling if present)
+        let (store_opt, qprust_path_opt) = load_or_transcode_store(&entry);
+
+        let store_meta = store_opt
+            .as_ref()
+            .and_then(|s| serde_json::from_slice::<StoreMetaParsed>(s.meta_json()).ok())
+            .unwrap_or_default();
+
+        // Build initial class list from store metadata
+        let classes: Vec<ClassSpec> = store_meta
+            .classes
+            .iter()
+            .map(|c| ClassSpec {
+                name: c.name.clone(),
+                color: c.color.unwrap_or_else(|| deterministic_class_color(&c.name)),
+            })
+            .collect();
+
+        // Keep `object_class_overrides` empty until a classifier modifies classes (readers fall back to store.objects()[i].class_idx).
+        let annotations = if let Some(ref store) = store_opt {
+            extract_annotations_from_store(store, &store_meta, &classes)
+        } else {
+            Vec::new()
+        };
+        let object_class_overrides: Vec<i32> = Vec::new();
+
+        // Load saved channel display settings or initialize from TIFF metadata + overview auto-range
+        let mut channels = self
+            .load_persisted_display(&tiff.file_identity_hash())
+            .filter(|chs| chs.len() == tiff.meta().size_c as usize)
+            .unwrap_or_else(|| default_channels_from_tiff(&tiff));
+
+        // If overview is available (or in foreground), refine default min/max from overview stats
+        if !background && !self.has_persisted_display(&tiff.file_identity_hash()) {
+            if let Ok(ov) = tiff.get_or_load_overview(handle_id, 0, 0) {
+                for (c, st) in ov.stats.iter().enumerate() {
+                    if let Some(ch) = channels.get_mut(c) {
+                        if st.display_max > st.display_min {
+                            ch.min = st.display_min;
+                            ch.max = st.display_max;
+                        } else if st.max > st.min {
+                            ch.min = st.min;
+                            ch.max = st.max;
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(Arc::new(OpenedSlide {
+            index: idx,
+            entry,
+            handle_id,
+            tiff,
+            store: RwLock::new(store_opt),
+            store_meta: RwLock::new(store_meta),
+            qprust_path: RwLock::new(qprust_path_opt),
+            live: RwLock::new(LiveSlideState {
+                classes,
+                object_class_overrides,
+                annotations,
+                channels,
+                dirty: false,
+            }),
+            last_used: AtomicU64::new(tick),
+        }))
+    }
+
+    /// Zero-copy foreground tile read returning `Arc<Vec<u8>>` planes directly from `TILE_RAM`.
+    pub fn read_tile_foreground_arcs(
+        &self,
+        slide: &OpenedSlide,
+        level: usize,
+        tx: u32,
+        ty: u32,
+        z: u32,
+        t: u32,
+        channels: &[u32],
+    ) -> Result<RawTileArcs, String> {
+        let prev = self.fg_active_tiles.fetch_add(1, Ordering::AcqRel);
+        if prev == 0 {
+            cache::set_foreground_busy(true);
+        }
+        struct FgGuard<'a>(&'a AtomicU64);
+        impl Drop for FgGuard<'_> {
+            fn drop(&mut self) {
+                if self.0.fetch_sub(1, Ordering::AcqRel) == 1 {
+                    cache::set_foreground_busy(false);
+                }
+            }
+        }
+        let _guard = FgGuard(&self.fg_active_tiles);
+        slide
+            .tiff
+            .read_raw_tile_arcs(slide.handle_id, level, tx, ty, z, t, channels, false)
+    }
+
+    /// Execute a foreground AVX2+FMA/NEON region composite into `out` (ARGB `u32`).
+    /// When `cache_only == true`, never performs I/O and returns `Ok(false)` on cache miss.
+    #[allow(clippy::too_many_arguments)]
+    pub fn composite_region_foreground(
+        &self,
+        slide: &OpenedSlide,
+        level: usize,
+        x: u32,
+        y: u32,
+        w: u32,
+        h: u32,
+        z: u32,
+        t: u32,
+        ch_indices: &[u32],
+        mins: &[f32],
+        maxs: &[f32],
+        colors: &[u32],
+        invert: bool,
+        gamma: f32,
+        dst_w: u32,
+        dst_h: u32,
+        cache_only: bool,
+        out: &mut [u32],
+    ) -> Result<bool, String> {
+        if cache_only {
+            return slide.tiff.composite_tile_region_cached(
+                slide.handle_id,
+                level,
+                x,
+                y,
+                w,
+                h,
+                z,
+                t,
+                ch_indices,
+                mins,
+                maxs,
+                colors,
+                invert,
+                gamma,
+                dst_w,
+                dst_h,
+                out,
+            );
+        }
+        let prev = self.fg_active_tiles.fetch_add(1, Ordering::AcqRel);
+        if prev == 0 {
+            cache::set_foreground_busy(true);
+        }
+        struct FgGuard<'a>(&'a AtomicU64);
+        impl Drop for FgGuard<'_> {
+            fn drop(&mut self) {
+                if self.0.fetch_sub(1, Ordering::AcqRel) == 1 {
+                    cache::set_foreground_busy(false);
+                }
+            }
+        }
+        let _guard = FgGuard(&self.fg_active_tiles);
+        slide.tiff.composite_tile_region(
+            slide.handle_id,
+            level,
+            x,
+            y,
+            w,
+            h,
+            z,
+            t,
+            ch_indices,
+            mins,
+            maxs,
+            colors,
+            invert,
+            gamma,
+            dst_w,
+            dst_h,
+            out,
+        )?;
+        Ok(true)
+    }
+
+    /// Replace any pending background halo prefetch job with the latest viewport halo.
+    #[allow(clippy::too_many_arguments)]
+    pub fn enqueue_halo_prefetch(
+        &self,
+        slide: Arc<OpenedSlide>,
+        level: usize,
+        tx0: u32,
+        ty0: u32,
+        tx1: u32,
+        ty1: u32,
+        z: u32,
+        t: u32,
+        channels: Vec<u32>,
+    ) {
+        if channels.is_empty() {
+            return;
+        }
+        let (lock, cv) = &*self.prefetch_slot;
+        if let Ok(mut g) = lock.lock() {
+            *g = Some(PrefetchJob {
+                slide,
+                level,
+                tx0,
+                ty0,
+                tx1,
+                ty1,
+                z,
+                t,
+                channels,
+            });
+            cv.notify_one();
+        }
+    }
+
+    /// Execute a foreground tile fetch while signaling `is_foreground_busy()` so background
+    /// neighbor preloading yields immediately.
+    pub fn read_tile_foreground(
+        &self,
+        slide: &OpenedSlide,
+        level: usize,
+        tx: u32,
+        ty: u32,
+        z: u32,
+        t: u32,
+        channels: &[u32],
+    ) -> Result<RawTileResult, String> {
+        let prev = self.fg_active_tiles.fetch_add(1, Ordering::AcqRel);
+        if prev == 0 {
+            cache::set_foreground_busy(true);
+        }
+        struct FgGuard<'a>(&'a AtomicU64);
+        impl Drop for FgGuard<'_> {
+            fn drop(&mut self) {
+                if self.0.fetch_sub(1, Ordering::AcqRel) == 1 {
+                    cache::set_foreground_busy(false);
+                }
+            }
+        }
+        let _guard = FgGuard(&self.fg_active_tiles);
+        slide
+            .tiff
+            .read_raw_tile(slide.handle_id, level, tx, ty, z, t, channels, false)
+    }
+
+    pub fn load_overview(&self, slide: &OpenedSlide, z: u32, t: u32) -> Result<Arc<OverviewData>, String> {
+        slide.tiff.get_or_load_overview(slide.handle_id, z, t)
+    }
+
+    fn display_prefs_path(&self, file_identity_hash: &str) -> PathBuf {
+        self.data_dir
+            .join("display")
+            .join(format!("disp_{file_identity_hash}.json"))
+    }
+
+    fn has_persisted_display(&self, file_identity_hash: &str) -> bool {
+        self.display_prefs_path(file_identity_hash).is_file()
+    }
+
+    fn load_persisted_display(&self, file_identity_hash: &str) -> Option<Vec<ChannelDisplay>> {
+        let bytes = fs::read(self.display_prefs_path(file_identity_hash)).ok()?;
+        serde_json::from_slice(&bytes).ok()
+    }
+
+    pub fn save_display_settings(
+        &self,
+        slide: &OpenedSlide,
+        channels: Vec<ChannelDisplay>,
+    ) -> Result<Vec<ChannelDisplay>, String> {
+        let mut live = slide.live.write();
+        live.channels = channels.clone();
+        let path = self.display_prefs_path(&slide.tiff.file_identity_hash());
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        if let Ok(bytes) = serde_json::to_vec_pretty(&channels) {
+            let _ = fs::write(&path, bytes);
+        }
+        Ok(channels)
+    }
+
+    /// Run a QuPath object classifier (RTrees, Threshold, or Composite) on `slide` in memory.
+    pub fn classify_slide(
+        &self,
+        slide: &OpenedSlide,
+        classifier: &ParsedClassifier,
+    ) -> Result<(usize, u64, Vec<Value>, Vec<String>), String> {
+        let started = Instant::now();
+        let store_arc = slide
+            .store
+            .read()
+            .clone()
+            .ok_or_else(|| "Slide has no object hierarchy (.qpdata/.qprust) to classify".to_string())?;
+        let schemas = slide.store_meta.read().measSchemas.clone();
+
+        let (existing_classes, current_overrides) = {
+            let live = slide.live.read();
+            (live.classes.clone(), live.object_class_overrides.clone())
+        };
+
+        let outcome = run_classifier_on_store(
+            &store_arc,
+            &schemas,
+            &existing_classes,
+            &current_overrides,
+            classifier,
+        )?;
+
+        let class_counts = {
+            let mut live = slide.live.write();
+            live.classes = outcome.updated_classes;
+            live.object_class_overrides = outcome.new_class_indices;
+            live.dirty = true;
+            compute_class_counts(Some(&store_arc), &live)
+        };
+
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        Ok((
+            outcome.classified_count,
+            elapsed_ms,
+            class_counts,
+            outcome.missing_features,
+        ))
+    }
+
+    /// Generate a Tissue annotation by thresholding `channel` in `OVERVIEW_RAM`.
+    pub fn threshold_tissue(
+        &self,
+        slide: &OpenedSlide,
+        channel: usize,
+        threshold: f64,
+        min_area_px: f64,
+        class_name: Option<String>,
+    ) -> Result<(LiveAnnotation, usize, f64), String> {
+        let ov = slide.tiff.get_or_load_overview(slide.handle_id, 0, 0)?;
+        let downsample = slide
+            .tiff
+            .meta()
+            .levels
+            .get(ov.level)
+            .map(|l| l.downsample)
+            .unwrap_or(1.0);
+        let (rings, hole_flags) =
+            threshold_overview_contours(&ov, channel, threshold, min_area_px, downsample)?;
+        let poly_count = rings.len();
+        let cls = class_name.unwrap_or_else(|| "Tissue".to_string());
+        let color = if cls == "Tissue" {
+            0xFF32B464u32 as i32
+        } else {
+            deterministic_class_color(&cls)
+        };
+        let (hi, lo, id) = generate_uuid();
+        let mut ann = LiveAnnotation {
+            id,
+            uuid_hi: hi,
+            uuid_lo: lo,
+            name: Some(format!("Tissue (ch{channel} >= {threshold})")),
+            class_name: Some(cls),
+            color,
+            locked: false,
+            z: 0,
+            t: 0,
+            rings,
+            hole_flags,
+            area_px: 0.0,
+            bbox: [0.0; 4],
+            centroid: [0.0; 2],
+            measurements: Vec::new(),
+        };
+        ann.recompute_metrics();
+        let total_area = ann.area_px;
+
+        {
+            let mut live = slide.live.write();
+            if !ann.rings.is_empty() {
+                live.annotations.push(ann.clone());
+                live.dirty = true;
+            }
+        }
+        Ok((ann, poly_count, total_area))
+    }
+
+    /// Save live annotations & cell classifications losslessly back to `data/<id>/data.qpdata`
+    /// via `qpdata_write.rs` and refresh the `.qprust` cache + mmap handle.
+    pub fn save_slide(&self, slide: &OpenedSlide) -> Result<(String, String, usize), String> {
+        let qpdata_path = slide
+            .entry
+            .qpdata_path
+            .as_deref()
+            .map(PathBuf::from)
+            .ok_or_else(|| "Slide has no target .qpdata path".to_string())?;
+        if let Some(parent) = qpdata_path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed to create {}: {e}", parent.display()))?;
+        }
+
+        // Assemble a fresh `.qprust` columnar store in a staging file combining:
+        // - Root object
+        // - Live annotations (added / updated / deleted / subtracted)
+        // - Existing detections/cells/tiles with live `object_class_overrides`
+        let (meta_bytes, objects, verts, wkb, meas) = build_updated_qprust_payload(slide);
+        let n_objects = objects.len();
+
+        let stage_qprust = self.data_dir.join(format!(
+            "save_stage_{}_{}.qprust",
+            std::process::id(),
+            self.lru_tick.fetch_add(1, Ordering::Relaxed)
+        ));
+        if let Some(parent) = stage_qprust.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        write_store_file_rust(&stage_qprust, 0, 0, &meta_bytes, &objects, &verts, &wkb, &meas)?;
+
+        let staged_store = QpRustStore::open(&stage_qprust, 0, 0)?;
+        write_store_to_qpdata(&staged_store, &qpdata_path, None, false)?;
+        drop(staged_store);
+        let _ = fs::remove_file(&stage_qprust);
+
+        // Compute new `.qpdata` size + mtime and write refreshed `.qprust` cache keyed to it
+        let meta = fs::metadata(&qpdata_path)
+            .map_err(|e| format!("stat saved qpdata failed: {e}"))?;
+        let file_size = meta.len();
+        let mtime_ms = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+
+        let refreshed_qprust = cache::qprust_cache_path(
+            &qpdata_path.to_string_lossy(),
+            file_size,
+            mtime_ms as i64,
+        )
+        .unwrap_or_else(|| qpdata_path.with_extension("qprust"));
+
+        write_store_file_rust(
+            &refreshed_qprust,
+            file_size,
+            mtime_ms,
+            &meta_bytes,
+            &objects,
+            &verts,
+            &wkb,
+            &meas,
+        )?;
+        let new_store = Arc::new(QpRustStore::open(&refreshed_qprust, file_size, mtime_ms)?);
+        let new_meta: StoreMetaParsed =
+            serde_json::from_slice(&meta_bytes).unwrap_or_default();
+
+        // Swap live store & clear dirty flag
+        {
+            let mut s_lock = slide.store.write();
+            *s_lock = Some(Arc::clone(&new_store));
+        }
+        {
+            let mut m_lock = slide.store_meta.write();
+            *m_lock = new_meta;
+        }
+        {
+            let mut p_lock = slide.qprust_path.write();
+            *p_lock = Some(refreshed_qprust.clone());
+        }
+        {
+            let mut live = slide.live.write();
+            live.object_class_overrides.clear();
+            live.object_class_overrides.shrink_to_fit();
+            live.dirty = false;
+        }
+
+        // Warm R*-tree on refreshed store in background
+        let bg_store = Arc::clone(&new_store);
+        let _ = std::thread::Builder::new()
+            .name("qupath-rtree-postsave".into())
+            .spawn(move || bg_store.warm_rtree());
+
+        Ok((
+            qpdata_path.to_string_lossy().into_owned(),
+            refreshed_qprust.to_string_lossy().into_owned(),
+            n_objects,
+        ))
+    }
+}
+
+// ============================================================================
+// Helpers: store loading, annotation extraction, class counts, UUIDs, payload rebuild
+// ============================================================================
+
+/// Returns `true` if `entry` has a `.qpdata` file whose `.qprust` cache does not yet exist
+/// (so background neighbor preloading avoids running an unsolicited heavy `.qpdata` transcode).
+fn has_uncached_qpdata(entry: &ProjectEntry) -> bool {
+    let Some(qpdata_str) = entry.qpdata_path.as_deref() else {
+        return false;
+    };
+    let qpdata_path = Path::new(qpdata_str);
+    if !qpdata_path.is_file() {
+        return false;
+    }
+    let Ok(meta) = fs::metadata(qpdata_path) else {
+        return false;
+    };
+    let src_size = meta.len();
+    let src_mtime_ms = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let direct_qprust = qpdata_path.with_extension("qprust");
+    if direct_qprust.is_file() {
+        return false;
+    }
+    if let Some(cached) = cache::qprust_cache_path(qpdata_str, src_size, src_mtime_ms as i64) {
+        if cached.is_file() {
+            return false;
+        }
+    }
+    true
+}
+
+fn load_or_transcode_store(entry: &ProjectEntry) -> (Option<Arc<QpRustStore>>, Option<PathBuf>) {
+    let Some(qpdata_str) = entry.qpdata_path.as_deref() else {
+        return (None, None);
+    };
+    let qpdata_path = Path::new(qpdata_str);
+
+    // 1. If a direct sibling `data.qprust` exists (e.g. synthetic/pre-transcoded fixture) and `.qpdata` is absent
+    let direct_qprust = qpdata_path.with_extension("qprust");
+    if !qpdata_path.is_file() {
+        if direct_qprust.is_file() {
+            if let Ok(store) = QpRustStore::open(&direct_qprust, 0, 0) {
+                return (Some(Arc::new(store)), Some(direct_qprust));
+            }
+        }
+        return (None, None);
+    }
+
+    // 2. `.qpdata` exists -> check NVMe cache `.qprust` keyed by (path, size, mtime_ms)
+    let Ok(meta) = fs::metadata(qpdata_path) else {
+        return (None, None);
+    };
+    let src_size = meta.len();
+    let src_mtime_ms = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+
+    let cached_qprust = cache::qprust_cache_path(qpdata_str, src_size, src_mtime_ms as i64)
+        .unwrap_or_else(|| direct_qprust.clone());
+
+    if cached_qprust.is_file() {
+        if let Ok(store) = QpRustStore::open(&cached_qprust, src_size, src_mtime_ms) {
+            return (Some(Arc::new(store)), Some(cached_qprust));
+        }
+    }
+
+    // Also check if direct sibling `.qprust` matches the `.qpdata`
+    if direct_qprust.is_file() {
+        if let Ok(store) = QpRustStore::open(&direct_qprust, src_size, src_mtime_ms) {
+            return (Some(Arc::new(store)), Some(direct_qprust));
+        }
+    }
+
+    // Transcode `.qpdata` -> `.qprust` automatically into local NVMe cache
+    if transcode_qpdata_to_qprust(qpdata_path, &cached_qprust, src_size, src_mtime_ms).is_ok() {
+        if let Ok(store) = QpRustStore::open(&cached_qprust, src_size, src_mtime_ms) {
+            return (Some(Arc::new(store)), Some(cached_qprust));
+        }
+    }
+
+    (None, None)
+}
+
+fn default_channels_from_tiff(tiff: &TiffHandle) -> Vec<ChannelDisplay> {
+    let meta = tiff.meta();
+    let (def_min, def_max) = match meta.pixel_type_code {
+        PIXEL_UINT8 => (0.0, 255.0),
+        PIXEL_UINT16 => (0.0, 65535.0),
+        PIXEL_FLOAT32 => (0.0, 1.0),
+        _ => (0.0, 255.0),
+    };
+    meta.channels
+        .iter()
+        .enumerate()
+        .map(|(i, c)| ChannelDisplay {
+            index: i,
+            name: c.name.clone(),
+            color: c.color,
+            min: def_min,
+            max: def_max,
+            visible: i < 6 || meta.is_rgb,
+        })
+        .collect()
+}
+
+pub fn format_uuid(hi: u64, lo: u64) -> String {
+    format!(
+        "{:08x}-{:04x}-{:04x}-{:04x}-{:012x}",
+        (hi >> 32) as u32,
+        ((hi >> 16) & 0xFFFF) as u16,
+        (hi & 0xFFFF) as u16,
+        ((lo >> 48) & 0xFFFF) as u16,
+        lo & 0x0000_FFFF_FFFF_FFFF
+    )
+}
+
+pub fn generate_uuid() -> (u64, u64, String) {
+    let mut b = [0u8; 16];
+    let _ = rand::rngs::OsRng.try_fill_bytes(&mut b);
+    // Set RFC 4122 UUIDv4 version & variant bits
+    b[6] = (b[6] & 0x0F) | 0x40;
+    b[8] = (b[8] & 0x3F) | 0x80;
+    let hi = u64::from_be_bytes(b[0..8].try_into().unwrap());
+    let lo = u64::from_be_bytes(b[8..16].try_into().unwrap());
+    (hi, lo, format_uuid(hi, lo))
+}
+
+/// Extract rings + hole flags for a `CompactObject` ROI from `QpRustStore`.
+pub fn extract_object_rings(store: &QpRustStore, o: &CompactObject) -> (Vec<Ring>, Vec<bool>) {
+    let verts = store.verts();
+    let wkb = store.wkb();
+    match o.roi_kind {
+        ROI_POLYGON => {
+            let off = o.roi_off as usize;
+            let len = o.roi_len as usize;
+            if len >= 6 && off + len <= verts.len() {
+                (vec![flat_verts_to_ring(&verts[off..off + len])], vec![false])
+            } else {
+                (Vec::new(), Vec::new())
+            }
+        }
+        ROI_RECTANGLE => {
+            let ring = vec![
+                [o.min_x, o.min_y],
+                [o.max_x, o.min_y],
+                [o.max_x, o.max_y],
+                [o.min_x, o.max_y],
+            ];
+            (vec![ring], vec![false])
+        }
+        ROI_ELLIPSE => {
+            let cx = 0.5 * (o.min_x + o.max_x);
+            let cy = 0.5 * (o.min_y + o.max_y);
+            let rx = 0.5 * (o.max_x - o.min_x);
+            let ry = 0.5 * (o.max_y - o.min_y);
+            let mut ring = Vec::with_capacity(24);
+            for k in 0..24 {
+                let ang = (k as f32) * (std::f32::consts::TAU / 24.0);
+                ring.push([cx + rx * ang.cos(), cy + ry * ang.sin()]);
+            }
+            (vec![ring], vec![false])
+        }
+        ROI_WKB_GEOMETRY => {
+            let off = o.roi_off as usize;
+            let len = o.roi_len as usize;
+            if len > 0 && off + len <= wkb.len() {
+                parse_wkb_all_rings(&wkb[off..off + len])
+            } else {
+                (Vec::new(), Vec::new())
+            }
+        }
+        _ => (Vec::new(), Vec::new()),
+    }
+}
+
+/// Extract optional nucleus polygon ring for a `KIND_CELL` object.
+pub fn extract_nucleus_ring(store: &QpRustStore, o: &CompactObject) -> Option<Ring> {
+    if o.nuc_kind == ROI_NONE {
+        return None;
+    }
+    let verts = store.verts();
+    let wkb = store.wkb();
+    match o.nuc_kind {
+        ROI_POLYGON => {
+            let off = o.nuc_off as usize;
+            let len = o.nuc_len as usize;
+            if len >= 6 && off + len <= verts.len() {
+                Some(flat_verts_to_ring(&verts[off..off + len]))
+            } else {
+                None
+            }
+        }
+        ROI_RECTANGLE | ROI_ELLIPSE => {
+            let off = o.nuc_off as usize;
+            let len = o.nuc_len as usize;
+            if len >= 4 && off + 4 <= verts.len() {
+                let x0 = verts[off];
+                let y0 = verts[off + 1];
+                let x1 = verts[off + 2];
+                let y1 = verts[off + 3];
+                Some(vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1]])
+            } else {
+                None
+            }
+        }
+        ROI_WKB_GEOMETRY => {
+            let off = o.nuc_off as usize;
+            let len = o.nuc_len as usize;
+            if len > 0 && off + len <= wkb.len() {
+                let (mut rings, _) = parse_wkb_all_rings(&wkb[off..off + len]);
+                rings.drain(..).next()
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+pub fn extract_object_measurements(
+    store: &QpRustStore,
+    meta: &StoreMetaParsed,
+    o: &CompactObject,
+) -> Vec<(String, f32)> {
+    if o.meas_schema_idx < 0 {
+        return Vec::new();
+    }
+    let Some(schema) = meta.measSchemas.get(o.meas_schema_idx as usize) else {
+        return Vec::new();
+    };
+    let meas = store.meas();
+    let off = o.meas_off as usize;
+    let len = (o.meas_len as usize).min(schema.len());
+    if off + len > meas.len() {
+        return Vec::new();
+    }
+    schema
+        .iter()
+        .take(len)
+        .enumerate()
+        .map(|(i, name)| (name.clone(), meas[off + i]))
+        .collect()
+}
+
+fn extract_annotations_from_store(
+    store: &QpRustStore,
+    meta: &StoreMetaParsed,
+    classes: &[ClassSpec],
+) -> Vec<LiveAnnotation> {
+    let mut out = Vec::new();
+    for o in store.objects() {
+        if o.kind != KIND_ANNOTATION {
+            continue;
+        }
+        let (rings, hole_flags) = extract_object_rings(store, o);
+        let id = if o.uuid_hi != 0 || o.uuid_lo != 0 {
+            format_uuid(o.uuid_hi, o.uuid_lo)
+        } else {
+            generate_uuid().2
+        };
+        let name = if o.name_idx >= 0 {
+            meta.names.get(o.name_idx as usize).cloned()
+        } else {
+            None
+        };
+        let class_name = if o.class_idx >= 0 {
+            classes.get(o.class_idx as usize).map(|c| c.name.clone())
+        } else {
+            None
+        };
+        let color = if (o.obj_flags & 2) != 0 {
+            o.color
+        } else if o.class_idx >= 0 {
+            classes
+                .get(o.class_idx as usize)
+                .map(|c| c.color)
+                .unwrap_or(0xFFFF_D700u32 as i32)
+        } else {
+            0xFFFF_D700u32 as i32
+        };
+        let locked = (o.obj_flags & 1) != 0;
+        let measurements = extract_object_measurements(store, meta, o);
+        let mut ann = LiveAnnotation {
+            id,
+            uuid_hi: o.uuid_hi,
+            uuid_lo: o.uuid_lo,
+            name,
+            class_name,
+            color,
+            locked,
+            z: o.z,
+            t: o.t,
+            rings,
+            hole_flags,
+            area_px: o.area as f64,
+            bbox: [o.min_x, o.min_y, o.max_x, o.max_y],
+            centroid: [o.centroid_x, o.centroid_y],
+            measurements,
+        };
+        if ann.area_px <= 0.0 && !ann.rings.is_empty() {
+            ann.recompute_metrics();
+        }
+        out.push(ann);
+    }
+    out
+}
+
+pub fn compute_object_counts(store: Option<&Arc<QpRustStore>>, live: &LiveSlideState) -> Value {
+    let annotations = live.annotations.len();
+    let mut detections = 0usize;
+    let mut cells = 0usize;
+    if let Some(s) = store {
+        for o in s.objects() {
+            match o.kind {
+                KIND_CELL => cells += 1,
+                KIND_DETECTION | KIND_TILE => detections += 1,
+                _ => {}
+            }
+        }
+    }
+    json!({
+        "annotations": annotations,
+        "detections": detections,
+        "cells": cells,
+        "total": annotations + detections + cells,
+    })
+}
+
+pub fn compute_class_counts(store: Option<&Arc<QpRustStore>>, live: &LiveSlideState) -> Vec<Value> {
+    let mut counts: HashMap<i32, usize> = HashMap::new();
+    let mut unclassified = 0usize;
+    if let Some(s) = store {
+        for (i, o) in s.objects().iter().enumerate() {
+            if !matches!(o.kind, KIND_CELL | KIND_DETECTION | KIND_TILE) {
+                continue;
+            }
+            let cidx = live
+                .object_class_overrides
+                .get(i)
+                .copied()
+                .unwrap_or(o.class_idx);
+            if cidx >= 0 {
+                *counts.entry(cidx).or_insert(0) += 1;
+            } else {
+                unclassified += 1;
+            }
+        }
+    }
+    let mut rows: Vec<(String, i32, usize)> = Vec::new();
+    for (ci, spec) in live.classes.iter().enumerate() {
+        if let Some(&cnt) = counts.get(&(ci as i32)) {
+            if cnt > 0 {
+                rows.push((spec.name.clone(), spec.color, cnt));
+            }
+        }
+    }
+    rows.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+    let mut out: Vec<Value> = rows
+        .into_iter()
+        .map(|(name, color, count)| json!({ "name": name, "color": color, "count": count }))
+        .collect();
+    if unclassified > 0 {
+        out.push(json!({
+            "name": "Unclassified",
+            "color": 0xFF888888u32 as i32,
+            "count": unclassified,
+        }));
+    }
+    out
+}
+
+/// Subtract an artefact polygon from matching annotations by inserting an interior hole ring
+/// (for annotations whose exterior contains or overlaps the artefact) and recomputing area.
+pub fn subtract_artefact_from_annotations(
+    annotations: &mut [LiveAnnotation],
+    target_id: Option<&str>,
+    artefact_rings: &[Ring],
+) -> Vec<String> {
+    if artefact_rings.is_empty() {
+        return Vec::new();
+    }
+    let (_, art_bbox, art_centroid) = rings_area_and_bbox(artefact_rings, None);
+    let mut updated_ids = Vec::new();
+
+    for ann in annotations.iter_mut() {
+        if let Some(tid) = target_id {
+            if ann.id != tid {
+                continue;
+            }
+        } else if ann.locked || ann.rings.is_empty() {
+            continue;
+        }
+        // Check bbox intersection + centroid/vertex containment
+        let overlaps = ann.bbox[0] <= art_bbox[2]
+            && ann.bbox[2] >= art_bbox[0]
+            && ann.bbox[1] <= art_bbox[3]
+            && ann.bbox[3] >= art_bbox[1];
+        if !overlaps {
+            continue;
+        }
+        let inside = point_in_rings(art_centroid[0], art_centroid[1], &ann.rings)
+            || artefact_rings.iter().any(|r| {
+                r.iter()
+                    .any(|&[x, y]| point_in_rings(x, y, &ann.rings))
+            });
+        if !inside && target_id.is_none() {
+            continue;
+        }
+        for ar in artefact_rings {
+            if ar.len() >= 3 && ring_area(ar) > 0.0 {
+                ann.rings.push(ar.clone());
+                ann.hole_flags.push(true);
+            }
+        }
+        ann.recompute_metrics();
+        updated_ids.push(ann.id.clone());
+    }
+    updated_ids
+}
+
+fn build_updated_qprust_payload(
+    slide: &OpenedSlide,
+) -> (Vec<u8>, Vec<CompactObject>, Vec<f32>, Vec<u8>, Vec<f32>) {
+    let store_opt = slide.store.read().clone();
+    let old_meta = slide.store_meta.read().clone();
+    let live = slide.live.read();
+
+    let mut classes: Vec<StoreClassEntry> = live
+        .classes
+        .iter()
+        .map(|c| StoreClassEntry {
+            name: c.name.clone(),
+            color: Some(c.color),
+        })
+        .collect();
+    let mut class_name_to_idx: HashMap<String, i32> = classes
+        .iter()
+        .enumerate()
+        .map(|(i, c)| (c.name.clone(), i as i32))
+        .collect();
+
+    let mut names = old_meta.names.clone();
+    let mut objects = Vec::new();
+    let mut verts = Vec::new();
+    let mut wkb = Vec::new();
+    let mut meas = Vec::new();
+
+    // 1. Root object (index 0)
+    let (root_hi, root_lo) = store_opt
+        .as_ref()
+        .and_then(|s| s.objects().first())
+        .filter(|o| o.kind == KIND_ROOT)
+        .map(|o| (o.uuid_hi, o.uuid_lo))
+        .unwrap_or_else(|| {
+            let (hi, lo, _) = generate_uuid();
+            (hi, lo)
+        });
+    objects.push(CompactObject {
+        uuid_hi: root_hi,
+        uuid_lo: root_lo,
+        parent_idx: -1,
+        class_idx: -1,
+        meas_schema_idx: -1,
+        kind: KIND_ROOT,
+        roi_kind: ROI_NONE,
+        name_idx: -1,
+        metadata_idx: -1,
+        ..Zeroable::zeroed()
+    });
+
+    // 2. Live annotations (parent = root 0)
+    for ann in &live.annotations {
+        let class_idx = if let Some(ref cn) = ann.class_name {
+            if let Some(&idx) = class_name_to_idx.get(cn) {
+                idx
+            } else {
+                let idx = classes.len() as i32;
+                classes.push(StoreClassEntry {
+                    name: cn.clone(),
+                    color: Some(ann.color),
+                });
+                class_name_to_idx.insert(cn.clone(), idx);
+                idx
+            }
+        } else {
+            -1
+        };
+
+        let name_idx = if let Some(ref nm) = ann.name {
+            let idx = names.len() as i32;
+            names.push(nm.clone());
+            idx
+        } else {
+            -1
+        };
+
+        let (roi_kind, roi_off, roi_len) = if ann.rings.is_empty() {
+            (ROI_NONE, 0, 0)
+        } else if ann.rings.len() == 1 && !ann.hole_flags.first().copied().unwrap_or(false) {
+            let off = verts.len() as u32;
+            for &[x, y] in &ann.rings[0] {
+                verts.push(x);
+                verts.push(y);
+            }
+            (ROI_POLYGON, off, (ann.rings[0].len() * 2) as u32)
+        } else {
+            let encoded = encode_wkb_rings(&ann.rings, &ann.hole_flags);
+            let off = wkb.len() as u32;
+            let len = encoded.len() as u32;
+            wkb.extend_from_slice(&encoded);
+            (ROI_WKB_GEOMETRY, off, len)
+        };
+
+        let perimeter = ann
+            .rings
+            .iter()
+            .map(|r| ring_perimeter(r))
+            .sum::<f64>() as f32;
+
+        let mut obj_flags = 2u8; // custom color bit
+        if ann.locked {
+            obj_flags |= 1;
+        }
+
+        objects.push(CompactObject {
+            uuid_hi: ann.uuid_hi,
+            uuid_lo: ann.uuid_lo,
+            parent_idx: 0,
+            class_idx,
+            color: ann.color,
+            z: ann.z,
+            t: ann.t,
+            roi_off,
+            roi_len,
+            nuc_off: 0,
+            nuc_len: 0,
+            meas_schema_idx: -1,
+            meas_off: 0,
+            meas_len: 0,
+            min_x: ann.bbox[0],
+            min_y: ann.bbox[1],
+            max_x: ann.bbox[2],
+            max_y: ann.bbox[3],
+            centroid_x: ann.centroid[0],
+            centroid_y: ann.centroid[1],
+            area: ann.area_px as f32,
+            perimeter,
+            kind: KIND_ANNOTATION,
+            roi_kind,
+            nuc_kind: ROI_NONE,
+            obj_flags,
+            name_idx,
+            metadata_idx: -1,
+            _pad: 0,
+        });
+    }
+
+    // 3. Copy all detections/cells/tiles from existing store with updated `class_idx`
+    if let Some(ref s) = store_opt {
+        let old_verts = s.verts();
+        let old_wkb = s.wkb();
+        let old_meas = s.meas();
+
+        for (i, o) in s.objects().iter().enumerate() {
+            if o.kind == KIND_ROOT || o.kind == KIND_ANNOTATION {
+                continue;
+            }
+            let mut copy = *o;
+            copy.parent_idx = 0;
+            copy.class_idx = live
+                .object_class_overrides
+                .get(i)
+                .copied()
+                .unwrap_or(o.class_idx);
+
+            // Remap ROI vertices/WKB
+            match o.roi_kind {
+                ROI_POLYGON | ROI_RECTANGLE | ROI_ELLIPSE => {
+                    let off = o.roi_off as usize;
+                    let len = o.roi_len as usize;
+                    if len > 0 && off + len <= old_verts.len() {
+                        copy.roi_off = verts.len() as u32;
+                        verts.extend_from_slice(&old_verts[off..off + len]);
+                    }
+                }
+                ROI_WKB_GEOMETRY => {
+                    let off = o.roi_off as usize;
+                    let len = o.roi_len as usize;
+                    if len > 0 && off + len <= old_wkb.len() {
+                        copy.roi_off = wkb.len() as u32;
+                        wkb.extend_from_slice(&old_wkb[off..off + len]);
+                    }
+                }
+                _ => {}
+            }
+
+            // Remap nucleus vertices/WKB
+            match o.nuc_kind {
+                ROI_POLYGON | ROI_RECTANGLE | ROI_ELLIPSE => {
+                    let off = o.nuc_off as usize;
+                    let len = o.nuc_len as usize;
+                    if len > 0 && off + len <= old_verts.len() {
+                        copy.nuc_off = verts.len() as u32;
+                        verts.extend_from_slice(&old_verts[off..off + len]);
+                    }
+                }
+                ROI_WKB_GEOMETRY => {
+                    let off = o.nuc_off as usize;
+                    let len = o.nuc_len as usize;
+                    if len > 0 && off + len <= old_wkb.len() {
+                        copy.nuc_off = wkb.len() as u32;
+                        wkb.extend_from_slice(&old_wkb[off..off + len]);
+                    }
+                }
+                _ => {}
+            }
+
+            // Remap measurements
+            if o.meas_schema_idx >= 0 && o.meas_len > 0 {
+                let off = o.meas_off as usize;
+                let len = o.meas_len as usize;
+                if off + len <= old_meas.len() {
+                    copy.meas_off = meas.len() as u32;
+                    meas.extend_from_slice(&old_meas[off..off + len]);
+                }
+            }
+
+            objects.push(copy);
+        }
+    }
+
+    let mut new_meta = old_meta;
+    new_meta.classes = classes;
+    new_meta.names = names;
+    let meta_bytes = serde_json::to_vec(&new_meta).unwrap_or_else(|_| b"{}".to_vec());
+    (meta_bytes, objects, verts, wkb, meas)
+}

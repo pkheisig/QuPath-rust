@@ -1,0 +1,686 @@
+/* QuPath main window, matched to QuPath 0.7 (JavaFX Modena) pixel measurements:
+   menu bar 24 px, toolbar 36 px, 32 x 27 graphic buttons, 4 px spacing. */
+
+@font-face {
+  font-family: 'QuPathIcoMoon';
+  src: url('./assets/icomoon.ttf') format('truetype');
+  font-display: block;
+}
+
+@font-face {
+  font-family: 'QuPathFontAwesome';
+  src: url('./assets/fontawesome-webfont.ttf') format('truetype');
+  font-display: block;
+}
+
+:root {
+  --qp-font: 'Segoe UI', system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
+  --qp-fs: 12px;
+  --qp-text: #333333;
+  --qp-border: #b5b5b5;
+  --qp-box-border: #c8c8c8;
+  --qp-focus: #039ed3;
+  --qp-accent: #0096c9;
+  --fs: var(--qp-fs);
+  --fs-sm: var(--qp-fs);
+  --font: var(--qp-font);
+}
+
+html.is-mac {
+  --qp-font: -apple-system, BlinkMacSystemFont, 'Helvetica Neue', sans-serif;
+  --qp-fs: 13px;
+}
+
+body {
+  font-family: var(--qp-font);
+  font-size: var(--qp-fs);
+  color: var(--qp-text);
+  background: #f4f4f4;
+  -webkit-font-smoothing: auto;
+}
+
+/* ------------------------------------------------------------------ menu bar */
+
+.qp-menubar {
+  flex: none;
+  display: flex;
+  height: 25px;
+  padding: 0 8px;
+  background: linear-gradient(to bottom, #fdfdfd 0%, #f0f0f0 45%, #e7e7e7 100%);
+  border-bottom: 1px solid var(--qp-border);
+  position: relative;
+  z-index: 50;
+}
+
+.qp-menu-wrap {
+  position: relative;
+}
+
+.qp-menu {
+  height: 24px;
+  padding: 0 8px;
+  border: 0;
+  background: transparent;
+  color: var(--qp-text);
+  font-size: var(--qp-fs);
+  line-height: 24px;
+  cursor: default;
+}
+
+.qp-menu.is-showing,
+.qp-menu:focus-visible {
+  outline: none;
+  background: var(--qp-accent);
+  color: #fff;
+}
+
+/* ------------------------------------------------------------------ popup menus */
+
+.qp-popup {
+  position: absolute;
+  top: 100%;
+  left: 0;
+  z-index: 400;
+  min-width: 180px;
+  padding: 3px 0;
+  background: #ffffff;
+  border: 1px solid #a5a5a5;
+  box-shadow: 1px 2px 6px rgba(0, 0, 0, 0.25);
+}
+
+.qp-popup-item {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  height: 22px;
+  padding: 0 16px 0 0;
+  border: 0;
+  background: transparent;
+  color: var(--qp-text);
+  font-size: var(--qp-fs);
+  text-align: left;
+  white-space: nowrap;
+  cursor: default;
+}
+
+.qp-check {
+  flex: none;
+  width: 22px;
+  text-align: center;
+  font-size: 11px;
+}
+
+.qp-popup-item:hover:not(:disabled),
+.qp-popup-item:focus-visible {
+  outline: none;
+  background: var(--qp-accent);
+  color: #fff;
+}
+
+.qp-popup-item:disabled {
+  opacity: 0.4;
+}
+
+.qp-popup-sep {
+  height: 1px;
+  margin: 3px 0;
+  background: #d9d9d9;
+}
+
+/* ------------------------------------------------------------------ toolbar */
+
+.qp-toolbar {
+  flex: none;
+  display: flex;
+  align-items: flex-start;
+  gap: 4px;
+  height: 37px;
+  padding: 5px 6px 0;
+  background: linear-gradient(to bottom, #fafafa 0%, #e7e7e7 100%);
+  border-bottom: 1px solid var(--qp-border);
+  position: relative;
+  z-index: 40;
+}
+
+.qp-tb-btn {
+  position: relative;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 25px;
+  height: 27px;
+  padding: 0 7px;
+  border: 1px solid var(--qp-border);
+  border-radius: 3px;
+  background: linear-gradient(to bottom, #eeeeee 0%, #d9d9d9 100%);
+  box-shadow:
+    inset 0 1px 0 #fcfcfc,
+    inset 0 -1px 0 #e1e1e1,
+    0 1px 0 rgba(255, 255, 255, 0.7);
+  color: var(--qp-text);
+  cursor: default;
+}
+
+.qp-tb-btn:hover {
+  background: linear-gradient(to bottom, #f6f6f6 0%, #e3e3e3 100%);
+}
+
+.qp-tb-btn.is-selected,
+.qp-tb-btn:active,
+.qp-tb-btn.is-showing {
+  border-color: #929292 #a3a3a3 #b4b4b4;
+  background: linear-gradient(to bottom, #bababa 0px, #c7c7c7 4px, #cfcfcf 9px, #d2d2d2 13px, #d2d2d2 100%);
+  box-shadow: 0 1px 0 rgba(255, 255, 255, 0.7);
+}
+
+.qp-tb-btn:focus-visible,
+.qp-btn:focus-visible,
+.qp-mag:focus-visible,
+.qp-textfield:focus {
+  outline: none;
+  border-color: var(--qp-focus);
+  box-shadow:
+    0 0 0 1px var(--qp-focus),
+    0 0 0 2px rgba(3, 158, 211, 0.25);
+}
+
+.qp-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 16px;
+  opacity: 0.8; /* main.css: .tool-bar .qupath-icon * { -fx-opacity: 0.8 } */
+}
+
+.qp-glyph {
+  display: inline-block;
+  font-size: 16px;
+  line-height: 16px;
+  font-style: normal;
+  font-weight: normal;
+  -webkit-font-smoothing: antialiased;
+}
+
+.qp-ico {
+  font-family: 'QuPathIcoMoon';
+}
+
+.qp-fa {
+  font-family: 'QuPathFontAwesome';
+}
+
+.qp-svg {
+  display: block;
+  overflow: visible;
+}
+
+.qp-svg-text {
+  font-family: var(--qp-font);
+  font-size: 12px;
+}
+
+.qp-stack {
+  position: relative;
+  display: inline-grid;
+}
+
+.qp-stack > * {
+  grid-area: 1 / 1;
+}
+
+.qp-text-icon {
+  font-family: var(--qp-font);
+  font-size: var(--qp-fs);
+  line-height: 16px;
+  min-width: 9px;
+  text-align: center;
+}
+
+/* ExtendedPathTool decoration: small triangle in the bottom-right corner */
+.qp-extended {
+  position: absolute;
+  right: 1px;
+  bottom: 2px;
+  width: 0;
+  height: 0;
+  border-top: 3px solid transparent;
+  border-bottom: 3px solid transparent;
+  border-left: 4px solid var(--qp-text);
+  opacity: 0.5;
+}
+
+/* Context-help badge (ActionTools.installInfoMessage, warn style) */
+.qp-badge {
+  position: absolute;
+  top: -3px;
+  right: -4px;
+  width: 11px;
+  height: 11px;
+  border-radius: 50%;
+  background: darkorange;
+  box-shadow: 0 0 1px rgba(0, 0, 0, 0.5);
+}
+
+.qp-sep {
+  flex: none;
+  width: 3px;
+  height: 27px;
+  margin-right: 3px;
+  border-left: 1px solid #fbfbfb;
+  border-right: 1px solid #fbfbfb;
+  background: #cfcfcf;
+}
+
+.qp-spacer {
+  flex: 1;
+}
+
+.qp-mag {
+  flex: none;
+  width: 60px;
+  height: 27px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--qp-text);
+  font-size: var(--qp-fs);
+  text-align: left;
+  cursor: default;
+}
+
+.qp-menubtn-wrap {
+  position: relative;
+  flex: none;
+}
+
+.qp-menubtn {
+  gap: 9px;
+}
+
+.qp-arrow {
+  width: 0;
+  height: 0;
+  border-left: 4px solid transparent;
+  border-right: 4px solid transparent;
+  border-top: 4.5px solid var(--qp-text);
+  opacity: 0.85;
+}
+
+.qp-menubtn-wrap > .qp-popup {
+  top: calc(100% + 1px);
+}
+
+/* Modena slider (opacity) */
+.qp-slider {
+  flex: none;
+  -webkit-appearance: none;
+  appearance: none;
+  width: 140px;
+  height: 27px;
+  margin: 0;
+  background: transparent;
+}
+
+.qp-slider::-webkit-slider-runnable-track {
+  height: 6px;
+  border-radius: 3px;
+  border: 1px solid;
+  border-color: #bcbcbc #c4c4c4 #cdcdcd;
+  background: linear-gradient(to bottom, #f1f1f1 0%, #fdfdfd 30%, #f4f4f4 60%, #e7e7e7 100%);
+}
+
+.qp-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  width: 14px;
+  height: 14px;
+  margin-top: -5px;
+  border-radius: 50%;
+  border: 1px solid;
+  border-color: #ababab #a3a3a3 #979797;
+  background: linear-gradient(to bottom, #f4f4f4 0%, #dbdbdb 100%);
+  box-shadow: inset 0 1px 0 #fafafa;
+}
+
+.qp-slider::-moz-range-track {
+  height: 4px;
+  border-radius: 3px;
+  border: 1px solid #c4c4c4;
+  background: #f6f6f6;
+}
+
+.qp-slider::-moz-range-thumb {
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  border: 1px solid #a3a3a3;
+  background: linear-gradient(to bottom, #f4f4f4, #dbdbdb);
+}
+
+/* ------------------------------------------------------------------ analysis pane (TabPane) */
+
+.workspace {
+  border-top: 1px solid var(--qp-box-border);
+}
+
+.fx-tabpane {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  background: #f4f4f4;
+  border-left: 1px solid var(--qp-box-border);
+  border-bottom: 1px solid var(--qp-box-border);
+}
+
+.fx-tab-header {
+  flex: none;
+  display: flex;
+  align-items: flex-end;
+  gap: 2px;
+  height: 30px;
+  padding: 0 4px;
+  background: linear-gradient(to bottom, #cfcfcf 0px, #dcdcdc 6px, #dddddd 100%);
+  border-bottom: 1px solid var(--qp-border);
+  border-left: 1px solid #cfcfcf;
+}
+
+.fx-tab {
+  position: relative;
+  height: 24px;
+  margin-bottom: -1px;
+  padding: 0 5px;
+  border: 1px solid var(--qp-border);
+  border-radius: 3px 3px 0 0;
+  background: linear-gradient(to bottom, #eeeeee 0%, #d9d9d9 100%);
+  box-shadow: inset 0 1px 0 #fcfcfc;
+  color: var(--qp-text);
+  font-size: var(--qp-fs);
+  line-height: 21px;
+  cursor: default;
+}
+
+.fx-tab:hover {
+  background: linear-gradient(to bottom, #f6f6f6 0%, #e3e3e3 100%);
+}
+
+.fx-tab.is-selected {
+  border-bottom-color: #f4f4f4;
+  background: #f4f4f4;
+  box-shadow: none;
+}
+
+.fx-tab:focus-visible {
+  outline: none;
+  border-color: #1ca1cf #1ca1cf #f4f4f4;
+  box-shadow: inset 0 0 0 1px #dbebf0;
+}
+
+.fx-tab-content {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: #f4f4f4;
+  border-left: 1px solid #cfcfcf;
+}
+
+.fx-divider:focus-visible {
+  outline: none;
+  background: rgba(3, 158, 211, 0.2);
+}
+
+.fx-divider {
+  flex: none;
+  width: 8px;
+  border-left: 1px solid var(--qp-box-border);
+  border-right: 1px solid var(--qp-box-border);
+  background: linear-gradient(to right, #f8f8f8, #e3e3e3);
+  cursor: col-resize;
+}
+
+/* ------------------------------------------------------------------ Project tab */
+
+.qp-project {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  padding-top: 5px;
+}
+
+.qp-project-buttons {
+  flex: none;
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: 1fr;
+  gap: 1px;
+  padding: 0 4px 5px;
+}
+
+.qp-btn {
+  height: 25px;
+  min-width: 0;
+  padding: 0 8px;
+  border: 1px solid var(--qp-border);
+  border-radius: 3px;
+  background: linear-gradient(to bottom, #eeeeee 0%, #d9d9d9 100%);
+  box-shadow:
+    inset 0 1px 0 #fcfcfc,
+    inset 0 -1px 0 #e2e2e2;
+  color: var(--qp-text);
+  font-size: var(--qp-fs);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: default;
+}
+
+.qp-btn:hover:not(:disabled) {
+  background: linear-gradient(to bottom, #f6f6f6 0%, #e3e3e3 100%);
+}
+
+.qp-btn:active:not(:disabled),
+.qp-btn.is-selected {
+  border-color: #929292 #a3a3a3 #b4b4b4;
+  background: linear-gradient(to bottom, #bababa 0px, #cfcfcf 9px, #d2d2d2 100%);
+  box-shadow: none;
+}
+
+/* Disabled controls keep QuPath's look: Modena dims them to 40% only when an action is unavailable. */
+.qp-project-buttons .qp-btn:disabled {
+  opacity: 1;
+}
+
+.qp-titled {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.qp-titled-title {
+  flex: none;
+  height: 25px;
+  padding: 0 8px;
+  border-top: 1px solid var(--qp-box-border);
+  border-bottom: 1px solid #bababa;
+  background: linear-gradient(to bottom, #eeeeee 0%, #d9d9d9 92%, #e2e2e2 100%);
+  box-shadow: inset 0 1px 0 #fcfcfc;
+  color: var(--qp-text);
+  font-size: var(--qp-fs);
+  line-height: 23px;
+}
+
+.qp-tree {
+  flex: 1;
+  min-height: 0;
+  position: relative;
+  overflow: auto;
+  background: #ffffff;
+  border: 1px solid var(--qp-box-border);
+  border-right: 0;
+}
+
+.qp-fill {
+  margin: 0;
+}
+
+.qp-tree-cell {
+  position: absolute;
+  left: 0;
+  right: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 6px;
+  border: 0;
+  background: #ffffff;
+  color: var(--qp-text);
+  font-family: Arial, Helvetica, sans-serif; /* main.css: .project-browser .tree-cell */
+  font-size: var(--qp-fs);
+  text-align: left;
+  cursor: default;
+}
+
+.qp-tree-cell.is-selected {
+  background: var(--qp-accent);
+  color: #ffffff;
+  font-weight: bold; /* .tree-cell.current-image */
+}
+
+.qp-tree-cell:focus-visible {
+  outline: 1px solid var(--qp-focus);
+  outline-offset: -1px;
+}
+
+.qp-tree-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.qp-tree-cell .fx-thumb {
+  box-shadow: 1px 1px 4px rgba(0, 0, 0, 0.5);
+}
+
+.qp-tree-row {
+  display: block;
+  width: 100%;
+  height: 24px;
+  padding: 0 6px;
+  border: 0;
+  background: transparent;
+  color: var(--qp-text);
+  font-size: var(--qp-fs);
+  line-height: 24px;
+  text-align: left;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: default;
+}
+
+.qp-tree-row.qp-indent {
+  padding-left: 24px;
+}
+
+.qp-tree-row.is-selected {
+  background: var(--qp-accent);
+  color: #fff;
+}
+
+.qp-search {
+  flex: none;
+  display: flex;
+  height: 24px;
+}
+
+.qp-textfield {
+  flex: 1;
+  min-width: 0;
+  height: 24px;
+  padding: 0 7px;
+  border: 1px solid #bababa;
+  border-radius: 0 0 0 3px;
+  background: #ffffff;
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.08);
+  color: var(--qp-text);
+  font-size: var(--qp-fs);
+  user-select: text;
+}
+
+.qp-textfield::placeholder {
+  color: #b2b2b2;
+}
+
+.qp-regex {
+  flex: none;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border-radius: 0 0 3px 0;
+  font-size: 11px;
+  font-weight: bold;
+}
+
+/* ------------------------------------------------------------------ viewer */
+
+.viewer {
+  background: #000000;
+}
+
+.viewer-placeholder {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  color: #b2b2b2;
+  font-size: var(--qp-fs);
+  pointer-events: none;
+}
+
+/* ------------------------------------------------------------------ Windows title bar for floating stages */
+
+html:not(.is-mac) .fx-titlebar {
+  justify-content: flex-start;
+  height: 30px;
+  padding-left: 12px;
+  background: #f0f3f9;
+  border-bottom: 0;
+}
+
+html:not(.is-mac) .fx-window {
+  border-radius: 0;
+  border: 1px solid #8a9bb0;
+  box-shadow: 0 6px 24px rgba(0, 0, 0, 0.28);
+}
+
+.win-title {
+  flex: 1;
+  min-width: 0;
+  color: #000;
+  font-size: var(--qp-fs);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.win-caption {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 46px;
+  height: 30px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: #000;
+}
+
+.win-close:hover {
+  background: #c42b1c;
+  color: #fff;
+}

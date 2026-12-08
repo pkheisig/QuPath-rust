@@ -63,6 +63,357 @@ pub const PIXEL_UINT32: u32 = 4;
 pub const PIXEL_INT32: u32 = 5;
 pub const PIXEL_FLOAT32: u32 = 6;
 pub const PIXEL_FLOAT64: u32 = 7;
+/// Internal half-float (IEEE-754 binary16 `u16`) storage code used in `TILE_RAM` / `cache/tiles/`
+/// to cut `FLOAT32` tile memory and memory bandwidth by 2.0× with zero visual loss.
+pub const PIXEL_FLOAT16: u32 = 9;
+
+#[inline(always)]
+pub(crate) fn f32_to_f16_bits(v: f32) -> u16 {
+    let bits = v.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xFF) as i32;
+    let mant = bits & 0x007F_FFFF;
+    if exp == 255 {
+        return sign | 0x7C00 | if mant != 0 { 0x0200 | ((mant >> 13) as u16) } else { 0 };
+    }
+    let unbiased = exp - 127;
+    if unbiased > 15 {
+        return sign | 0x7C00;
+    }
+    if unbiased < -14 {
+        if unbiased < -25 {
+            return sign;
+        }
+        let full_mant = mant | 0x0080_0000;
+        let shift = (-14 - unbiased) as u32 + 13;
+        let half_mant = full_mant >> shift;
+        let rem = full_mant & ((1u32 << shift) - 1);
+        let half_bit = 1u32 << (shift - 1);
+        let rounded = if rem > half_bit || (rem == half_bit && (half_mant & 1) != 0) {
+            half_mant + 1
+        } else {
+            half_mant
+        };
+        return sign | (rounded as u16);
+    }
+    let h_exp = ((unbiased + 15) as u32) << 10;
+    let h_mant = mant >> 13;
+    let rem = mant & 0x1FFF;
+    let rounded = if rem > 0x1000 || (rem == 0x1000 && (h_mant & 1) != 0) {
+        (h_exp | h_mant) + 1
+    } else {
+        h_exp | h_mant
+    };
+    sign | (rounded as u16)
+}
+
+#[inline(always)]
+pub fn f16_bits_to_f32(h: u16) -> f32 {
+    let sign = ((h & 0x8000) as u32) << 16;
+    let exp = ((h >> 10) & 0x1F) as u32;
+    let mant = (h & 0x03FF) as u32;
+    if exp == 0 {
+        if mant == 0 {
+            return f32::from_bits(sign);
+        }
+        let mut m = mant;
+        let mut e: u32 = 127 - 14;
+        while (m & 0x0400) == 0 {
+            m <<= 1;
+            e -= 1;
+        }
+        m &= 0x03FF;
+        return f32::from_bits(sign | (e << 23) | (m << 13));
+    }
+    if exp == 31 {
+        return f32::from_bits(sign | 0x7F80_0000 | (mant << 13));
+    }
+    let f_exp = (exp + (127 - 15)) << 23;
+    f32::from_bits(sign | f_exp | (mant << 13))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn has_avx2_f16c() -> bool {
+    static DETECTED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    let v = DETECTED.load(Ordering::Relaxed);
+    if v != 0 {
+        return v == 2;
+    }
+    let ok = std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("f16c");
+    DETECTED.store(if ok { 2 } else { 1 }, Ordering::Relaxed);
+    ok
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,f16c")]
+unsafe fn pack_f32_to_f16_avx2_f16c(src: &[f32], dst: &mut [u16]) {
+    use std::arch::x86_64::{_mm256_cvtps_ph, _mm256_loadu_ps, _mm_storeu_si128, _MM_FROUND_TO_NEAREST_INT};
+    let n = src.len().min(dst.len());
+    let chunks = n / 8;
+    let sp = src.as_ptr();
+    let dp = dst.as_mut_ptr();
+    for i in 0..chunks {
+        let v = unsafe { _mm256_loadu_ps(sp.add(i * 8)) };
+        let h = _mm256_cvtps_ph::<_MM_FROUND_TO_NEAREST_INT>(v);
+        unsafe { _mm_storeu_si128(dp.add(i * 8) as *mut _, h) };
+    }
+    for i in (chunks * 8)..n {
+        dst[i] = f32_to_f16_bits(src[i]);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,f16c")]
+unsafe fn unpack_f16_to_f32_avx2_f16c(src: &[u16], dst: &mut [f32]) {
+    use std::arch::x86_64::{_mm256_cvtph_ps, _mm256_storeu_ps, _mm_loadu_si128};
+    let n = src.len().min(dst.len());
+    let chunks = n / 8;
+    let sp = src.as_ptr();
+    let dp = dst.as_mut_ptr();
+    for i in 0..chunks {
+        let h = unsafe { _mm_loadu_si128(sp.add(i * 8) as *const _) };
+        let v = _mm256_cvtph_ps(h);
+        unsafe { _mm256_storeu_ps(dp.add(i * 8), v) };
+    }
+    for i in (chunks * 8)..n {
+        dst[i] = f16_bits_to_f32(src[i]);
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn pack_f32_to_f16_neon(src: &[f32], dst: &mut [u16]) {
+    let n = src.len().min(dst.len());
+    let chunks = n / 8;
+    let mut sp = src.as_ptr();
+    let mut dp = dst.as_mut_ptr();
+    for _ in 0..chunks {
+        unsafe {
+            std::arch::asm!(
+                "ld1 {{v0.4s, v1.4s}}, [{sp}], #32",
+                "fcvtn v2.4h, v0.4s",
+                "fcvtn2 v2.8h, v1.4s",
+                "st1 {{v2.8h}}, [{dp}], #16",
+                sp = inout(reg) sp,
+                dp = inout(reg) dp,
+                out("v0") _,
+                out("v1") _,
+                out("v2") _,
+                options(nostack),
+            );
+        }
+    }
+    for i in (chunks * 8)..n {
+        dst[i] = f32_to_f16_bits(src[i]);
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn unpack_f16_to_f32_neon(src: &[u16], dst: &mut [f32]) {
+    let n = src.len().min(dst.len());
+    let chunks = n / 8;
+    let mut sp = src.as_ptr();
+    let mut dp = dst.as_mut_ptr();
+    for _ in 0..chunks {
+        unsafe {
+            std::arch::asm!(
+                "ld1 {{v0.8h}}, [{sp}], #16",
+                "fcvtl v1.4s, v0.4h",
+                "fcvtl2 v2.4s, v0.8h",
+                "st1 {{v1.4s, v2.4s}}, [{dp}], #32",
+                sp = inout(reg) sp,
+                dp = inout(reg) dp,
+                out("v0") _,
+                out("v1") _,
+                out("v2") _,
+                options(nostack),
+            );
+        }
+    }
+    for i in (chunks * 8)..n {
+        dst[i] = f16_bits_to_f32(src[i]);
+    }
+}
+
+pub(crate) fn pack_f32_to_f16_slice(src: &[f32], dst: &mut [u16]) {
+    #[cfg(target_arch = "x86_64")]
+    if has_avx2_f16c() {
+        unsafe { pack_f32_to_f16_avx2_f16c(src, dst) };
+        return;
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        unsafe { pack_f32_to_f16_neon(src, dst) };
+        return;
+    }
+    #[allow(unreachable_code)]
+    {
+        let n = src.len().min(dst.len());
+        for i in 0..n {
+            dst[i] = f32_to_f16_bits(src[i]);
+        }
+    }
+}
+
+pub(crate) fn unpack_f16_to_f32_slice(src: &[u16], dst: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    if has_avx2_f16c() {
+        unsafe { unpack_f16_to_f32_avx2_f16c(src, dst) };
+        return;
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        unsafe { unpack_f16_to_f32_neon(src, dst) };
+        return;
+    }
+    #[allow(unreachable_code)]
+    {
+        let n = src.len().min(dst.len());
+        for i in 0..n {
+            dst[i] = f16_bits_to_f32(src[i]);
+        }
+    }
+}
+
+/// Pack a native-endian `FLOAT32` plane into IEEE-754 `FLOAT16` (`2 B/px`) when every sample is
+/// finite and within `[-60000, +60000]` (and not all ultra-tiny `< 0.01`). Cuts tile RAM by 2.0×.
+fn try_pack_f32_plane_to_f16(src_bytes: &[u8]) -> Option<Vec<u8>> {
+    let fp = bytemuck::try_cast_slice::<u8, f32>(src_bytes).ok()?;
+    let mut max_abs = 0.0f32;
+    let mut non_finite = false;
+    for &v in fp {
+        let a = v.abs();
+        if !a.is_finite() {
+            non_finite = true;
+            break;
+        }
+        if a > max_abs {
+            max_abs = a;
+        }
+    }
+    if non_finite || max_abs > 60_000.0 || (max_abs > 0.0 && max_abs < 2e-4) {
+        return None;
+    }
+    let mut out = vec![0u8; fp.len() * 2];
+    let dst_u16 = bytemuck::cast_slice_mut::<u8, u16>(&mut out);
+    pack_f32_to_f16_slice(fp, dst_u16);
+    Some(out)
+}
+
+fn unpack_f16_plane_to_f32(src_bytes: &[u8]) -> Vec<u8> {
+    let n = src_bytes.len() / 2;
+    let mut out = vec![0u8; n * 4];
+    let dst_f32 = bytemuck::cast_slice_mut::<u8, f32>(&mut out);
+    if let Ok(hp) = bytemuck::try_cast_slice::<u8, u16>(src_bytes) {
+        unpack_f16_to_f32_slice(hp, dst_f32);
+    } else {
+        for i in 0..n {
+            let h = u16::from_ne_bytes([src_bytes[i * 2], src_bytes[i * 2 + 1]]);
+            dst_f32[i] = f16_bits_to_f32(h);
+        }
+    }
+    out
+}
+
+/// If `ptype == PIXEL_FLOAT32` and every plane in `pairs` fits cleanly in IEEE-754 `FLOAT16`,
+/// pack all planes to `PIXEL_FLOAT16` (2× RAM savings); otherwise return the original `pairs`.
+fn pack_tile_channels_for_ram(
+    ptype: u32,
+    pairs: Vec<(u32, Arc<Vec<u8>>)>,
+) -> (u32, Vec<(u32, Arc<Vec<u8>>)>) {
+    if ptype != PIXEL_FLOAT32 || pairs.is_empty() {
+        return (ptype, pairs);
+    }
+    let mut packed: Vec<(u32, Arc<Vec<u8>>)> = Vec::with_capacity(pairs.len());
+    for (c, plane) in &pairs {
+        if let Some(p16) = try_pack_f32_plane_to_f16(plane) {
+            packed.push((*c, Arc::new(p16)));
+        } else {
+            return (PIXEL_FLOAT32, pairs);
+        }
+    }
+    (PIXEL_FLOAT16, packed)
+}
+
+/// Reconcile per-channel `(ch, pt, plane)` entries produced in parallel into one uniform
+/// `(pixel_type_code, Vec<(u32, Arc<Vec<u8>>)>)` ready for `merge_tile_ram`.
+fn unify_decoded_tile_channels(
+    default_pt: u32,
+    items: Vec<(u32, u32, Arc<Vec<u8>>)>,
+) -> (u32, Vec<(u32, Arc<Vec<u8>>)>) {
+    if items.is_empty() {
+        return (default_pt, Vec::new());
+    }
+    let all_f16 = items.iter().all(|(_, pt, _)| *pt == PIXEL_FLOAT16);
+    if all_f16 {
+        return (
+            PIXEL_FLOAT16,
+            items.into_iter().map(|(c, _, p)| (c, p)).collect(),
+        );
+    }
+    let any_f16 = items.iter().any(|(_, pt, _)| *pt == PIXEL_FLOAT16);
+    if any_f16 {
+        return (
+            PIXEL_FLOAT32,
+            items
+                .into_iter()
+                .map(|(c, pt, p)| {
+                    if pt == PIXEL_FLOAT16 {
+                        (c, Arc::new(unpack_f16_plane_to_f32(&p)))
+                    } else {
+                        (c, p)
+                    }
+                })
+                .collect(),
+        );
+    }
+    let pt0 = items[0].1;
+    (pt0, items.into_iter().map(|(c, _, p)| (c, p)).collect())
+}
+
+/// Decode a single direct-tiled plane via `DECODE_TLS` (zero `1 MiB` `F32` heap alloc!) and pack
+/// `FLOAT32 -> FLOAT16` in parallel while hot in L2 cache.
+fn crop_and_pack_direct_plane(
+    raw_tile: &[u8],
+    tw: u32,
+    th: u32,
+    target_w: u32,
+    target_h: u32,
+    bps: usize,
+    ptype: u32,
+) -> (u32, Arc<Vec<u8>>) {
+    if target_w == tw && target_h == th {
+        if ptype == PIXEL_FLOAT32 {
+            if let Some(p16) = try_pack_f32_plane_to_f16(raw_tile) {
+                return (PIXEL_FLOAT16, Arc::new(p16));
+            }
+        }
+        return (ptype, Arc::new(raw_tile.to_vec()));
+    }
+    let src_stride = (tw as usize) * bps;
+    let dst_stride = (target_w as usize) * bps;
+    let mut cropped = vec![0u8; dst_stride * (target_h as usize)];
+    for ry in 0..(target_h as usize) {
+        let s0 = ry * src_stride;
+        let d0 = ry * dst_stride;
+        cropped[d0..d0 + dst_stride].copy_from_slice(&raw_tile[s0..s0 + dst_stride]);
+    }
+    if ptype == PIXEL_FLOAT32 {
+        if let Some(p16) = try_pack_f32_plane_to_f16(&cropped) {
+            return (PIXEL_FLOAT16, Arc::new(p16));
+        }
+    }
+    (ptype, Arc::new(cropped))
+}
+
+#[inline(always)]
+fn tile_plane_bps(pixel_type_code: u32, meta_bps: u32) -> u32 {
+    if pixel_type_code == PIXEL_FLOAT16 {
+        2
+    } else {
+        meta_bps
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Endian {
@@ -2122,6 +2473,383 @@ impl TiffHandle {
         Ok(dst)
     }
 
+    /// Pure RAM-only composite of `(x, y, w, h)` at pyramid `level` into `(dst_w, dst_h)` ARGB pixels.
+    /// Returns `Ok(true)` on 100% cache hit, `Ok(false)` immediately if ANY tile/channel is missing
+    /// (zero disk/SMB I/O, zero decompression).
+    #[allow(clippy::too_many_arguments)]
+    pub fn composite_tile_region_cached(
+        &self,
+        handle_id: u64,
+        level: usize,
+        x: u32,
+        y: u32,
+        w: u32,
+        h: u32,
+        z: u32,
+        t: u32,
+        ch_indices: &[u32],
+        mins: &[f32],
+        maxs: &[f32],
+        colors: &[u32],
+        invert: bool,
+        gamma: f32,
+        dst_w: u32,
+        dst_h: u32,
+        out: &mut [u32],
+    ) -> Result<bool, String> {
+        match self.composite_tile_region_inner(
+            handle_id,
+            level,
+            x,
+            y,
+            w,
+            h,
+            z,
+            t,
+            ch_indices,
+            mins,
+            maxs,
+            colors,
+            invert,
+            gamma,
+            dst_w,
+            dst_h,
+            out,
+            true,
+        ) {
+            Ok(()) => Ok(true),
+            Err(CompositeTileError::CacheMiss) => Ok(false),
+            Err(CompositeTileError::Error(msg)) => Err(msg),
+        }
+    }
+
+    /// Background pre-warmer: coalesces and decodes missing `(tile, ch)` planes in
+    /// `[tx0..=tx1, ty0..=ty1]` at pyramid `level` straight into `TILE_RAM` + local NVMe
+    /// `cache/tiles/` via `bg_io_pool()` + global Rayon. Yields immediately if foreground is busy.
+    /// Returns the number of newly loaded `(tile, channel)` planes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn warm_tiles_region(
+        &self,
+        handle_id: u64,
+        level: usize,
+        tx0: u32,
+        ty0: u32,
+        tx1: u32,
+        ty1: u32,
+        z: u32,
+        t: u32,
+        ch_indices: &[u32],
+    ) -> Result<usize, String> {
+        crate::init_rayon_once();
+        if crate::cache::is_foreground_busy() || ch_indices.is_empty() {
+            return Ok(0);
+        }
+        let lvl = self
+            .levels
+            .get(level)
+            .ok_or_else(|| format!("Invalid pyramid level {level}"))?;
+        if level == self.preferred_overview_level() {
+            let _ = self.get_or_load_overview_bg(handle_id, z, t);
+            return Ok(0);
+        }
+        let tw = lvl.meta.tile_width.max(1);
+        let th = lvl.meta.tile_height.max(1);
+        let tiles_x = lvl.meta.width.div_ceil(tw);
+        let tiles_y = lvl.meta.height.div_ceil(th);
+        if tiles_x == 0 || tiles_y == 0 {
+            return Ok(0);
+        }
+        let tx0 = tx0.min(tiles_x - 1);
+        let ty0 = ty0.min(tiles_y - 1);
+        let tx1 = tx1.min(tiles_x - 1);
+        let ty1 = ty1.min(tiles_y - 1);
+        if tx0 > tx1 || ty0 > ty1 {
+            return Ok(0);
+        }
+
+        let mut unique_ch: Vec<u32> = Vec::with_capacity(ch_indices.len());
+        for &c in ch_indices {
+            if c < self.meta.size_c && !unique_ch.contains(&c) {
+                unique_ch.push(c);
+            }
+        }
+        if unique_ch.is_empty() {
+            return Ok(0);
+        }
+
+        // Single-lock probe of TILE_RAM across the rectangle
+        let mut missing_specs: Vec<(u32, u32, u32, u32, Vec<u32>)> = Vec::new();
+        {
+            let guard = tile_ram().lock();
+            for ty in ty0..=ty1 {
+                let tile_y0 = ty * th;
+                let expected_h = lvl.meta.height.saturating_sub(tile_y0).min(th);
+                for tx in tx0..=tx1 {
+                    let tile_x0 = tx * tw;
+                    let expected_w = lvl.meta.width.saturating_sub(tile_x0).min(tw);
+                    let key = TileCacheKey {
+                        handle_id,
+                        level: level as u32,
+                        tx,
+                        ty,
+                        z,
+                        t,
+                    };
+                    let mut missing = Vec::new();
+                    if let Some((_, arc)) = guard.map.get(&key) {
+                        if arc.width >= expected_w && arc.height >= expected_h {
+                            for &c in &unique_ch {
+                                if arc.channels.get(c as usize).and_then(|o| o.as_ref()).is_none() {
+                                    missing.push(c);
+                                }
+                            }
+                        } else {
+                            missing.extend_from_slice(&unique_ch);
+                        }
+                    } else {
+                        missing.extend_from_slice(&unique_ch);
+                    }
+                    if !missing.is_empty() {
+                        missing_specs.push((tx, ty, expected_w, expected_h, missing));
+                    }
+                }
+            }
+        }
+        if missing_specs.is_empty() || crate::cache::is_foreground_busy() {
+            return Ok(0);
+        }
+
+        let bps = self.meta.bytes_per_sample as usize;
+        let ptype = self.meta.pixel_type_code;
+        let size_c = self.meta.size_c;
+        let file_id = self.file_identity_hash();
+        let mut loaded_planes = 0usize;
+
+        // Phase 1: Parallel NVMe cache/tiles/ probe before touching SMB
+        let disk_results: Vec<(u32, u32, u32, u32, u32, Vec<(u32, Arc<Vec<u8>>)>, Vec<u32>)> =
+            missing_specs
+                .into_par_iter()
+                .map(|(tx, ty, ew, eh, missing)| {
+                    if crate::cache::is_foreground_busy() {
+                        return (tx, ty, ew, eh, ptype, Vec::new(), Vec::new());
+                    }
+                    let mut got = Vec::new();
+                    let mut rem = Vec::new();
+                    if let Some(dp) =
+                        crate::cache::tile_cache_path(&file_id, level as u32, tx, ty, z, t)
+                    {
+                        if let Some(mut dt) = crate::cache::load_tile_disk(&dp, &missing) {
+                            let compat = dt.pixel_type_code == ptype
+                                || (ptype == PIXEL_FLOAT32 && dt.pixel_type_code == PIXEL_FLOAT16);
+                            if dt.width == ew && dt.height == eh && compat {
+                                for &c in &missing {
+                                    if let Some(p) = dt.channels.remove(&c) {
+                                        got.push((c, Arc::new(p)));
+                                    } else {
+                                        rem.push(c);
+                                    }
+                                }
+                                let (store_pt, store_got) = if dt.pixel_type_code == PIXEL_FLOAT32 {
+                                    pack_tile_channels_for_ram(PIXEL_FLOAT32, got)
+                                } else {
+                                    (dt.pixel_type_code, got)
+                                };
+                                return (tx, ty, ew, eh, store_pt, store_got, rem);
+                            }
+                        }
+                    }
+                    (tx, ty, ew, eh, ptype, got, missing)
+                })
+                .collect();
+
+        let mut smb_specs: Vec<(u32, u32, u32, u32, Vec<u32>)> = Vec::new();
+        for (tx, ty, ew, eh, store_pt, got, rem) in disk_results {
+            if !got.is_empty() {
+                loaded_planes += got.len();
+                let key = TileCacheKey {
+                    handle_id,
+                    level: level as u32,
+                    tx,
+                    ty,
+                    z,
+                    t,
+                };
+                merge_tile_ram(key, ew, eh, store_pt, size_c, got);
+            }
+            if !rem.is_empty() {
+                smb_specs.push((tx, ty, ew, eh, rem));
+            }
+        }
+
+        if smb_specs.is_empty() || crate::cache::is_foreground_busy() {
+            return Ok(loaded_planes);
+        }
+
+        // Phase 2: Coalesced background SMB read on bg_io_pool() + parallel Rayon decode
+        let use_direct_tiled = lvl.channels_per_ifd == 1
+            && lvl
+                .planes
+                .get(self.plane_index(z, unique_ch[0], t))
+                .is_some_and(|ifd| ifd.is_tiled && ifd.tile_width == tw && ifd.tile_height == th);
+
+        if use_direct_tiled {
+            struct BgBlock {
+                spec_idx: usize,
+                ch: u32,
+                plane_idx: usize,
+                block_idx: usize,
+                off: u64,
+                count: u64,
+            }
+            let mut per_spec: Vec<Vec<(u32, u32, Arc<Vec<u8>>)>> =
+                (0..smb_specs.len()).map(|_| Vec::new()).collect();
+            let mut io_reqs: Vec<BgBlock> = Vec::new();
+            for (si, &(tx, ty, ew, eh, ref missing)) in smb_specs.iter().enumerate() {
+                let target_pt = if ptype == PIXEL_FLOAT32 { PIXEL_FLOAT16 } else { ptype };
+                let target_bps = tile_plane_bps(target_pt, self.meta.bytes_per_sample) as usize;
+                let target_bytes = (ew as usize) * (eh as usize) * target_bps;
+                for &c in missing {
+                    let p_idx = self.plane_index(z, c, t);
+                    let Some(ifd) = lvl.planes.get(p_idx) else {
+                        continue;
+                    };
+                    let b_idx = (ty * ifd.width.div_ceil(tw) + tx) as usize;
+                    let (off, count) =
+                        if b_idx < ifd.offsets.len() && b_idx < ifd.byte_counts.len() {
+                            (ifd.offsets[b_idx], ifd.byte_counts[b_idx])
+                        } else {
+                            (0, 0)
+                        };
+                    if off == 0 || count == 0 {
+                        per_spec[si].push((c, target_pt, Arc::new(vec![0u8; target_bytes])));
+                        continue;
+                    }
+                    if off.saturating_add(count) <= self.file_len {
+                        io_reqs.push(BgBlock {
+                            spec_idx: si,
+                            ch: c,
+                            plane_idx: p_idx,
+                            block_idx: b_idx,
+                            off,
+                            count,
+                        });
+                    }
+                }
+            }
+            if !io_reqs.is_empty() && !crate::cache::is_foreground_busy() {
+                io_reqs.sort_by_key(|r| r.off);
+                let mut chunks: Vec<CoalescedChunk> = Vec::with_capacity(io_reqs.len().min(32));
+                for (i, r) in io_reqs.iter().enumerate() {
+                    let r_end = r.off.saturating_add(r.count);
+                    if let Some(last) = chunks.last_mut() {
+                        let merged_end = last.end_off.max(r_end);
+                        if r.off <= last.end_off.saturating_add(COALESCE_MAX_GAP)
+                            && merged_end.saturating_sub(last.start_off) <= COALESCE_MAX_CHUNK
+                        {
+                            last.end_off = merged_end;
+                            last.block_range.end = i + 1;
+                            continue;
+                        }
+                    }
+                    chunks.push(CoalescedChunk {
+                        start_off: r.off,
+                        end_off: r_end,
+                        block_range: i..i + 1,
+                    });
+                }
+                let chunk_bufs = self.read_coalesced_chunks(&chunks, true)?;
+                let mut tasks: Vec<(usize, usize)> = Vec::with_capacity(io_reqs.len());
+                for (ci, chunk) in chunks.iter().enumerate() {
+                    for ri in chunk.block_range.clone() {
+                        tasks.push((ci, ri));
+                    }
+                }
+                let decoded: Vec<(usize, u32, u32, Arc<Vec<u8>>)> = tasks
+                    .par_iter()
+                    .map(|&(ci, ri)| -> Result<(usize, u32, u32, Arc<Vec<u8>>), String> {
+                        let chunk = &chunks[ci];
+                        let req = &io_reqs[ri];
+                        let ifd = &lvl.planes[req.plane_idx];
+                        let rel = (req.off - chunk.start_off) as usize;
+                        let comp = &chunk_bufs[ci][rel..rel + req.count as usize];
+                        let (_, _, ew, eh, _) = smb_specs[req.spec_idx];
+                        let mut res: Option<(u32, Arc<Vec<u8>>)> = None;
+                        self.decompress_block_tls_with(
+                            ifd,
+                            req.block_idx,
+                            comp,
+                            tw as usize,
+                            th as usize,
+                            1,
+                            |raw_tile| {
+                                res = Some(crop_and_pack_direct_plane(
+                                    raw_tile, tw, th, ew, eh, bps, ptype,
+                                ));
+                            },
+                        )?;
+                        let (plane_pt, arc) = res.unwrap();
+                        Ok((req.spec_idx, req.ch, plane_pt, arc))
+                    })
+                    .collect::<Result<Vec<_>, String>>()?;
+                for (si, c, plane_pt, arc) in decoded {
+                    per_spec[si].push((c, plane_pt, arc));
+                }
+            }
+            for (si, (tx, ty, ew, eh, _)) in smb_specs.into_iter().enumerate() {
+                let planes = std::mem::take(&mut per_spec[si]);
+                if planes.is_empty() {
+                    continue;
+                }
+                loaded_planes += planes.len();
+                let key = TileCacheKey {
+                    handle_id,
+                    level: level as u32,
+                    tx,
+                    ty,
+                    z,
+                    t,
+                };
+                let (store_pt, store_planes) = unify_decoded_tile_channels(ptype, planes);
+                let merged = merge_tile_ram(key, ew, eh, store_pt, size_c, store_planes);
+                if let Some(dp) =
+                    crate::cache::tile_cache_path(&file_id, level as u32, tx, ty, z, t)
+                {
+                    if merged.width == ew && merged.height == eh {
+                        let to_save: Vec<(u32, Arc<Vec<u8>>)> = merged
+                            .channels
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(ci, opt)| opt.as_ref().map(|a| (ci as u32, Arc::clone(a))))
+                            .collect();
+                        crate::cache::save_tile_disk_async(
+                            dp,
+                            ew,
+                            eh,
+                            merged.pixel_type_code,
+                            tile_plane_bps(merged.pixel_type_code, self.meta.bytes_per_sample),
+                            size_c,
+                            to_save,
+                        );
+                    }
+                }
+            }
+        } else {
+            // Fallback for chunky/stripped TIFFs: warm tiles via read_raw_tile(background=true)
+            for (tx, ty, _, _, _) in smb_specs {
+                if crate::cache::is_foreground_busy() {
+                    break;
+                }
+                if self
+                    .read_raw_tile_arcs(handle_id, level, tx, ty, z, t, &unique_ch, true)
+                    .is_ok()
+                {
+                    loaded_planes += unique_ch.len();
+                }
+            }
+        }
+        Ok(loaded_planes)
+    }
+
     /// Composite a region `(x, y, w, h)` at pyramid `level` into `(dst_w, dst_h)` ARGB pixels
     /// backed by the off-heap decoded tile plane cache (`TILE_RAM`).
     /// Decodes ONLY requested `ch_indices` on cache miss (skipping unused channels completely!).
@@ -2322,12 +3050,73 @@ impl TiffHandle {
             }
         }
 
-        // Decode ONLY missing (tile, channel) pairs via decoupled io_pool -> global Rayon pool
+        // Decode ONLY missing (tile, channel) pairs: check local NVMe cache/tiles/ first,
+        // then coalesce remaining SMB reads via io_pool -> global Rayon pool.
         if !missing_specs.is_empty() {
             debug_assert!(!cache_only);
             let bps = self.meta.bytes_per_sample as usize;
             let ptype = self.meta.pixel_type_code;
             let size_c = self.meta.size_c;
+            let file_id = self.file_identity_hash();
+
+            // Phase 0: Parallel NVMe cache/tiles/ probe before touching SMB
+            let disk_hits: Vec<(usize, u32, u32, u32, u32, u32, Vec<(u32, Arc<Vec<u8>>)>, Vec<u32>)> =
+                missing_specs
+                    .into_par_iter()
+                    .map(|(grid_idx, tx, ty, missing)| {
+                        let ew = lvl.meta.width.saturating_sub(tx * tw).min(tw);
+                        let eh = lvl.meta.height.saturating_sub(ty * th).min(th);
+                        if let Some(dp) =
+                            crate::cache::tile_cache_path(&file_id, level as u32, tx, ty, z, t)
+                        {
+                            if let Some(mut dt) = crate::cache::load_tile_disk(&dp, &missing) {
+                                let compat = dt.pixel_type_code == ptype
+                                    || (ptype == PIXEL_FLOAT32
+                                        && dt.pixel_type_code == PIXEL_FLOAT16);
+                                if dt.width == ew && dt.height == eh && compat {
+                                    let mut got = Vec::new();
+                                    let mut rem = Vec::new();
+                                    for &c in &missing {
+                                        if let Some(p) = dt.channels.remove(&c) {
+                                            got.push((c, Arc::new(p)));
+                                        } else {
+                                            rem.push(c);
+                                        }
+                                    }
+                                    let (store_pt, store_got) =
+                                        if dt.pixel_type_code == PIXEL_FLOAT32 {
+                                            pack_tile_channels_for_ram(PIXEL_FLOAT32, got)
+                                        } else {
+                                            (dt.pixel_type_code, got)
+                                        };
+                                    return (grid_idx, tx, ty, ew, eh, store_pt, store_got, rem);
+                                }
+                            }
+                        }
+                        (grid_idx, tx, ty, ew, eh, ptype, Vec::new(), missing)
+                    })
+                    .collect();
+
+            let mut missing_specs: Vec<(usize, u32, u32, Vec<u32>)> = Vec::new();
+            for (grid_idx, tx, ty, ew, eh, store_pt, got, rem) in disk_hits {
+                if !got.is_empty() {
+                    let key = TileCacheKey {
+                        handle_id,
+                        level: level as u32,
+                        tx,
+                        ty,
+                        z,
+                        t,
+                    };
+                    let updated = merge_tile_ram(key, ew, eh, store_pt, size_c, got);
+                    cached_tiles[grid_idx] = Some(updated);
+                }
+                if !rem.is_empty() {
+                    missing_specs.push((grid_idx, tx, ty, rem));
+                }
+            }
+
+            if !missing_specs.is_empty() {
             let use_direct_tiled = lvl.channels_per_ifd == 1
                 && lvl
                     .planes
@@ -2368,14 +3157,15 @@ impl TiffHandle {
                     })
                     .collect();
 
-                let full_tile_plane_bytes = (tw as usize) * (th as usize) * bps;
-                let mut per_spec_decoded: Vec<Vec<(u32, Arc<Vec<u8>>)>> =
+                let mut per_spec_decoded: Vec<Vec<(u32, u32, Arc<Vec<u8>>)>> =
                     (0..missing_specs.len()).map(|_| Vec::new()).collect();
                 let mut io_reqs: Vec<MissingTileBlock> = Vec::new();
 
                 for (si, &(_, tx, ty, ref missing)) in missing_specs.iter().enumerate() {
                     let (target_w, target_h) = spec_dims[si];
-                    let target_bytes = (target_w as usize) * (target_h as usize) * bps;
+                    let target_pt = if ptype == PIXEL_FLOAT32 { PIXEL_FLOAT16 } else { ptype };
+                    let target_bps = tile_plane_bps(target_pt, self.meta.bytes_per_sample) as usize;
+                    let target_bytes = (target_w as usize) * (target_h as usize) * target_bps;
                     for &c in missing {
                         let p_idx = self.plane_index(z, c, t);
                         let ifd = lvl.planes.get(p_idx).ok_or_else(|| {
@@ -2390,7 +3180,7 @@ impl TiffHandle {
                                 (0, 0)
                             };
                         if off == 0 || count == 0 {
-                            per_spec_decoded[si].push((c, Arc::new(vec![0u8; target_bytes])));
+                            per_spec_decoded[si].push((c, target_pt, Arc::new(vec![0u8; target_bytes])));
                             continue;
                         }
                         if off.saturating_add(count) > self.file_len {
@@ -2443,42 +3233,34 @@ impl TiffHandle {
                         }
                     }
 
-                    // Phase 2: Parallel CPU decompression on global Rayon pool
+                    // Phase 2: Parallel decompression into DECODE_TLS + parallel F32->F16 pack (zero 1 MiB F32 heap burst!)
                     let decode_one =
-                        |&(ci, ri): &(usize, usize)| -> Result<(usize, u32, Arc<Vec<u8>>), String> {
+                        |&(ci, ri): &(usize, usize)| -> Result<(usize, u32, u32, Arc<Vec<u8>>), String> {
                             let chunk = &chunks[ci];
                             let req = &io_reqs[ri];
                             let ifd = &lvl.planes[req.plane_idx];
                             let rel = (req.off - chunk.start_off) as usize;
                             let comp = &chunk_bufs[ci][rel..rel + req.count as usize];
-                            let mut buf = vec![0u8; full_tile_plane_bytes];
-                            self.decompress_block_into(
+                            let (target_w, target_h) = spec_dims[req.spec_idx];
+                            let mut res: Option<(u32, Arc<Vec<u8>>)> = None;
+                            self.decompress_block_tls_with(
                                 ifd,
                                 req.block_idx,
                                 comp,
                                 tw as usize,
                                 th as usize,
                                 1,
-                                &mut buf,
+                                |raw_tile| {
+                                    res = Some(crop_and_pack_direct_plane(
+                                        raw_tile, tw, th, target_w, target_h, bps, ptype,
+                                    ));
+                                },
                             )?;
-                            let (target_w, target_h) = spec_dims[req.spec_idx];
-                            if target_w == tw && target_h == th {
-                                Ok((req.spec_idx, req.ch, Arc::new(buf)))
-                            } else {
-                                let src_stride = (tw as usize) * bps;
-                                let dst_stride = (target_w as usize) * bps;
-                                let mut cropped = vec![0u8; dst_stride * (target_h as usize)];
-                                for ry in 0..(target_h as usize) {
-                                    let s0 = ry * src_stride;
-                                    let d0 = ry * dst_stride;
-                                    cropped[d0..d0 + dst_stride]
-                                        .copy_from_slice(&buf[s0..s0 + dst_stride]);
-                                }
-                                Ok((req.spec_idx, req.ch, Arc::new(cropped)))
-                            }
+                            let (plane_pt, arc) = res.unwrap();
+                            Ok((req.spec_idx, req.ch, plane_pt, arc))
                         };
 
-                    let decoded: Vec<(usize, u32, Arc<Vec<u8>>)> = if tasks.len() > 1 {
+                    let decoded: Vec<(usize, u32, u32, Arc<Vec<u8>>)> = if tasks.len() > 1 {
                         tasks
                             .par_iter()
                             .map(decode_one)
@@ -2492,8 +3274,8 @@ impl TiffHandle {
                             .map_err(CompositeTileError::Error)?
                     };
 
-                    for (si, c, plane_arc) in decoded {
-                        per_spec_decoded[si].push((c, plane_arc));
+                    for (si, c, plane_pt, plane_arc) in decoded {
+                        per_spec_decoded[si].push((c, plane_pt, plane_arc));
                     }
                 }
 
@@ -2507,14 +3289,41 @@ impl TiffHandle {
                         z,
                         t,
                     };
+                    let (store_pt, store_planes) =
+                        unify_decoded_tile_channels(ptype, std::mem::take(&mut per_spec_decoded[si]));
                     let updated = merge_tile_ram(
                         key,
                         target_w,
                         target_h,
-                        ptype,
+                        store_pt,
                         size_c,
-                        std::mem::take(&mut per_spec_decoded[si]),
+                        store_planes,
                     );
+                    let ew = lvl.meta.width.saturating_sub(tx * tw).min(tw);
+                    let eh = lvl.meta.height.saturating_sub(ty * th).min(th);
+                    if updated.width == ew && updated.height == eh {
+                        if let Some(dp) =
+                            crate::cache::tile_cache_path(&file_id, level as u32, tx, ty, z, t)
+                        {
+                            let to_save: Vec<(u32, Arc<Vec<u8>>)> = updated
+                                .channels
+                                .iter()
+                                .enumerate()
+                                .filter_map(|(ci, opt)| {
+                                    opt.as_ref().map(|a| (ci as u32, Arc::clone(a)))
+                                })
+                                .collect();
+                            crate::cache::save_tile_disk_async(
+                                dp,
+                                ew,
+                                eh,
+                                updated.pixel_type_code,
+                                tile_plane_bps(updated.pixel_type_code, self.meta.bytes_per_sample),
+                                size_c,
+                                to_save,
+                            );
+                        }
+                    }
                     cached_tiles[grid_idx] = Some(updated);
                 }
             } else if use_chunky_tiled {
@@ -2688,14 +3497,41 @@ impl TiffHandle {
                         z,
                         t,
                     };
+                    let (store_pt, store_planes) =
+                        pack_tile_channels_for_ram(ptype, std::mem::take(&mut per_spec_decoded[si]));
                     let updated = merge_tile_ram(
                         key,
                         target_w,
                         target_h,
-                        ptype,
+                        store_pt,
                         size_c,
-                        std::mem::take(&mut per_spec_decoded[si]),
+                        store_planes,
                     );
+                    let ew = lvl.meta.width.saturating_sub(tx * tw).min(tw);
+                    let eh = lvl.meta.height.saturating_sub(ty * th).min(th);
+                    if updated.width == ew && updated.height == eh {
+                        if let Some(dp) =
+                            crate::cache::tile_cache_path(&file_id, level as u32, tx, ty, z, t)
+                        {
+                            let to_save: Vec<(u32, Arc<Vec<u8>>)> = updated
+                                .channels
+                                .iter()
+                                .enumerate()
+                                .filter_map(|(ci, opt)| {
+                                    opt.as_ref().map(|a| (ci as u32, Arc::clone(a)))
+                                })
+                                .collect();
+                            crate::cache::save_tile_disk_async(
+                                dp,
+                                ew,
+                                eh,
+                                updated.pixel_type_code,
+                                tile_plane_bps(updated.pixel_type_code, self.meta.bytes_per_sample),
+                                size_c,
+                                to_save,
+                            );
+                        }
+                    }
                     cached_tiles[grid_idx] = Some(updated);
                 }
             } else {
@@ -2729,16 +3565,19 @@ impl TiffHandle {
                         z,
                         t,
                     };
+                    let (store_pt, store_planes) =
+                        pack_tile_channels_for_ram(ptype, decoded_pairs);
                     let updated = merge_tile_ram(
                         key,
                         tile_w,
                         tile_h,
-                        ptype,
+                        store_pt,
                         size_c,
-                        decoded_pairs,
+                        store_planes,
                     );
                     cached_tiles[grid_idx] = Some(updated);
                 }
+            }
             }
         }
 
@@ -2842,6 +3681,7 @@ impl TiffHandle {
                     tile_h: tile.height,
                     valid_w,
                     valid_h,
+                    pixel_type_code: tile.pixel_type_code,
                     channel_planes: ch_planes,
                 });
             }
@@ -3018,15 +3858,56 @@ impl TiffHandle {
             .collect();
         let stats_json = serde_json::to_string(&stats).unwrap_or_else(|_| "[]".into());
 
+        // Pack large FLOAT32 overviews (>= 8 MiB) into PIXEL_FLOAT16 after lossless stats computation:
+        // cuts OVERVIEW_RAM, .qpov disk cache, HTTP overview-raw payload, and WebGL2 GPU VRAM by 2.0×!
+        let (ov_pt, ov_bps, ov_planes) = if ptype == PIXEL_FLOAT32 && buf.len() >= 8 * 1024 * 1024 {
+            let can_pack = (0..nc).into_par_iter().all(|c| {
+                let slice = &buf[c * plane_bytes..(c + 1) * plane_bytes];
+                let Ok(fp) = bytemuck::try_cast_slice::<u8, f32>(slice) else {
+                    return false;
+                };
+                let mut max_abs = 0.0f32;
+                for &v in fp {
+                    let a = v.abs();
+                    if !a.is_finite() || a > 60_000.0 {
+                        return false;
+                    }
+                    if a > max_abs {
+                        max_abs = a;
+                    }
+                }
+                max_abs == 0.0 || max_abs >= 2e-4
+            });
+            if can_pack {
+                let f16_plane_bytes = (w as usize) * (h as usize) * 2;
+                let mut combined = vec![0u8; f16_plane_bytes * nc];
+                combined
+                    .par_chunks_mut(f16_plane_bytes)
+                    .enumerate()
+                    .for_each(|(c, dst_bytes)| {
+                        let src_bytes = &buf[c * plane_bytes..(c + 1) * plane_bytes];
+                        let src_f32 = bytemuck::cast_slice::<u8, f32>(src_bytes);
+                        let dst_u16 = bytemuck::cast_slice_mut::<u8, u16>(dst_bytes);
+                        pack_f32_to_f16_slice(src_f32, dst_u16);
+                    });
+                drop(buf);
+                (PIXEL_FLOAT16, 2u32, combined)
+            } else {
+                (ptype, self.meta.bytes_per_sample, buf)
+            }
+        } else {
+            (ptype, self.meta.bytes_per_sample, buf)
+        };
+
         let arc = Arc::new(crate::cache::OverviewData {
             level,
             width: w,
             height: h,
             size_c: self.meta.size_c,
-            pixel_type_code: ptype,
-            bytes_per_sample: self.meta.bytes_per_sample,
+            pixel_type_code: ov_pt,
+            bytes_per_sample: ov_bps,
             is_rgb: self.meta.is_rgb,
-            planes: buf,
+            planes: ov_planes,
             stats,
             stats_json,
         });
@@ -3118,16 +3999,10 @@ impl TiffHandle {
         Some((lvl.meta.width.div_ceil(tw), lvl.meta.height.div_ceil(th)))
     }
 
-    /// Read a single pyramid tile `(level, tx, ty, z, t)` for `channels` as contiguous planar native bytes.
-    ///
-    /// Cache hierarchy:
-    /// 1. `OVERVIEW_RAM` (when `level == self.preferred_overview_level()` and overview fits in cache)
-    /// 2. `TILE_RAM` off-heap LRU
-    /// 3. Local NVMe compressed tile cache (`cache/tiles/`, zstd level 1)
-    /// 4. TIFF reader on `io_pool()` (or `bg_io_pool()` when `background == true`), followed by
-    ///    merging into `TILE_RAM` and enqueueing an async zstd level-1 write to `cache/tiles/`.
+    /// Zero-copy version of `read_raw_tile`: returns `Arc<Vec<u8>>` planes borrowed straight from
+    /// `TILE_RAM` without cloning full tiles on cache hits.
     #[allow(clippy::too_many_arguments)]
-    pub fn read_raw_tile(
+    pub fn read_raw_tile_arcs(
         &self,
         handle_id: u64,
         level: usize,
@@ -3137,7 +4012,7 @@ impl TiffHandle {
         t: u32,
         channels: &[u32],
         background: bool,
-    ) -> Result<RawTileResult, String> {
+    ) -> Result<RawTileArcs, String> {
         crate::init_rayon_once();
         let lvl = self
             .levels
@@ -3175,7 +4050,10 @@ impl TiffHandle {
                 self.get_or_load_overview(handle_id, z, t)
             };
             if let Ok(ov) = ov_res {
-                if ov.width == lvl.meta.width && ov.height == lvl.meta.height {
+                if ov.width == lvl.meta.width
+                    && ov.height == lvl.meta.height
+                    && ov.pixel_type_code == self.meta.pixel_type_code
+                {
                     let ov_plane_bytes = (ov.width as usize) * (ov.height as usize) * bps;
                     let src_stride = (ov.width as usize) * bps;
                     let dst_stride = (actual_w as usize) * bps;
@@ -3183,7 +4061,7 @@ impl TiffHandle {
                     for &c in channels {
                         let src_plane = &ov.planes[(c as usize) * ov_plane_bytes..(c as usize + 1) * ov_plane_bytes];
                         if tile_x0 == 0 && tile_y0 == 0 && actual_w == ov.width && actual_h == ov.height {
-                            planes.push(src_plane.to_vec());
+                            planes.push(Arc::new(src_plane.to_vec()));
                         } else {
                             let mut dst = vec![0u8; plane_bytes];
                             for row in 0..actual_h as usize {
@@ -3191,10 +4069,10 @@ impl TiffHandle {
                                 let d_off = row * dst_stride;
                                 dst[d_off..d_off + dst_stride].copy_from_slice(&src_plane[s_off..s_off + dst_stride]);
                             }
-                            planes.push(dst);
+                            planes.push(Arc::new(dst));
                         }
                     }
-                    return Ok(RawTileResult {
+                    return Ok(RawTileArcs {
                         width: actual_w,
                         height: actual_h,
                         pixel_type_code: self.meta.pixel_type_code,
@@ -3207,7 +4085,6 @@ impl TiffHandle {
             }
         }
 
-        // Deduplicate requested channels
         let mut unique_ch: Vec<u32> = Vec::with_capacity(channels.len());
         for &c in channels {
             if !unique_ch.contains(&c) {
@@ -3224,10 +4101,9 @@ impl TiffHandle {
             t,
         };
 
-        // Helper to extract exact (actual_w x actual_h) bytes from a cached plane of dimensions (cw x ch)
-        let crop_plane = |src: &[u8], cw: u32, ch: u32| -> Vec<u8> {
-            if cw == actual_w && ch == actual_h && src.len() == plane_bytes {
-                return src.to_vec();
+        let crop_arc = |arc: &Arc<Vec<u8>>, cw: u32, ch: u32| -> Arc<Vec<u8>> {
+            if cw == actual_w && ch == actual_h && arc.len() == plane_bytes {
+                return Arc::clone(arc);
             }
             let src_stride = (cw as usize) * bps;
             let dst_stride = (actual_w as usize) * bps;
@@ -3235,15 +4111,15 @@ impl TiffHandle {
             for row in 0..actual_h as usize {
                 let s_off = row * src_stride;
                 let d_off = row * dst_stride;
-                if s_off + dst_stride <= src.len() {
-                    dst[d_off..d_off + dst_stride].copy_from_slice(&src[s_off..s_off + dst_stride]);
+                if s_off + dst_stride <= arc.len() {
+                    dst[d_off..d_off + dst_stride].copy_from_slice(&arc[s_off..s_off + dst_stride]);
                 }
             }
-            dst
+            Arc::new(dst)
         };
 
-        // 2. Check TILE_RAM
-        let mut found: HashMap<u32, Vec<u8>> = HashMap::with_capacity(unique_ch.len());
+        // 2. Check TILE_RAM (exact lossless pixel_type_code match only — never return F16-rounded raw F32!)
+        let mut found: HashMap<u32, Arc<Vec<u8>>> = HashMap::with_capacity(unique_ch.len());
         let mut missing: Vec<u32> = Vec::new();
         if let Some(tile) = get_tile_ram(key) {
             if tile.width >= actual_w
@@ -3252,7 +4128,7 @@ impl TiffHandle {
             {
                 for &c in &unique_ch {
                     if let Some(ref arc_plane) = tile.channels.get(c as usize).and_then(|o| o.as_ref()) {
-                        found.insert(c, crop_plane(arc_plane, tile.width, tile.height));
+                        found.insert(c, crop_arc(arc_plane, tile.width, tile.height));
                     } else {
                         missing.push(c);
                     }
@@ -3265,8 +4141,8 @@ impl TiffHandle {
         }
 
         if missing.is_empty() {
-            let planes = channels.iter().map(|c| found[c].clone()).collect();
-            return Ok(RawTileResult {
+            let planes = channels.iter().map(|c| Arc::clone(&found[c])).collect();
+            return Ok(RawTileArcs {
                 width: actual_w,
                 height: actual_h,
                 pixel_type_code: self.meta.pixel_type_code,
@@ -3277,7 +4153,7 @@ impl TiffHandle {
             });
         }
 
-        // 3. Check local NVMe compressed tile cache (`cache/tiles/`) BEFORE hitting SMB
+        // 3. Check local NVMe compressed tile cache (`cache/tiles/`) BEFORE hitting SMB (exact lossless match only)
         let file_id = self.file_identity_hash();
         let disk_path = crate::cache::tile_cache_path(&file_id, level as u32, tx, ty, z, t);
         let mut still_missing = Vec::new();
@@ -3291,7 +4167,7 @@ impl TiffHandle {
                     for &c in &missing {
                         if let Some(plane) = disk_tile.channels.remove(&c) {
                             let arc = Arc::new(plane);
-                            found.insert(c, (*arc).clone());
+                            found.insert(c, Arc::clone(&arc));
                             disk_loaded_for_ram.push((c, arc));
                         } else {
                             still_missing.push(c);
@@ -3319,8 +4195,8 @@ impl TiffHandle {
         }
 
         if still_missing.is_empty() {
-            let planes = channels.iter().map(|c| found[c].clone()).collect();
-            return Ok(RawTileResult {
+            let planes = channels.iter().map(|c| Arc::clone(&found[c])).collect();
+            return Ok(RawTileArcs {
                 width: actual_w,
                 height: actual_h,
                 pixel_type_code: self.meta.pixel_type_code,
@@ -3350,7 +4226,7 @@ impl TiffHandle {
         for (i, &c) in still_missing.iter().enumerate() {
             let plane = buf[i * plane_bytes..(i + 1) * plane_bytes].to_vec();
             let arc = Arc::new(plane);
-            found.insert(c, (*arc).clone());
+            found.insert(c, Arc::clone(&arc));
             new_ram_planes.push((c, arc));
         }
 
@@ -3363,18 +4239,21 @@ impl TiffHandle {
             new_ram_planes.clone(),
         );
 
-        // Enqueue async zstd level-1 write to local NVMe `cache/tiles/`
         if let Some(dp) = disk_path {
-            let to_save: Vec<(u32, Arc<Vec<u8>>)> = if merged.width == actual_w && merged.height == actual_h {
-                merged
-                    .channels
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(ci, opt)| opt.as_ref().map(|a| (ci as u32, Arc::clone(a))))
-                    .collect()
-            } else {
-                new_ram_planes
-            };
+            let to_save: Vec<(u32, Arc<Vec<u8>>)> =
+                if merged.width == actual_w
+                    && merged.height == actual_h
+                    && merged.pixel_type_code == self.meta.pixel_type_code
+                {
+                    merged
+                        .channels
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(ci, opt)| opt.as_ref().map(|a| (ci as u32, Arc::clone(a))))
+                        .collect()
+                } else {
+                    new_ram_planes
+                };
             crate::cache::save_tile_disk_async(
                 dp,
                 actual_w,
@@ -3386,8 +4265,8 @@ impl TiffHandle {
             );
         }
 
-        let planes = channels.iter().map(|c| found[c].clone()).collect();
-        Ok(RawTileResult {
+        let planes = channels.iter().map(|c| Arc::clone(&found[c])).collect();
+        Ok(RawTileArcs {
             width: actual_w,
             height: actual_h,
             pixel_type_code: self.meta.pixel_type_code,
@@ -3395,6 +4274,31 @@ impl TiffHandle {
             is_rgb: self.meta.is_rgb,
             planes,
             cache_source: TileCacheSource::SmbRead,
+        })
+    }
+
+    /// Read a single pyramid tile `(level, tx, ty, z, t)` for `channels` as contiguous planar native bytes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn read_raw_tile(
+        &self,
+        handle_id: u64,
+        level: usize,
+        tx: u32,
+        ty: u32,
+        z: u32,
+        t: u32,
+        channels: &[u32],
+        background: bool,
+    ) -> Result<RawTileResult, String> {
+        let r = self.read_raw_tile_arcs(handle_id, level, tx, ty, z, t, channels, background)?;
+        Ok(RawTileResult {
+            width: r.width,
+            height: r.height,
+            pixel_type_code: r.pixel_type_code,
+            bytes_per_sample: r.bytes_per_sample,
+            is_rgb: r.is_rgb,
+            planes: r.planes.into_iter().map(|a| (*a).clone()).collect(),
+            cache_source: r.cache_source,
         })
     }
 }
@@ -3428,7 +4332,37 @@ pub struct RawTileResult {
     pub cache_source: TileCacheSource,
 }
 
-const TLS_SCRATCH_MAX_RETAIN: usize = 4 * 1024 * 1024; // Retain up to 4 MiB per worker thread
+pub struct RawTileArcs {
+    pub width: u32,
+    pub height: u32,
+    pub pixel_type_code: u32,
+    pub bytes_per_sample: u32,
+    pub is_rgb: bool,
+    pub planes: Vec<Arc<Vec<u8>>>,
+    pub cache_source: TileCacheSource,
+}
+
+/// Convert `0xAARRGGBB` (`u32`) pixels into little-endian RGBA byte order (`0xAABBGGRR`) in place,
+/// using Rayon parallelism for large buffers (zero extra allocation).
+pub fn argb_to_rgba_in_place(buf: &mut [u32]) {
+    #[inline(always)]
+    fn swizzle(px: u32) -> u32 {
+        (px & 0xFF00_FF00) | ((px & 0x00FF_0000) >> 16) | ((px & 0x0000_00FF) << 16)
+    }
+    if buf.len() >= 65_536 {
+        buf.par_chunks_mut(65_536).for_each(|chunk| {
+            for px in chunk.iter_mut() {
+                *px = swizzle(*px);
+            }
+        });
+    } else {
+        for px in buf.iter_mut() {
+            *px = swizzle(*px);
+        }
+    }
+}
+
+const TLS_SCRATCH_MAX_RETAIN: usize = 2 * 1024 * 1024; // Retain up to 2 MiB per worker thread
 
 struct DecodeTls {
     deflate: Decompress,
@@ -4641,11 +5575,12 @@ fn tile_ram_cap_for_total_bytes(total: Option<u64>) -> usize {
     const GIB: u64 = 1024 * 1024 * 1024;
     const MIB: usize = 1024 * 1024;
     match total {
-        Some(t) if t > 36 * GIB => 3072 * MIB,
-        Some(t) if t >= 16 * GIB => 1024 * MIB,
-        Some(t) if t >= 8 * GIB => 384 * MIB,
-        Some(_) => 192 * MIB,
-        None => 512 * MIB,
+        Some(t) if t >= 56 * GIB => 1024 * MIB,
+        Some(t) if t > 36 * GIB => 768 * MIB,
+        Some(t) if t >= 16 * GIB => 384 * MIB,
+        Some(t) if t >= 8 * GIB => 192 * MIB,
+        Some(_) => 128 * MIB,
+        None => 256 * MIB,
     }
 }
 
@@ -4694,13 +5629,36 @@ fn merge_tile_ram(
     let mut evicted: Vec<Arc<DecodedTilePlanes>> = Vec::new();
     let result = {
         let mut guard = tile_ram().lock();
+        let mut final_pt = pixel_type_code;
+        let mut incoming = new_channels;
         let mut channels = if let Some((_, existing)) = guard.map.get(&key) {
             if existing.width == width
                 && existing.height == height
-                && existing.pixel_type_code == pixel_type_code
                 && existing.channels.len() == size_c as usize
             {
-                existing.channels.clone()
+                if existing.pixel_type_code == pixel_type_code {
+                    existing.channels.clone()
+                } else if existing.pixel_type_code == PIXEL_FLOAT16
+                    && pixel_type_code == PIXEL_FLOAT32
+                {
+                    final_pt = PIXEL_FLOAT32;
+                    existing
+                        .channels
+                        .iter()
+                        .map(|opt| opt.as_ref().map(|p| Arc::new(unpack_f16_plane_to_f32(p))))
+                        .collect()
+                } else if existing.pixel_type_code == PIXEL_FLOAT32
+                    && pixel_type_code == PIXEL_FLOAT16
+                {
+                    final_pt = PIXEL_FLOAT32;
+                    incoming = incoming
+                        .into_iter()
+                        .map(|(c, p)| (c, Arc::new(unpack_f16_plane_to_f32(&p))))
+                        .collect();
+                    existing.channels.clone()
+                } else {
+                    vec![None; size_c as usize]
+                }
             } else {
                 vec![None; size_c as usize]
             }
@@ -4708,7 +5666,7 @@ fn merge_tile_ram(
             vec![None; size_c as usize]
         };
 
-        for (c, plane) in new_channels {
+        for (c, plane) in incoming {
             if (c as usize) < channels.len() {
                 channels[c as usize] = Some(plane);
             }
@@ -4722,7 +5680,7 @@ fn merge_tile_ram(
         let updated = Arc::new(DecodedTilePlanes {
             width,
             height,
-            pixel_type_code,
+            pixel_type_code: final_pt,
             channels,
             total_bytes,
         });
@@ -5035,6 +5993,7 @@ pub unsafe extern "C" fn qupath_tiff_read_region(
                     if let Some(ov) = ov_opt {
                         if ov.width == lvl.meta.width
                             && ov.height == lvl.meta.height
+                            && ov.pixel_type_code == handle.meta.pixel_type_code
                             && ov.bytes_per_sample == handle.meta.bytes_per_sample
                         {
                             let ov_w = ov.width as usize;
@@ -5129,6 +6088,7 @@ pub unsafe extern "C" fn qupath_tiff_read_region(
             if let Some(cached) = get_tile_ram(key) {
                 if cached.width >= cache_w
                     && cached.height >= cache_h
+                    && cached.pixel_type_code == handle.meta.pixel_type_code
                     && channels
                         .iter()
                         .all(|&c| cached.channels.get(c as usize).and_then(|o| o.as_ref()).is_some())
@@ -6465,13 +7425,13 @@ mod tests {
         // Verify TILE_RAM scaling tiers
         const GIB: u64 = 1024 * 1024 * 1024;
         const MIB: usize = 1024 * 1024;
-        assert_eq!(tile_ram_cap_for_total_bytes(Some(4 * GIB)), 192 * MIB);
-        assert_eq!(tile_ram_cap_for_total_bytes(Some(8 * GIB)), 384 * MIB);
-        assert_eq!(tile_ram_cap_for_total_bytes(Some(12 * GIB)), 384 * MIB);
-        assert_eq!(tile_ram_cap_for_total_bytes(Some(16 * GIB)), 1024 * MIB);
-        assert_eq!(tile_ram_cap_for_total_bytes(Some(36 * GIB)), 1024 * MIB);
-        assert_eq!(tile_ram_cap_for_total_bytes(Some(48 * GIB)), 3072 * MIB);
-        assert_eq!(tile_ram_cap_for_total_bytes(Some(64 * GIB)), 3072 * MIB);
+        assert_eq!(tile_ram_cap_for_total_bytes(Some(4 * GIB)), 128 * MIB);
+        assert_eq!(tile_ram_cap_for_total_bytes(Some(8 * GIB)), 192 * MIB);
+        assert_eq!(tile_ram_cap_for_total_bytes(Some(12 * GIB)), 192 * MIB);
+        assert_eq!(tile_ram_cap_for_total_bytes(Some(16 * GIB)), 384 * MIB);
+        assert_eq!(tile_ram_cap_for_total_bytes(Some(36 * GIB)), 384 * MIB);
+        assert_eq!(tile_ram_cap_for_total_bytes(Some(48 * GIB)), 768 * MIB);
+        assert_eq!(tile_ram_cap_for_total_bytes(Some(64 * GIB)), 1024 * MIB);
     }
 
     #[test]
