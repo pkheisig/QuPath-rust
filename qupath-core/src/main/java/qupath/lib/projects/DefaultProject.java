@@ -448,6 +448,17 @@ class DefaultProject implements Project<BufferedImage> {
 		private final Set<String> tags = Collections.synchronizedSet(new LinkedHashSet<>());
 
 		/**
+		 * Dedicated locks to decouple slow image data I/O (e.g. multi-GB .qpdata over SMB)
+		 * from lightweight thumbnail reads/writes requested by the UI.
+		 */
+		private final transient Object dataLock = new Object();
+		private final transient Object thumbnailLock = new Object();
+
+		private static final long DATA_STAT_CACHE_TTL_NANOS = 5_000_000_000L;
+		private transient volatile long cachedDataSizeBytes = Long.MIN_VALUE;
+		private transient volatile long cachedDataStatNanos = 0L;
+
+		/**
 		 * Store a soft reference to the thumbnail, so that it can be garbage collected if necessary.
 		 * Intended to help with https://github.com/qupath/qupath/issues/1446 without a need to introduce
 		 * another cache in the UI.
@@ -516,14 +527,18 @@ class DefaultProject implements Project<BufferedImage> {
 		void copyDataFromEntry(final DefaultProjectImageEntry entry) throws IOException {
 			// Ensure we have the necessary directory
 			getEntryPath(true);
-			if (Files.exists(entry.getImageDataPath()))
+			if (Files.exists(entry.getImageDataPath())) {
 				Files.copy(entry.getImageDataPath(), getImageDataPath(), StandardCopyOption.REPLACE_EXISTING);
+				invalidateImageDataStatCache();
+			}
 			if (Files.exists(entry.getDataSummaryPath()))
 				Files.copy(entry.getDataSummaryPath(), getDataSummaryPath(), StandardCopyOption.REPLACE_EXISTING);
 			if (Files.exists(entry.getServerPath()))
 				Files.copy(entry.getServerPath(), getServerPath(), StandardCopyOption.REPLACE_EXISTING);
-			if (getThumbnail() == null && Files.exists(entry.getThumbnailPath()))
+			if (getThumbnail() == null && Files.exists(entry.getThumbnailPath())) {
 				Files.copy(entry.getThumbnailPath(), getThumbnailPath(), StandardCopyOption.REPLACE_EXISTING);
+				resetCachedThumbnail();
+			}
 		}
 		
 		private transient ImageResourceManager<BufferedImage> imageManager = null;
@@ -655,101 +670,137 @@ class DefaultProject implements Project<BufferedImage> {
 			return Paths.get(getEntryPath().toString(), "thumbnail.jpg");
 		}
 
-		@Override
-		public synchronized ImageData<BufferedImage> readImageData() throws IOException {
+		private void invalidateImageDataStatCache() {
+			cachedDataSizeBytes = Long.MIN_VALUE;
+			cachedDataStatNanos = 0L;
+		}
+
+		private long queryImageDataSizeBytes() {
+			long now = System.nanoTime();
+			long cached = cachedDataSizeBytes;
+			long ts = cachedDataStatNanos;
+			if (cached != Long.MIN_VALUE && ts != 0L && (now - ts) < DATA_STAT_CACHE_TTL_NANOS) {
+				return cached;
+			}
 			Path path = getImageDataPath();
-			ImageData<BufferedImage> imageData = null;
-			// TODO: Consider whether we can set the image name for the lazy-loaded server
-			if (Files.exists(path)) {
-				try {
-					imageData = PathIO.readImageData(path, getServerBuilder());
-				} catch (Exception e) {
-					logger.error("Error reading image data from {}", path, e);
+			long size = -1L;
+			try {
+				var attrs = Files.readAttributes(path, java.nio.file.attribute.BasicFileAttributes.class);
+				if (attrs.isRegularFile()) {
+					size = attrs.size();
 				}
+			} catch (java.nio.file.NoSuchFileException ignored) {
+				size = -1L;
+			} catch (IOException ignored) {
+				size = Files.exists(path) ? 0L : -1L;
 			}
-			// If we find a backup file, try to restore what we can from it
-			// See https://github.com/qupath/qupath/issues/512
-			if (imageData == null) {
-				var pathBackup = getBackupImageDataPath();
-				if (Files.exists(pathBackup)) {
-					try {
-						imageData = PathIO.readImageData(pathBackup, getServerBuilder());
-						logger.warn("Restored previous ImageData from {}", pathBackup);
-					} catch (IOException e) {
-						logger.error("Error reading backup image data from {}", pathBackup, e);
-					}
-				}
-			}
-			
-			if (imageData == null)
-				imageData = new ImageData<>(getServerBuilder(), new PathObjectHierarchy(), ImageType.UNSET);
-			imageData.setProperty(IMAGE_ID, getFullProjectEntryID()); // Required to be able to test for the ID later
-			imageData.setChanged(false);
-			// I don't like it either - but we want to ensure that the server name matches with the image entry name.
-			// This can trigger lazy-loading of the server, but it's necessary to ensure that the server name is correct.
-			imageData.updateServerMetadata(
-					new ImageServerMetadata.Builder(imageData.getServerMetadata())
-							.name(getImageName())
-							.build()
-			);
-			return imageData;
+			cachedDataSizeBytes = size;
+			cachedDataStatNanos = System.nanoTime();
+			return size;
 		}
 
 		@Override
-		public synchronized void saveImageData(ImageData<BufferedImage> imageData) throws IOException {
-			// Get entry path, creating if needed
-			getEntryPath(true);
-			var pathData = getImageDataPath();
-			
-			// If we already have a file, back it up first
-			var pathBackup = getBackupImageDataPath();
-			if (Files.exists(pathData))
-				Files.move(pathData, pathBackup, StandardCopyOption.REPLACE_EXISTING);
-			
-			// Set the entry property, if needed
-			// This handles cases where an ImageData is being moved to become part of this project, 
-			// so that it can be recognized later in calls to Project.getEntry(entry)
-			String id = getFullProjectEntryID();
-			if (!Objects.equals(id, imageData.getProperty(IMAGE_ID))) {
-				logger.warn("Updating ID property to {}", id);
-				imageData.setProperty(IMAGE_ID, id);
-			}
-			
-			// Write to a temp file first
-			long timestamp = 0L;
-			qupath.lib.rust.RustSlideCache.invalidate(this);
-			try (var stream = Files.newOutputStream(pathData)) {
-				logger.debug("Saving image data to {}", pathData);
-				PathIO.writeImageData(stream, imageData);
-				imageData.setLastSavedPath(pathData.toString(), true);
-				timestamp = Files.getLastModifiedTime(pathData).toMillis();
-				// Delete backup file if it exists
-				if (Files.exists(pathBackup))
-					Files.delete(pathBackup);
-				qupath.lib.rust.RustQpDataCodec.writeSidecarAsync(pathData, imageData);
-			} catch (IOException e) {
-				// Try to restore the backup
-				if (Files.exists(pathBackup)) {
-					logger.warn("Exception writing image file - attempting to restore {} from backup", pathData);
-					Files.move(pathBackup, pathData, StandardCopyOption.REPLACE_EXISTING);				
+		public ImageData<BufferedImage> readImageData() throws IOException {
+			synchronized (dataLock) {
+				Path path = getImageDataPath();
+				ImageData<BufferedImage> imageData = null;
+				// TODO: Consider whether we can set the image name for the lazy-loaded server
+				if (Files.exists(path)) {
+					try {
+						imageData = PathIO.readImageData(path, getServerBuilder());
+					} catch (Exception e) {
+						logger.error("Error reading image data from {}", path, e);
+					}
 				}
-				throw e;
-			}
-			
-			// If successful, write the server (including metadata)
-			var currentServerBuilder = imageData.getServerBuilder();
-			if (currentServerBuilder != null && !currentServerBuilder.equals(this.serverBuilder)) {
-				this.serverBuilder = currentServerBuilder;
-				writeServerBuilder();
-				// This ensures that the metadata is updated in the project file
-//				syncChanges();
-			}
-			
-			var pathSummary = getDataSummaryPath();
-			try (var out = Files.newBufferedWriter(pathSummary, StandardCharsets.UTF_8)) {
-				GsonTools.getInstance().toJson(new ImageDataSummary(imageData, timestamp), out);
-			}			
+				// If we find a backup file, try to restore what we can from it
+				// See https://github.com/qupath/qupath/issues/512
+				if (imageData == null) {
+					var pathBackup = getBackupImageDataPath();
+					if (Files.exists(pathBackup)) {
+						try {
+							imageData = PathIO.readImageData(pathBackup, getServerBuilder());
+							logger.warn("Restored previous ImageData from {}", pathBackup);
+						} catch (IOException e) {
+							logger.error("Error reading backup image data from {}", pathBackup, e);
+						}
+					}
+				}
 
+				if (imageData == null)
+					imageData = new ImageData<>(getServerBuilder(), new PathObjectHierarchy(), ImageType.UNSET);
+				imageData.setProperty(IMAGE_ID, getFullProjectEntryID()); // Required to be able to test for the ID later
+				imageData.setChanged(false);
+				// I don't like it either - but we want to ensure that the server name matches with the image entry name.
+				// This can trigger lazy-loading of the server, but it's necessary to ensure that the server name is correct.
+				imageData.updateServerMetadata(
+						new ImageServerMetadata.Builder(imageData.getServerMetadata())
+								.name(getImageName())
+								.build()
+				);
+				return imageData;
+			}
+		}
+
+		@Override
+		public void saveImageData(ImageData<BufferedImage> imageData) throws IOException {
+			synchronized (dataLock) {
+				// Get entry path, creating if needed
+				getEntryPath(true);
+				var pathData = getImageDataPath();
+
+				// If we already have a file, back it up first
+				var pathBackup = getBackupImageDataPath();
+				if (Files.exists(pathData))
+					Files.move(pathData, pathBackup, StandardCopyOption.REPLACE_EXISTING);
+
+				// Set the entry property, if needed
+				// This handles cases where an ImageData is being moved to become part of this project, 
+				// so that it can be recognized later in calls to Project.getEntry(entry)
+				String id = getFullProjectEntryID();
+				if (!Objects.equals(id, imageData.getProperty(IMAGE_ID))) {
+					logger.warn("Updating ID property to {}", id);
+					imageData.setProperty(IMAGE_ID, id);
+				}
+
+				// Write to a temp file first
+				long timestamp = 0L;
+				qupath.lib.rust.RustSlideCache.invalidate(this);
+				invalidateImageDataStatCache();
+				try (var stream = Files.newOutputStream(pathData)) {
+					logger.debug("Saving image data to {}", pathData);
+					PathIO.writeImageData(stream, imageData);
+					imageData.setLastSavedPath(pathData.toString(), true);
+					timestamp = Files.getLastModifiedTime(pathData).toMillis();
+					cachedDataSizeBytes = Files.size(pathData);
+					cachedDataStatNanos = System.nanoTime();
+					// Delete backup file if it exists
+					if (Files.exists(pathBackup))
+						Files.delete(pathBackup);
+					qupath.lib.rust.RustQpDataCodec.writeSidecarAsync(pathData, imageData);
+				} catch (IOException e) {
+					invalidateImageDataStatCache();
+					// Try to restore the backup
+					if (Files.exists(pathBackup)) {
+						logger.warn("Exception writing image file - attempting to restore {} from backup", pathData);
+						Files.move(pathBackup, pathData, StandardCopyOption.REPLACE_EXISTING);
+					}
+					throw e;
+				}
+
+				// If successful, write the server (including metadata)
+				var currentServerBuilder = imageData.getServerBuilder();
+				if (currentServerBuilder != null && !currentServerBuilder.equals(this.serverBuilder)) {
+					this.serverBuilder = currentServerBuilder;
+					writeServerBuilder();
+					// This ensures that the metadata is updated in the project file
+//				syncChanges();
+				}
+
+				var pathSummary = getDataSummaryPath();
+				try (var out = Files.newBufferedWriter(pathSummary, StandardCharsets.UTF_8)) {
+					GsonTools.getInstance().toJson(new ImageDataSummary(imageData, timestamp), out);
+				}
+			}
 		}
 
 		private void writeServerBuilder() throws IOException {
@@ -770,18 +821,20 @@ class DefaultProject implements Project<BufferedImage> {
 
 		@Override
 		public boolean hasImageData() {
-			return Files.exists(getImageDataPath());
+			return queryImageDataSizeBytes() >= 0L;
 		}
 		
 		@Override
-		public synchronized PathObjectHierarchy readHierarchy() throws IOException {
-			var path = getImageDataPath();
-			if (Files.exists(path)) {
-				try (var stream = Files.newInputStream(path)) {
-					return PathIO.readHierarchy(stream);
+		public PathObjectHierarchy readHierarchy() throws IOException {
+			synchronized (dataLock) {
+				var path = getImageDataPath();
+				if (Files.exists(path)) {
+					try (var stream = Files.newInputStream(path)) {
+						return PathIO.readHierarchy(stream);
+					}
 				}
+				return new PathObjectHierarchy();
 			}
-			return new PathObjectHierarchy();
 		}
 		
 		
@@ -797,9 +850,9 @@ class DefaultProject implements Project<BufferedImage> {
 				sb.append("\n");
 			}
 
-			File file = getImageDataPath().toFile();
-			if (file != null && file.exists()) {
-				double sizeMB = file.length() / 1024.0 / 1024.0;
+			long sizeBytes = queryImageDataSizeBytes();
+			if (sizeBytes >= 0L) {
+				double sizeMB = sizeBytes / 1024.0 / 1024.0;
 				sb.append(String.format("Data file:\t%.2f MB", sizeMB)).append("\n");
 //				sb.append("Modified:\t").append(dateFormat.format(new Date(file.lastModified())));
 			} else
@@ -808,43 +861,48 @@ class DefaultProject implements Project<BufferedImage> {
 		}
 
 		@Override
-		public synchronized BufferedImage getThumbnail() throws IOException {
-			long startTime = System.nanoTime();
-			var thumbnail = cachedThumbnail == null ? null : cachedThumbnail.get();
-			boolean cached = thumbnail != null;
-			if (thumbnail == null) {
-				var path = getThumbnailPath();
-				if (Files.exists(path)) {
-					try (var stream = Files.newInputStream(path)) {
-						thumbnail = ImageIO.read(stream);
-						cachedThumbnail = new SoftReference<>(thumbnail);
+		public BufferedImage getThumbnail() throws IOException {
+			synchronized (thumbnailLock) {
+				long startTime = System.nanoTime();
+				var thumbnail = cachedThumbnail == null ? null : cachedThumbnail.get();
+				boolean cached = thumbnail != null;
+				if (thumbnail == null) {
+					var path = getThumbnailPath();
+					if (Files.exists(path)) {
+						try (var stream = Files.newInputStream(path)) {
+							thumbnail = ImageIO.read(stream);
+							cachedThumbnail = new SoftReference<>(thumbnail);
+						}
 					}
 				}
+				long endTime = System.nanoTime();
+				if (cached)
+					logger.trace("Thumbnail accessed from cache in {} ms", (endTime - startTime) / 1000000);
+				else
+					logger.trace("Thumbnail read in {} ms", (endTime - startTime) / 1000000);
+				return thumbnail;
 			}
-			long endTime = System.nanoTime();
-			if (cached)
-				logger.trace("Thumbnail accessed from cache in {} ms", (endTime - startTime) / 1000000);
-			else
-				logger.trace("Thumbnail read in {} ms", (endTime - startTime) / 1000000);
-			return thumbnail;
 		}
 
 		@Override
-		public synchronized void setThumbnail(BufferedImage img) throws IOException {
-			resetCachedThumbnail();
-			getEntryPath(true);
-			var path = getThumbnailPath();
-			if (img == null) {
-				// Reset the thumbnail
-				if (Files.exists(path)) {
-					logger.debug("Deleting thumbnail for {}", path);
-					Files.delete(path);
-				}
-			} else {
-				// Save the thumbnail
-				try (var stream = Files.newOutputStream(path)) {
-					logger.debug("Writing thumbnail to {}", path);
-					ImageIO.write(img, "JPEG", stream);
+		public void setThumbnail(BufferedImage img) throws IOException {
+			synchronized (thumbnailLock) {
+				resetCachedThumbnail();
+				getEntryPath(true);
+				var path = getThumbnailPath();
+				if (img == null) {
+					// Reset the thumbnail
+					if (Files.exists(path)) {
+						logger.debug("Deleting thumbnail for {}", path);
+						Files.delete(path);
+					}
+				} else {
+					// Save the thumbnail
+					try (var stream = Files.newOutputStream(path)) {
+						logger.debug("Writing thumbnail to {}", path);
+						ImageIO.write(img, "JPEG", stream);
+					}
+					cachedThumbnail = new SoftReference<>(img);
 				}
 			}
 		}
@@ -865,34 +923,40 @@ class DefaultProject implements Project<BufferedImage> {
 		/**
 		 * Reset the cached thumbnail, so that it will be reloaded next time it is requested.
 		 */
-		private synchronized void resetCachedThumbnail() {
-			logger.trace("Resetting cached thumbnail for {}", getID());
-			cachedThumbnail = null;
+		private void resetCachedThumbnail() {
+			synchronized (thumbnailLock) {
+				logger.trace("Resetting cached thumbnail for {}", getID());
+				cachedThumbnail = null;
+			}
 		}
 		
-		synchronized void moveDataToTrash() {
-			Path path = getEntryPath();
-			if (!Files.exists(path))
-				return;
-			if (Desktop.isDesktopSupported()) {
-				var desktop = Desktop.getDesktop();
-				if (desktop.isSupported(Desktop.Action.MOVE_TO_TRASH)) {
-					// See https://github.com/qupath/qupath/issues/1738
-					// It's not clear if this will help, but Desktop sometimes cares about the event dispatch thread
-					if (SwingUtilities.isEventDispatchThread()) {
-						if (desktop.moveToTrash(path.toFile()))
+		void moveDataToTrash() {
+			synchronized (dataLock) {
+				invalidateImageDataStatCache();
+				resetCachedThumbnail();
+				Path path = getEntryPath();
+				if (!Files.exists(path))
+					return;
+				if (Desktop.isDesktopSupported()) {
+					var desktop = Desktop.getDesktop();
+					if (desktop.isSupported(Desktop.Action.MOVE_TO_TRASH)) {
+						// See https://github.com/qupath/qupath/issues/1738
+						// It's not clear if this will help, but Desktop sometimes cares about the event dispatch thread
+						if (SwingUtilities.isEventDispatchThread()) {
+							if (desktop.moveToTrash(path.toFile()))
+								return;
+						} else {
+							SwingUtilities.invokeLater(() -> {
+								if (!desktop.moveToTrash(path.toFile())) {
+									logger.warn("Unable to move {} to trash - please delete manually if required", path);
+								}
+							});
 							return;
-					} else {
-						SwingUtilities.invokeLater(() -> {
-							if (!desktop.moveToTrash(path.toFile())) {
-								logger.warn("Unable to move {} to trash - please delete manually if required", path);
-							}
-						});
-						return;
+						}
 					}
 				}
+				logger.warn("Unable to move {} to trash - please delete manually if required", path);
 			}
-			logger.warn("Unable to move {} to trash - please delete manually if required", path);
 		}
 		
 	}

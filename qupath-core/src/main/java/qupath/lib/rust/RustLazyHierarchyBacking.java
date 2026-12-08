@@ -100,8 +100,12 @@ public final class RustLazyHierarchyBacking {
         float maxY = region != null ? (float) region.getMaxY() : 1e9f;
         int z = region != null ? region.getZ() : -1;
         int t = region != null ? region.getT() : -1;
-        int[] hits = RustCore.storeQuery(session.handle, minX, minY, maxX, maxY, z, t, DET_KIND_MASK);
-        return hits != null && hits.length > 0;
+        try {
+            int[] hits = RustCore.storeQuery(session.handle, minX, minY, maxX, maxY, z, t, DET_KIND_MASK);
+            return hits != null && hits.length > 0;
+        } finally {
+            java.lang.ref.Reference.reachabilityFence(session);
+        }
     }
 
     /**
@@ -117,13 +121,17 @@ public final class RustLazyHierarchyBacking {
             int[] outArgb) {
         if (materialized)
             return -1;
-        return RustCore.storeRasterizeTile(
-                session.handle, tileW, tileH,
-                originX, originY, downsample,
-                z, t, flags, fillAlpha,
-                defaultColor, tileColor,
-                classColors, classHidden,
-                outArgb);
+        try {
+            return RustCore.storeRasterizeTile(
+                    session.handle, tileW, tileH,
+                    originX, originY, downsample,
+                    z, t, flags, fillAlpha,
+                    defaultColor, tileColor,
+                    classColors, classHidden,
+                    outArgb);
+        } finally {
+            java.lang.ref.Reference.reachabilityFence(session);
+        }
     }
 
     /**
@@ -133,12 +141,15 @@ public final class RustLazyHierarchyBacking {
         if (materialized)
             return;
         long t0 = System.nanoTime();
+        // Keep lazyMaterializer hooks intact until AFTER materialization + attachChildrenFast() succeed,
+        // so concurrent readers block on synchronized(this) instead of observing empty children,
+        // and any exception leaves hooks intact for retry.
+        RustQpDataCodec.materializeLazyDetections(this, hierarchy);
         for (PathObject p : nonDetObjects.values()) {
             if (p != null) {
                 p.clearLazyDetectionChildren();
             }
         }
-        RustQpDataCodec.materializeLazyDetections(this, hierarchy);
         materialized = true;
         hierarchy.clearLazyRustBacking();
         logger.info("Materialized {} lazy Rust detections on demand in {} ms",

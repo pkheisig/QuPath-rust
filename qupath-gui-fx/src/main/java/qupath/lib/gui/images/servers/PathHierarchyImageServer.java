@@ -25,9 +25,12 @@
 
 package qupath.lib.gui.images.servers;
 
+import org.locationtech.jts.geom.Geometry;
+import org.locationtech.jts.io.WKBReader;
 import qupath.lib.analysis.DelaunayTools;
 import qupath.lib.awt.common.AwtTools;
 import qupath.lib.color.ColorToolsAwt;
+import qupath.lib.geom.Point2;
 import qupath.lib.gui.viewer.OverlayOptions;
 import qupath.lib.gui.viewer.PathObjectPainter;
 import qupath.lib.images.ImageData;
@@ -44,14 +47,27 @@ import qupath.lib.objects.DefaultPathObjectConnectionGroup;
 import qupath.lib.objects.PathDetectionObject;
 import qupath.lib.objects.PathObject;
 import qupath.lib.objects.PathObjectConnections;
+import qupath.lib.objects.PathObjects;
+import qupath.lib.objects.classes.PathClass;
 import qupath.lib.objects.hierarchy.PathObjectHierarchy;
+import qupath.lib.regions.ImagePlane;
 import qupath.lib.regions.RegionRequest;
+import qupath.lib.roi.GeometryTools;
+import qupath.lib.roi.ROIs;
+import qupath.lib.roi.interfaces.ROI;
+import qupath.lib.rust.RustCore;
+import qupath.lib.rust.RustLazyHierarchyBacking;
+import qupath.lib.rust.RustQpDataCodec;
 
 import java.awt.Graphics2D;
 import java.awt.image.BufferedImage;
 import java.io.IOException;
+import java.lang.foreign.MemorySegment;
+import java.lang.foreign.ValueLayout;
+import java.lang.ref.Reference;
 import java.net.URI;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
@@ -72,6 +88,14 @@ public class PathHierarchyImageServer extends AbstractTileableImageServer implem
 //	public static String DEFAULT_PREFIX = "OVERLAY::";
 	static long counter = 0;
 	
+	private static final int LAZY_DET_KIND_MASK =
+			(1 << RustQpDataCodec.KIND_DETECTION)
+			| (1 << RustQpDataCodec.KIND_CELL)
+			| (1 << RustQpDataCodec.KIND_TILE);
+
+	private static final ThreadLocal<WKBReader> TL_WKB_READER =
+			ThreadLocal.withInitial(() -> new WKBReader(GeometryTools.getDefaultFactory()));
+
 	/**
 	 * Prefix used for the path of all instances of this class.
 	 * This can be used to help with caching (and in particular with clearing caches selectively).
@@ -270,19 +294,35 @@ public class PathHierarchyImageServer extends AbstractTileableImageServer implem
 				if (drawn > 0) {
 					return img;
 				}
-				// drawn < 0 (e.g. -9 for WKB detection ROI) -> seamlessly materialize and fall through
-				hierarchy.ensureMaterialized();
+				// drawn < 0 (e.g. -9 for WKB detection ROI): paint ONLY this tile in Java directly from the mmap'd store
+				// WITHOUT triggering full 1.4M-object hierarchy.ensureMaterialized()!
+				if (!lazy.isMaterialized()) {
+					Arrays.fill(dbi.getData(), 0);
+					List<PathObject> tileObjects = readLazyDetectionsForTile(lazy, request);
+					if (tileObjects != null) {
+						if (tileObjects.isEmpty()) {
+							return null;
+						}
+						Graphics2D g2d = img.createGraphics();
+						g2d.setClip(0, 0, width, height);
+						double scale = 1.0 / downsampleFactor;
+						g2d.scale(scale, scale);
+						g2d.translate(-request.getX(), -request.getY());
+						g2d.setClip(AwtTools.getBounds(request));
+						PathObjectPainter.paintSpecifiedObjects(g2d, tileObjects, options, null, downsampleFactor);
+						g2d.dispose();
+						return img;
+					}
+				}
 			}
 		}
 
-		List<PathObject> pathObjects;
-		if (qupath.lib.rust.RustCore.isAvailable()) {
-			ArrayList<PathObject> list = new ArrayList<>(512);
-			hierarchy.getAllDetectionsForRegion(request, list);
-			pathObjects = list;
-		} else {
-			pathObjects = new ArrayList<>(getObjectsToPaint(request));
-		}
+		// Use HashSet-backed getObjectsToPaint(request) so JTS Quadtree fallback never emits duplicate PathObjects
+		// (prevents IllegalStateException: Duplicate key in Collectors.toMap and avoids double-painting).
+		Collection<PathObject> objectsToPaint = getObjectsToPaint(request);
+		List<PathObject> pathObjects = objectsToPaint.isEmpty()
+				? Collections.emptyList()
+				: new ArrayList<>(objectsToPaint);
 		if (pathObjects.isEmpty()) {
 			// We can only return null if no connections - otherwise we might still need to draw something
 			if (!options.getShowConnections()) {
@@ -315,7 +355,7 @@ public class PathHierarchyImageServer extends AbstractTileableImageServer implem
 				}
 			}
 			if (multiLevel) {
-				var levels = pathObjects.stream().collect(Collectors.toMap(p -> p, p -> p.getLevel()));
+				var levels = pathObjects.stream().collect(Collectors.toMap(p -> p, p -> p.getLevel(), (a, b) -> a));
 				Comparator<PathObject> comparator = Comparator.comparingInt((PathObject p) -> levels.get(p))
 						.thenComparing(p -> p.getID());
 				Collections.sort(pathObjects, comparator);
@@ -326,7 +366,7 @@ public class PathHierarchyImageServer extends AbstractTileableImageServer implem
 		} else {
 			// Because levels *can* change, we need to extract them first to avoid breaking the contract for comparable
 			// in a multithreaded environment
-			var levels = pathObjects.stream().collect(Collectors.toMap(p -> p, p -> p.getLevel()));
+			var levels = pathObjects.stream().collect(Collectors.toMap(p -> p, p -> p.getLevel(), (a, b) -> a));
 			Comparator<PathObject> comparator = Comparator.comparingInt((PathObject p) -> levels.get(p))
 					.thenComparing(p -> p.getID());
 			Collections.sort(pathObjects, comparator);
@@ -552,6 +592,147 @@ public class PathHierarchyImageServer extends AbstractTileableImageServer implem
 			g2d.dispose();
 		}
 		return true;
+	}
+
+	/**
+	 * Reconstruct only the detections overlapping {@code request} directly from the mmap'd lazy Rust store
+	 * for single-tile Java fallback painting (e.g. when a tile contains a WKB detection ROI), without
+	 * materializing the full hierarchy.
+	 */
+	private static List<PathObject> readLazyDetectionsForTile(RustLazyHierarchyBacking lazy, RegionRequest request) {
+		long handle = lazy.getStoreHandle();
+		if (handle == 0L)
+			return null;
+		try {
+			int[] hits = RustCore.storeQuery(
+					handle,
+					(float) request.getMinX(), (float) request.getMinY(),
+					(float) request.getMaxX(), (float) request.getMaxY(),
+					request.getZ(), request.getT(),
+					LAZY_DET_KIND_MASK);
+			if (hits == null)
+				return null;
+			if (hits.length == 0)
+				return Collections.emptyList();
+			RustCore.StoreView view = RustCore.storeView(handle);
+			if (view == null)
+				return null;
+			MemorySegment objsSeg = view.objects();
+			MemorySegment vertsSeg = view.verts();
+			MemorySegment wkbSeg = view.wkb();
+			PathClass[] classTable = lazy.getClassTable();
+			List<PathObject> result = new ArrayList<>(hits.length);
+			WKBReader wkbReader = null;
+			for (int idx : hits) {
+				long base = (long) idx * RustCore.COMPACT_OBJECT_SIZE;
+				int clsIdx = objsSeg.get(ValueLayout.JAVA_INT, base + 20);
+				int color = objsSeg.get(ValueLayout.JAVA_INT, base + 24);
+				int z = objsSeg.get(ValueLayout.JAVA_INT, base + 28);
+				int t = objsSeg.get(ValueLayout.JAVA_INT, base + 32);
+				int roiOff = objsSeg.get(ValueLayout.JAVA_INT, base + 36);
+				int roiLen = objsSeg.get(ValueLayout.JAVA_INT, base + 40);
+				int nucOff = objsSeg.get(ValueLayout.JAVA_INT, base + 44);
+				int nucLen = objsSeg.get(ValueLayout.JAVA_INT, base + 48);
+				byte kind = objsSeg.get(ValueLayout.JAVA_BYTE, base + 96);
+				byte roiKind = objsSeg.get(ValueLayout.JAVA_BYTE, base + 97);
+				byte nucKind = objsSeg.get(ValueLayout.JAVA_BYTE, base + 98);
+				byte objFlags = objsSeg.get(ValueLayout.JAVA_BYTE, base + 99);
+
+				ImagePlane plane = (z == 0 && t == 0) ? ImagePlane.getDefaultPlane() : ImagePlane.getPlane(z, t);
+				if ((roiKind == RustQpDataCodec.ROI_WKB_GEOMETRY || nucKind == RustQpDataCodec.ROI_WKB_GEOMETRY) && wkbReader == null) {
+					wkbReader = TL_WKB_READER.get();
+				}
+				ROI roi = decodeLazyRoi(roiKind, roiOff, roiLen, vertsSeg, wkbSeg, plane, wkbReader);
+				if (roi == null)
+					continue;
+				PathClass pc = (classTable != null && clsIdx >= 0 && clsIdx < classTable.length) ? classTable[clsIdx] : null;
+				PathObject obj;
+				if (kind == RustQpDataCodec.KIND_CELL) {
+					ROI nucRoi = nucKind != RustQpDataCodec.ROI_NONE
+							? decodeLazyRoi(nucKind, nucOff, nucLen, vertsSeg, wkbSeg, plane, wkbReader)
+							: null;
+					obj = PathObjects.createCellObject(roi, nucRoi, pc, null);
+				} else if (kind == RustQpDataCodec.KIND_TILE) {
+					obj = PathObjects.createTileObject(roi, pc, null);
+				} else {
+					obj = PathObjects.createDetectionObject(roi, pc, null);
+				}
+				if ((objFlags & 2) != 0 && pc == null) {
+					obj.setColor(color);
+				}
+				result.add(obj);
+			}
+			return result;
+		} catch (Exception e) {
+			return null;
+		} finally {
+			Reference.reachabilityFence(lazy);
+		}
+	}
+
+	private static ROI decodeLazyRoi(
+			byte kind, int off, int len,
+			MemorySegment vertsSeg, MemorySegment wkbSeg,
+			ImagePlane plane, WKBReader wkbReader) throws Exception {
+		if (kind == RustQpDataCodec.ROI_NONE)
+			return null;
+		if (kind == RustQpDataCodec.ROI_WKB_GEOMETRY) {
+			byte[] bytes = new byte[len];
+			MemorySegment.copy(wkbSeg, ValueLayout.JAVA_BYTE, off, bytes, 0, len);
+			Geometry geom = wkbReader.read(bytes);
+			return GeometryTools.geometryToROI(geom, plane);
+		}
+		return switch (kind) {
+			case RustQpDataCodec.ROI_POLYGON -> {
+				int n = len / 2;
+				double[] xs = new double[n];
+				double[] ys = new double[n];
+				for (int i = 0; i < n; i++) {
+					xs[i] = vertsSeg.getAtIndex(ValueLayout.JAVA_FLOAT, off + i * 2L);
+					ys[i] = vertsSeg.getAtIndex(ValueLayout.JAVA_FLOAT, off + i * 2L + 1L);
+				}
+				yield ROIs.createPolygonROI(xs, ys, plane);
+			}
+			case RustQpDataCodec.ROI_RECTANGLE -> ROIs.createRectangleROI(
+					vertsSeg.getAtIndex(ValueLayout.JAVA_FLOAT, off),
+					vertsSeg.getAtIndex(ValueLayout.JAVA_FLOAT, off + 1L),
+					vertsSeg.getAtIndex(ValueLayout.JAVA_FLOAT, off + 2L),
+					vertsSeg.getAtIndex(ValueLayout.JAVA_FLOAT, off + 3L),
+					plane);
+			case RustQpDataCodec.ROI_ELLIPSE -> ROIs.createEllipseROI(
+					vertsSeg.getAtIndex(ValueLayout.JAVA_FLOAT, off),
+					vertsSeg.getAtIndex(ValueLayout.JAVA_FLOAT, off + 1L),
+					vertsSeg.getAtIndex(ValueLayout.JAVA_FLOAT, off + 2L),
+					vertsSeg.getAtIndex(ValueLayout.JAVA_FLOAT, off + 3L),
+					plane);
+			case RustQpDataCodec.ROI_LINE -> ROIs.createLineROI(
+					vertsSeg.getAtIndex(ValueLayout.JAVA_FLOAT, off),
+					vertsSeg.getAtIndex(ValueLayout.JAVA_FLOAT, off + 1L),
+					vertsSeg.getAtIndex(ValueLayout.JAVA_FLOAT, off + 2L),
+					vertsSeg.getAtIndex(ValueLayout.JAVA_FLOAT, off + 3L),
+					plane);
+			case RustQpDataCodec.ROI_POINTS -> {
+				int n = len / 2;
+				List<Point2> pts = new ArrayList<>(n);
+				for (int i = 0; i < n; i++) {
+					pts.add(new Point2(
+							vertsSeg.getAtIndex(ValueLayout.JAVA_FLOAT, off + i * 2L),
+							vertsSeg.getAtIndex(ValueLayout.JAVA_FLOAT, off + i * 2L + 1L)));
+				}
+				yield ROIs.createPointsROI(pts, plane);
+			}
+			case RustQpDataCodec.ROI_POLYLINE -> {
+				int n = len / 2;
+				List<Point2> pts = new ArrayList<>(n);
+				for (int i = 0; i < n; i++) {
+					pts.add(new Point2(
+							vertsSeg.getAtIndex(ValueLayout.JAVA_FLOAT, off + i * 2L),
+							vertsSeg.getAtIndex(ValueLayout.JAVA_FLOAT, off + i * 2L + 1L)));
+				}
+				yield ROIs.createPolylineROI(pts, plane);
+			}
+			default -> null;
+		};
 	}
 
 }

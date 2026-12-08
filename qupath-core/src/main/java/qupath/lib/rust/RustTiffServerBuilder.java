@@ -29,7 +29,7 @@ public class RustTiffServerBuilder implements ImageServerBuilder<BufferedImage> 
 
     @Override
     public UriImageSupport<BufferedImage> checkImageSupport(URI uri, String... args) throws IOException {
-        if (!RustCore.isAvailable())
+        if (!RustCore.isAvailable() || uri == null)
             return null;
         RustTiffImageServer server = RustTiffImageServer.tryOpen(uri, args);
         if (server == null)

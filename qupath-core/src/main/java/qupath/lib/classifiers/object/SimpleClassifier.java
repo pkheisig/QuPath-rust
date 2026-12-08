@@ -59,6 +59,8 @@ class SimpleClassifier<T> extends AbstractObjectClassifier<T> {
 				pathObject.resetPathClass();
 			
 			var pathClass = function.apply(pathObject);
+			if (PathClassTools.isIgnoredClass(pathClass))
+				pathClass = null;
 			if (pathClass != null) {
 				var currentClass = pathObject.getPathClass();
 				if (currentClass == null)
@@ -76,12 +78,15 @@ class SimpleClassifier<T> extends AbstractObjectClassifier<T> {
 	
 	@Override
 	public Map<String, Integer> getMissingFeatures(ImageData<T> imageData, Collection<? extends PathObject> pathObjects) {
-		if (function instanceof ClassifyByMeasurementFunction) {
+		if (pathObjects == null)
+			pathObjects = getCompatibleObjects(imageData);
+		if (function instanceof ClassifyByMeasurementFunction cbmf) {
 			int nMissing = 0;
-			var name = ((ClassifyByMeasurementFunction)function).getMeasurement();
+			var name = cbmf.getMeasurement();
 			if (name != null) {
+				String alt = cbmf.getAltMeasurement();
 				for (var pathObject : pathObjects) {
-					if (!pathObject.getMeasurementList().containsKey(name))
+					if (ObjectClassifiers.resolveMeasurementName(pathObject.getMeasurementList(), name, alt) == null)
 						nMissing++;
 				}
 			}

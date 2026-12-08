@@ -142,6 +142,8 @@ public class OpenCVMLClassifier<T> extends AbstractObjectClassifier<T> {
 			logger.warn("No feature extractor! Cannot classify {} objects", pathObjects.size());
 			return 0;
 		}
+		if (pathObjects.isEmpty())
+			return 0;
 		
 		int counter = 0;
 		
@@ -232,7 +234,7 @@ public class OpenCVMLClassifier<T> extends AbstractObjectClassifier<T> {
 							pathClass = PathClassTools.mergeClasses(pathObject.getPathClass(), pathClass);
 							probability = Double.NaN;
 						}
-						reclassifiers.add(new Reclassifier(pathObject, pathClass, true, probability));							
+						reclassifiers.add(new Reclassifier(pathObject, pathClass, resetExistingClass, probability));							
 						row++;
 					}
 				}

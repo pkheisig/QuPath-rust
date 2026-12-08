@@ -45,11 +45,13 @@ import qupath.lib.common.ColorTools;
 import qupath.lib.display.AdditiveChannelInfo;
 import qupath.lib.display.ChannelDisplayInfo;
 import qupath.lib.display.ImageDisplay;
+import qupath.lib.display.SingleChannelDisplayInfo;
 import qupath.lib.gui.charts.ChartThresholdPane;
 import qupath.lib.gui.charts.HistogramChart;
 import qupath.lib.gui.prefs.PathPrefs;
 import qupath.lib.gui.tools.ColorToolsFX;
 
+import java.lang.ref.WeakReference;
 import java.text.DecimalFormat;
 import java.util.ArrayList;
 import java.util.List;
@@ -157,10 +159,19 @@ public class BrightnessContrastHistogramPane extends BorderPane {
         return maxValueProperty;
     }
 
-    private ImageDisplay lastHistogramDisplay;
-    private Object lastHistogramImageData;
-    private ChannelDisplayInfo lastHistogramChannel;
+    private WeakReference<ImageDisplay> lastHistogramDisplay = new WeakReference<>(null);
+    private WeakReference<Object> lastHistogramImageData = new WeakReference<>(null);
+    private WeakReference<ChannelDisplayInfo> lastHistogramChannel = new WeakReference<>(null);
     private boolean lastHistogramLog;
+
+    /**
+     * Clear cached histogram references so closed dialogs or image switches never retain stale {@code ImageData} instances.
+     */
+    public void clearCachedReferences() {
+        lastHistogramDisplay = new WeakReference<>(null);
+        lastHistogramImageData = new WeakReference<>(null);
+        lastHistogramChannel = new WeakReference<>(null);
+    }
 
     /**
      * Update the histogram to show the data for the given channel.
@@ -170,15 +181,17 @@ public class BrightnessContrastHistogramPane extends BorderPane {
     public void updateHistogram(ImageDisplay imageDisplay, ChannelDisplayInfo channelSelected) {
         boolean logMode = doLogCountsProperty().get();
         Object curImgData = imageDisplay != null ? imageDisplay.getImageData() : null;
-        if (imageDisplay != null && imageDisplay == lastHistogramDisplay
-                && curImgData == lastHistogramImageData
-                && channelSelected == lastHistogramChannel && logMode == lastHistogramLog
+        boolean mutableChannel = channelSelected instanceof SingleChannelDisplayInfo sc && sc.isMutable();
+        if (!mutableChannel
+                && imageDisplay != null && imageDisplay == lastHistogramDisplay.get()
+                && curImgData != null && curImgData == lastHistogramImageData.get()
+                && channelSelected == lastHistogramChannel.get() && logMode == lastHistogramLog
                 && !histogramChart.getHistogramData().isEmpty()) {
             return;
         }
-        lastHistogramDisplay = imageDisplay;
-        lastHistogramImageData = curImgData;
-        lastHistogramChannel = channelSelected;
+        lastHistogramDisplay = new WeakReference<>(imageDisplay);
+        lastHistogramImageData = new WeakReference<>(curImgData);
+        lastHistogramChannel = new WeakReference<>(channelSelected);
         lastHistogramLog = logMode;
         Histogram histogram;
         if (imageDisplay == null || channelSelected == null)

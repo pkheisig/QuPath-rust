@@ -129,12 +129,19 @@ class PathObjectTileCache implements PathObjectHierarchyListener {
 			this.cleanable = null;
 		}
 		PathObject objectAt(int idx) {
-			return objects != null ? objects[idx] : (sparseObjects != null ? sparseObjects.get(idx) : null);
+			if (objects != null)
+				return (idx >= 0 && idx < objects.length) ? objects[idx] : null;
+			return sparseObjects != null ? sparseObjects.get(idx) : null;
 		}
 		int[] query(float minX, float minY, float maxX, float maxY, int z, int t, int mask) {
-			return isStoreHandle
-					? qupath.lib.rust.RustCore.storeQuery(handle, minX, minY, maxX, maxY, z, t, mask)
-					: qupath.lib.rust.RustCore.spatialQuery(handle, minX, minY, maxX, maxY, z, t, mask);
+			try {
+				return isStoreHandle
+						? qupath.lib.rust.RustCore.storeQuery(handle, minX, minY, maxX, maxY, z, t, mask)
+						: qupath.lib.rust.RustCore.spatialQuery(handle, minX, minY, maxX, maxY, z, t, mask);
+			} finally {
+				java.lang.ref.Reference.reachabilityFence(this);
+				java.lang.ref.Reference.reachabilityFence(keepAlive);
+			}
 		}
 		void close() {
 			if (cleanable != null) cleanable.clean();
@@ -169,17 +176,22 @@ class PathObjectTileCache implements PathObjectHierarchyListener {
 				return Collections.emptyList();
 			float[] polyVerts = new float[nv * 2];
 			poly.copyCoordinatesInterleaved(polyVerts, 0);
-			int[] hits = qupath.lib.rust.RustCore.storeFilterPolygon(
-					rt.handle, poly.getZ(), poly.getT(), mask, polyVerts);
+			int[] hits;
+			try {
+				hits = qupath.lib.rust.RustCore.storeFilterPolygon(
+						rt.handle, poly.getZ(), poly.getT(), mask, polyVerts);
+			} finally {
+				java.lang.ref.Reference.reachabilityFence(rt);
+				java.lang.ref.Reference.reachabilityFence(rt.keepAlive);
+			}
 			if (hits == null)
 				return null;
 			if (hits.length == 0)
 				return Collections.emptyList();
 			List<PathObject> result = new java.util.ArrayList<>(hits.length);
-			PathObject[] arr = rt.objects;
 			for (int idx : hits) {
-				PathObject po = arr[idx];
-				if (po.getParent() != null || po.isRootObject()) {
+				PathObject po = rt.objectAt(idx);
+				if (po != null && (po.getParent() != null || po.isRootObject())) {
 					result.add(po);
 				}
 			}
@@ -227,12 +239,17 @@ class PathObjectTileCache implements PathObjectHierarchyListener {
 	}
 	
 	public void resetCache() {
-		isActive = false;
-		var old = rustTree;
-		rustTree = null;
-		if (old != null)
-			old.close();
-		logger.trace("Cache reset!");
+		w.lock();
+		try {
+			isActive = false;
+			var old = rustTree;
+			rustTree = null;
+			if (old != null)
+				old.close();
+			logger.trace("Cache reset!");
+		} finally {
+			w.unlock();
+		}
 	}
 
 	private static byte objectKindCode(PathObject obj) {
@@ -270,11 +287,18 @@ class PathObjectTileCache implements PathObjectHierarchyListener {
 //	int cacheCounter = 0;
 
 	private void constructCache(Class<? extends PathObject> limitToClass) {
+		// Materialize any lazy Rust detections BEFORE acquiring w.lock() to prevent AB-BA deadlock
+		// with RustLazyHierarchyBacking.materializeInto() -> attachRustStore() -> w.lock()
+		if (limitToClass == null && !rwl.isWriteLockedByCurrentThread()) {
+			hierarchy.ensureMaterialized();
+		}
 		w.lock();
 		try {
+			if (limitToClass == null && isActive) {
+				return;
+			}
 	//		logger.info("Skipping cache reconstruction...");
 			long startTime = System.currentTimeMillis();
-			isActive = true;
 			if (limitToClass == null && qupath.lib.rust.RustCore.isAvailable()) {
 				var old = rustTree;
 				rustTree = null;
@@ -307,6 +331,7 @@ class PathObjectTileCache implements PathObjectHierarchyListener {
 				long handle = qupath.lib.rust.RustCore.spatialBuild(ids, kinds, zs, ts, bounds);
 				if (handle != 0L) {
 					rustTree = new RustTreeHolder(handle, arr);
+					isActive = true;
 					long endTime = System.currentTimeMillis();
 					logger.debug("Rust R*-tree built for {} objects in {} ms", n, endTime - startTime);
 					return;
@@ -316,7 +341,8 @@ class PathObjectTileCache implements PathObjectHierarchyListener {
 				map.clear();
 			else
 				map.remove(limitToClass);
-			addToCache(hierarchy.getRootObject(), true, limitToClass);
+			addToCacheInternal(hierarchy.getRootObject(), true, limitToClass);
+			isActive = true;
 			long endTime = System.currentTimeMillis();
             logger.debug("Cache reconstructed in {} ms", endTime - startTime);
 		} finally {
@@ -347,7 +373,10 @@ class PathObjectTileCache implements PathObjectHierarchyListener {
 		// If the cache isn't active, we can ignore this... it will be constructed when it is needed
 		if (!isActive())
 			return;
+		addToCacheInternal(pathObject, includeChildren, limitToClass);
+	}
 
+	private void addToCacheInternal(PathObject pathObject, boolean includeChildren, Class<? extends PathObject> limitToClass) {
 		if (pathObject.hasROI()) {
 			Class<? extends PathObject> cls = pathObject.getClass();
 			if (limitToClass == null || cls == limitToClass) {
@@ -360,7 +389,7 @@ class PathObjectTileCache implements PathObjectHierarchyListener {
 		// Add the children
 		if (includeChildren && !(pathObject instanceof TemporaryObject) && pathObject.hasChildObjects()) {
 			for (PathObject child : pathObject.getChildObjectsAsArray())
-				addToCache(child, includeChildren, limitToClass);
+				addToCacheInternal(child, includeChildren, limitToClass);
 		}
 	}
 
@@ -458,6 +487,7 @@ class PathObjectTileCache implements PathObjectHierarchyListener {
 			constructCache(pathObject.getClass());
 		} else {
 			// If we need to remove multiple objects, better to just rebuild the entire cache
+			isActive = false;
 			constructCache(null);
 		}
 	}
@@ -481,8 +511,29 @@ class PathObjectTileCache implements PathObjectHierarchyListener {
 	 * @param includeSubclasses true if subclasses of the specified class should be included
 	 * @return
 	 */
+	private static boolean isNonDetectionQuery(Class<? extends PathObject> cls) {
+		return cls != null
+				&& (qupath.lib.objects.PathAnnotationObject.class.isAssignableFrom(cls)
+						|| qupath.lib.objects.TMACoreObject.class.isAssignableFrom(cls));
+	}
+
+	/**
+	 * Atomically query unique objects for a region, using a zero-hash ArrayList when served by the Rust index
+	 * and a deduplicating HashSet when served by the JTS Quadtree fallback (eliminating check-then-lock races).
+	 */
+	Collection<PathObject> getUniqueObjectsForRegion(Class<? extends PathObject> cls, ImageRegion region, boolean includeSubclasses) {
+		return getObjectsForRegionImpl(cls, region, null, includeSubclasses, true);
+	}
+
 	public Collection<PathObject> getObjectsForRegion(Class<? extends PathObject> cls, ImageRegion region, Collection<PathObject> pathObjects, boolean includeSubclasses) {
-		if (cls != qupath.lib.objects.PathAnnotationObject.class && cls != qupath.lib.objects.TMACoreObject.class) {
+		return getObjectsForRegionImpl(cls, region, pathObjects, includeSubclasses, false);
+	}
+
+	private Collection<PathObject> getObjectsForRegionImpl(
+			Class<? extends PathObject> cls, ImageRegion region, Collection<PathObject> pathObjects,
+			boolean includeSubclasses, boolean preferListForRust) {
+		boolean nonDetQuery = isNonDetectionQuery(cls);
+		if (!nonDetQuery) {
 			hierarchy.ensureMaterialized();
 		}
 		ensureCacheConstructed();
@@ -495,6 +546,34 @@ class PathObjectTileCache implements PathObjectHierarchyListener {
 		try {
 			var rt = rustTree;
 			if (rt != null) {
+				// Zero-wait fast path for annotations/TMA cores in sparse lazy mode:
+				// scan sparseObjects directly in Java (< 0.05 ms) without blocking on RustCore.storeQuery / OnceLock R*-tree build!
+				if (rt.objects == null && rt.sparseObjects != null && nonDetQuery) {
+					for (PathObject po : rt.sparseObjects.values()) {
+						if (po == null) continue;
+						if (!(includeSubclasses ? cls.isInstance(po) : po.getClass() == cls))
+							continue;
+						ROI roi = po.getROI();
+						if (roi == null) continue;
+						if (po.getParent() == null && !po.isRootObject()) continue;
+						if (region != null) {
+							if (roi.getZ() != z || roi.getT() != t)
+								continue;
+							double bx = roi.getBoundsX();
+							double by = roi.getBoundsY();
+							if (bx > region.getMaxX() || (bx + roi.getBoundsWidth()) < region.getMinX()
+									|| by > region.getMaxY() || (by + roi.getBoundsHeight()) < region.getMinY())
+								continue;
+						}
+						if (pathObjects == null) {
+							pathObjects = preferListForRust
+									? new java.util.ArrayList<>(Math.max(16, rt.sparseObjects.size()))
+									: new HashSet<>(Math.max(16, rt.sparseObjects.size() * 2));
+						}
+						pathObjects.add(po);
+					}
+					return pathObjects == null ? Collections.emptySet() : pathObjects;
+				}
 				int mask = classKindMask(cls, includeSubclasses);
 				float minX = region == null ? -Float.MAX_VALUE : region.getMinX();
 				float minY = region == null ? -Float.MAX_VALUE : region.getMinY();
@@ -504,8 +583,11 @@ class PathObjectTileCache implements PathObjectHierarchyListener {
 				if (hits != null) {
 					if (hits.length == 0)
 						return pathObjects == null ? Collections.emptySet() : pathObjects;
-					if (pathObjects == null)
-						pathObjects = new HashSet<>(Math.max(16, hits.length * 2));
+					if (pathObjects == null) {
+						pathObjects = preferListForRust
+								? new java.util.ArrayList<>(hits.length)
+								: new HashSet<>(Math.max(16, hits.length * 2));
+					}
 					for (int idx : hits) {
 						PathObject po = rt.objectAt(idx);
 						if (po == null) continue;
@@ -553,6 +635,10 @@ class PathObjectTileCache implements PathObjectHierarchyListener {
 	}
 	
 	public boolean hasObjectsForRegion(Class<? extends PathObject> cls, ImageRegion region, boolean includeSubclasses) {
+		boolean nonDetQuery = isNonDetectionQuery(cls);
+		if (cls != null && classKindMask(cls, includeSubclasses) == 0 && !nonDetQuery) {
+			hierarchy.ensureMaterialized();
+		}
 		ensureCacheConstructed();
 		
 		var envelope = region == null ? MAX_ENVELOPE : getEnvelope(region);
@@ -563,6 +649,24 @@ class PathObjectTileCache implements PathObjectHierarchyListener {
 		try {
 			var rt = rustTree;
 			if (rt != null) {
+				// Zero-wait fast path for annotations/TMA cores in sparse lazy mode
+				if (rt.objects == null && rt.sparseObjects != null && nonDetQuery) {
+					for (PathObject po : rt.sparseObjects.values()) {
+						if (po == null) continue;
+						if (!(includeSubclasses ? cls.isInstance(po) : po.getClass() == cls))
+							continue;
+						ROI roi = po.getROI();
+						if (roi == null) continue;
+						if (po.getParent() == null && !po.isRootObject()) continue;
+						if (region == null)
+							return true;
+						if (roi.getZ() != z || roi.getT() != t)
+							continue;
+						if (region.intersects(roi.getBoundsX(), roi.getBoundsY(), roi.getBoundsWidth(), roi.getBoundsHeight()))
+							return true;
+					}
+					return false;
+				}
 				int mask = classKindMask(cls, includeSubclasses);
 				float minX = region == null ? -Float.MAX_VALUE : region.getMinX();
 				float minY = region == null ? -Float.MAX_VALUE : region.getMinY();
@@ -574,10 +678,9 @@ class PathObjectTileCache implements PathObjectHierarchyListener {
 						return false;
 					if (cls == null || mask != 0)
 						return true;
-					PathObject[] arr = rt.objects;
 					for (int idx : hits) {
-						PathObject po = arr[idx];
-						if (includeSubclasses ? cls.isInstance(po) : po.getClass() == cls)
+						PathObject po = rt.objectAt(idx);
+						if (po != null && (includeSubclasses ? cls.isInstance(po) : po.getClass() == cls))
 							return true;
 					}
 					return false;
@@ -615,6 +718,11 @@ class PathObjectTileCache implements PathObjectHierarchyListener {
 		w.lock();
 		try {
 			if (rustTree != null) {
+				if (!event.isStructureChangeEvent()
+						&& (event.getEventType() == HierarchyEventType.CHANGE_CLASSIFICATION
+								|| event.getEventType() == HierarchyEventType.CHANGE_MEASUREMENTS)) {
+					return;
+				}
 				if (!event.isChanging())
 					resetCache();
 				return;

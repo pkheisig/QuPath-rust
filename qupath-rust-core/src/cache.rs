@@ -14,24 +14,90 @@
 
 use parking_lot::Mutex;
 use rayon::prelude::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::os::raw::c_char;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{mpsc, Arc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::tiff::ChannelStatsJson;
 use crate::{cstr_to_str, string_to_c};
 
 const QPOV_MAGIC: &[u8; 8] = b"QPOV0001";
-const DEFAULT_DISK_CAP_BYTES: u64 = 8 * 1024 * 1024 * 1024; // 8 GiB
+const DEFAULT_DISK_CAP_BYTES: u64 = 16 * 1024 * 1024 * 1024; // 16 GiB
 const DEFAULT_RAM_CAP_FALLBACK_BYTES: usize = 1024 * 1024 * 1024; // 1 GiB fallback if RAM detection fails
+const BG_DISK_QUEUE_CAP: usize = 16;
 
 static CACHE_DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
 static WRITE_COUNTER: AtomicU64 = AtomicU64::new(0);
+static IO_POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
+
+struct DiskWriterState {
+    tx: mpsc::SyncSender<(PathBuf, Arc<OverviewData>)>,
+    pending: Arc<Mutex<HashSet<PathBuf>>>,
+}
+
+static BG_DISK_WRITER: OnceLock<DiskWriterState> = OnceLock::new();
+
+/// Dedicated bounded Rayon thread pool (6–8 threads) for SMB/TIFF I/O so slow network reads
+/// never starve the global compute pool (`compositor`, `qpdata`, stats) or work-steal onto JavaFX.
+pub(crate) fn io_pool() -> &'static rayon::ThreadPool {
+    IO_POOL.get_or_init(|| {
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get().clamp(6, 8))
+            .unwrap_or(6);
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .thread_name(|i| format!("qupath-io-{i}"))
+            .build()
+            .expect("failed to create QuPath IO thread pool")
+    })
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn normalize_windows_path_str(s: &str) -> Option<String> {
+    if s.len() < 240 || s.starts_with(r"\\?\") || s.starts_with(r"\\.\") {
+        return None;
+    }
+    let normalized = if s.contains('/') {
+        s.replace('/', "\\")
+    } else {
+        s.to_string()
+    };
+    if normalized.starts_with(r"\\?\") || normalized.starts_with(r"\\.\") {
+        return Some(normalized);
+    }
+    if let Some(unc_rest) = normalized.strip_prefix(r"\\") {
+        Some(format!(r"\\?\UNC\{unc_rest}"))
+    } else {
+        let b = normalized.as_bytes();
+        if b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\' {
+            Some(format!(r"\\?\{normalized}"))
+        } else {
+            None
+        }
+    }
+}
+
+/// Normalize long paths on Windows (`>= 240` chars) to extended-length `\\?\` / `\\?\UNC\` syntax
+/// to bypass legacy 260-char `MAX_PATH` limits on deep SMB shares and project trees.
+#[cfg(target_os = "windows")]
+pub(crate) fn normalize_os_path(p: &Path) -> PathBuf {
+    if let Some(s) = p.to_str() {
+        if let Some(ext) = normalize_windows_path_str(s) {
+            return PathBuf::from(ext);
+        }
+    }
+    p.to_path_buf()
+}
+
+#[cfg(not(target_os = "windows"))]
+pub(crate) fn normalize_os_path(p: &Path) -> PathBuf {
+    p.to_path_buf()
+}
 
 /// Decoded lowest-resolution overview planes + precomputed channel stats kept resident in Rust off-heap RAM.
 pub struct OverviewData {
@@ -74,8 +140,8 @@ pub fn cache_root() -> Option<&'static Path> {
             } else {
                 default_cache_dir()?
             };
-            let _ = fs::create_dir_all(dir.join("overview"));
-            let _ = fs::create_dir_all(dir.join("qpdata"));
+            let _ = fs::create_dir_all(normalize_os_path(&dir.join("overview")));
+            let _ = fs::create_dir_all(normalize_os_path(&dir.join("qpdata")));
             Some(dir)
         })
         .as_deref()
@@ -278,7 +344,8 @@ pub fn overview_cache_path(
 /// Read a cached overview + channel stats from local NVMe (`ov_<hash>.qpov`).
 /// Decompresses all channels in parallel with Rayon.
 pub fn load_overview_disk(path: &Path) -> Option<OverviewData> {
-    let data = fs::read(path).ok()?;
+    let os_path = normalize_os_path(path);
+    let data = fs::read(&os_path).ok()?;
     if data.len() < 40 || &data[0..8] != QPOV_MAGIC {
         return None;
     }
@@ -353,18 +420,46 @@ pub fn load_overview_disk(path: &Path) -> Option<OverviewData> {
     })
 }
 
-/// Asynchronously compress and atomically persist an `OverviewData` to local NVMe.
+fn bg_disk_writer() -> &'static DiskWriterState {
+    BG_DISK_WRITER.get_or_init(|| {
+        let (tx, rx) = mpsc::sync_channel::<(PathBuf, Arc<OverviewData>)>(BG_DISK_QUEUE_CAP);
+        let pending = Arc::new(Mutex::new(HashSet::<PathBuf>::new()));
+        let pending_worker = Arc::clone(&pending);
+        let _ = std::thread::Builder::new()
+            .name("qupath-cache-writer".into())
+            .spawn(move || {
+                while let Ok((path, ov)) = rx.recv() {
+                    let os_path = normalize_os_path(&path);
+                    if !os_path.exists() {
+                        let _ = save_overview_disk_sync(&path, &ov);
+                        let n = WRITE_COUNTER.fetch_add(1, Ordering::Relaxed);
+                        if n % 16 == 15 {
+                            maybe_prune_disk_cache();
+                        }
+                    }
+                    pending_worker.lock().remove(&path);
+                }
+            });
+        DiskWriterState { tx, pending }
+    })
+}
+
+/// Asynchronously compress and atomically persist an `OverviewData` to local NVMe via a single
+/// dedicated bounded background writer thread (coalescing duplicates and dropping if full).
 pub fn save_overview_disk_async(path: PathBuf, ov: Arc<OverviewData>) {
-    if path.exists() {
+    if normalize_os_path(&path).exists() {
         return;
     }
-    std::thread::spawn(move || {
-        let _ = save_overview_disk_sync(&path, &ov);
-        let n = WRITE_COUNTER.fetch_add(1, Ordering::Relaxed);
-        if n % 16 == 15 {
-            maybe_prune_disk_cache();
+    let state = bg_disk_writer();
+    {
+        let mut pend = state.pending.lock();
+        if !pend.insert(path.clone()) {
+            return;
         }
-    });
+    }
+    if state.tx.try_send((path.clone(), ov)).is_err() {
+        state.pending.lock().remove(&path);
+    }
 }
 
 fn save_overview_disk_sync(path: &Path, ov: &OverviewData) -> std::io::Result<()> {
@@ -373,24 +468,23 @@ fn save_overview_disk_sync(path: &Path, ov: &OverviewData) -> std::io::Result<()
     if ov.planes.len() < plane_bytes * nc {
         return Ok(());
     }
-    // Compress all channels in parallel with fast Zstd level 1
-    let compressed: Result<Vec<Vec<u8>>, std::io::Error> = (0..nc)
-        .into_par_iter()
-        .map(|c| {
-            let src = &ov.planes[c * plane_bytes..(c + 1) * plane_bytes];
-            zstd::bulk::compress(src, 1).map_err(std::io::Error::other)
-        })
-        .collect();
-    let compressed = compressed?;
+    // Compress channels sequentially on the dedicated background writer thread (never contend on Rayon global pool!)
+    let mut compressed: Vec<Vec<u8>> = Vec::with_capacity(nc);
+    for c in 0..nc {
+        let src = &ov.planes[c * plane_bytes..(c + 1) * plane_bytes];
+        compressed.push(zstd::bulk::compress(src, 1).map_err(std::io::Error::other)?);
+    }
 
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+        fs::create_dir_all(normalize_os_path(parent))?;
     }
     let pid = std::process::id();
     let uniq = WRITE_COUNTER.fetch_add(1, Ordering::Relaxed);
     let tmp = path.with_extension(format!("qpov.{pid}.{uniq}.tmp"));
+    let tmp_os = normalize_os_path(&tmp);
+    let dst_os = normalize_os_path(path);
     {
-        let mut f = fs::File::create(&tmp)?;
+        let mut f = fs::File::create(&tmp_os)?;
         f.write_all(QPOV_MAGIC)?;
         f.write_all(&(ov.level as u32).to_le_bytes())?;
         f.write_all(&ov.width.to_le_bytes())?;
@@ -409,8 +503,8 @@ fn save_overview_disk_sync(path: &Path, ov: &OverviewData) -> std::io::Result<()
         }
         f.flush()?;
     }
-    let _ = fs::rename(&tmp, path).or_else(|_| {
-        let _ = fs::remove_file(&tmp);
+    let _ = fs::rename(&tmp_os, &dst_os).or_else(|_| {
+        let _ = fs::remove_file(&tmp_os);
         Ok::<(), std::io::Error>(())
     });
     Ok(())
@@ -424,7 +518,7 @@ fn maybe_prune_disk_cache() {
     let mut total: u64 = 0;
 
     for sub in ["overview", "qpdata"] {
-        let dir = root.join(sub);
+        let dir = normalize_os_path(&root.join(sub));
         let Ok(rd) = fs::read_dir(&dir) else { continue };
         for ent in rd.flatten() {
             let p = ent.path();
@@ -446,7 +540,7 @@ fn maybe_prune_disk_cache() {
         if total <= target {
             break;
         }
-        if fs::remove_file(&p).is_ok() {
+        if fs::remove_file(normalize_os_path(&p)).is_ok() {
             total = total.saturating_sub(sz);
         }
     }
@@ -488,46 +582,58 @@ pub fn get_overview_ram(handle_id: u64, z: u32, t: u32) -> Option<Arc<OverviewDa
 }
 
 pub fn put_overview_ram(handle_id: u64, z: u32, t: u32, ov: Arc<OverviewData>) {
-    let mut guard = overview_ram().lock();
-    let key = (handle_id, z, t);
-    let new_sz = ov.byte_size();
-    if let Some((_, old)) = guard.map.remove(&key) {
-        guard.total_bytes = guard.total_bytes.saturating_sub(old.byte_size());
-    }
-    // Evict LRU entries while over budget
-    while guard.total_bytes + new_sz > guard.max_bytes && !guard.map.is_empty() {
-        let eldest = guard
-            .map
-            .iter()
-            .min_by_key(|(_, (tk, _))| *tk)
-            .map(|(k, _)| *k);
-        if let Some(ek) = eldest {
-            if let Some((_, old)) = guard.map.remove(&ek) {
-                guard.total_bytes = guard.total_bytes.saturating_sub(old.byte_size());
-            }
-        } else {
-            break;
+    let mut evicted: Vec<Arc<OverviewData>> = Vec::new();
+    {
+        let mut guard = overview_ram().lock();
+        let key = (handle_id, z, t);
+        let new_sz = ov.byte_size();
+        if let Some((_, old)) = guard.map.remove(&key) {
+            guard.total_bytes = guard.total_bytes.saturating_sub(old.byte_size());
+            evicted.push(old);
         }
+        // Evict LRU entries while over budget
+        while guard.total_bytes + new_sz > guard.max_bytes && !guard.map.is_empty() {
+            let eldest = guard
+                .map
+                .iter()
+                .min_by_key(|(_, (tk, _))| *tk)
+                .map(|(k, _)| *k);
+            if let Some(ek) = eldest {
+                if let Some((_, old)) = guard.map.remove(&ek) {
+                    guard.total_bytes = guard.total_bytes.saturating_sub(old.byte_size());
+                    evicted.push(old);
+                }
+            } else {
+                break;
+            }
+        }
+        guard.tick += 1;
+        let tk = guard.tick;
+        guard.total_bytes += new_sz;
+        guard.map.insert(key, (tk, ov));
     }
-    guard.tick += 1;
-    let tk = guard.tick;
-    guard.total_bytes += new_sz;
-    guard.map.insert(key, (tk, ov));
+    // Drop evicted OverviewData outside the lock so freeing 40–500 MB buffers never blocks callers.
+    drop(evicted);
 }
 
 pub fn evict_handle_ram(handle_id: u64) {
-    let mut guard = overview_ram().lock();
-    let keys: Vec<(u64, u32, u32)> = guard
-        .map
-        .keys()
-        .copied()
-        .filter(|(h, _, _)| *h == handle_id)
-        .collect();
-    for k in keys {
-        if let Some((_, old)) = guard.map.remove(&k) {
-            guard.total_bytes = guard.total_bytes.saturating_sub(old.byte_size());
+    let mut evicted: Vec<Arc<OverviewData>> = Vec::new();
+    {
+        let mut guard = overview_ram().lock();
+        let keys: Vec<(u64, u32, u32)> = guard
+            .map
+            .keys()
+            .copied()
+            .filter(|(h, _, _)| *h == handle_id)
+            .collect();
+        for k in keys {
+            if let Some((_, old)) = guard.map.remove(&k) {
+                guard.total_bytes = guard.total_bytes.saturating_sub(old.byte_size());
+                evicted.push(old);
+            }
         }
     }
+    drop(evicted);
 }
 
 /// Return the local NVMe cache path for a `.qpdata` file's `.qprust` sidecar (keyed by path + size + mtime).
@@ -551,4 +657,54 @@ pub unsafe extern "C" fn qupath_cache_qprust_path(
     ]);
     let dest = root.join("qpdata").join(format!("qp_{key}.qprust"));
     string_to_c(dest.to_string_lossy().into_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_max_path_normalization() {
+        let short = r"C:\short\slide.ome.tif";
+        assert_eq!(normalize_windows_path_str(short), None);
+
+        let long_drive = format!(r"C:\{}\slide.ome.tif", "a".repeat(250));
+        assert_eq!(
+            normalize_windows_path_str(&long_drive),
+            Some(format!(r"\\?\{long_drive}"))
+        );
+
+        let long_drive_fwd = format!("C:/{}/slide.ome.tif", "b".repeat(250));
+        assert_eq!(
+            normalize_windows_path_str(&long_drive_fwd),
+            Some(format!(r"\\?\C:\{}\slide.ome.tif", "b".repeat(250)))
+        );
+
+        let long_unc = format!(r"\\server\share\{}\slide.ome.tif", "c".repeat(250));
+        assert_eq!(
+            normalize_windows_path_str(&long_unc),
+            Some(format!(r"\\?\UNC\server\share\{}\slide.ome.tif", "c".repeat(250)))
+        );
+
+        let long_unc_fwd = format!("//server/share/{}/slide.ome.tif", "d".repeat(250));
+        assert_eq!(
+            normalize_windows_path_str(&long_unc_fwd),
+            Some(format!(r"\\?\UNC\server\share\{}\slide.ome.tif", "d".repeat(250)))
+        );
+
+        let already_ext = format!(r"\\?\C:\{}\slide.ome.tif", "e".repeat(250));
+        assert_eq!(normalize_windows_path_str(&already_ext), None);
+
+        let device_ns = format!(r"\\.\pipe\{}", "f".repeat(250));
+        assert_eq!(normalize_windows_path_str(&device_ns), None);
+    }
+
+    #[test]
+    fn io_pool_is_bounded_and_isolated() {
+        let n = io_pool().current_num_threads();
+        assert!((6..=8).contains(&n), "expected 6..=8 IO threads, got {n}");
+        let name = io_pool().install(|| std::thread::current().name().unwrap_or("").to_string());
+        assert!(name.starts_with("qupath-io-"), "unexpected IO thread name: {name}");
+        assert_eq!(DEFAULT_DISK_CAP_BYTES, 16 * 1024 * 1024 * 1024);
+    }
 }

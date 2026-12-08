@@ -1255,39 +1255,49 @@ public class GuiTools {
 		int dstW = Math.max(1, targetWidth);
 		int dstH = Math.max(1, targetHeight);
 		// Fast single-pass 2x2-averaged direct downscale for int-backed RGB/ARGB images (~0.1 ms vs 50+ ms multi-pass Java2D!)
-		var db = img.getRaster().getDataBuffer();
+		var raster = img.getRaster();
+		var db = raster.getDataBuffer();
 		int imgType = img.getType();
-		if (db instanceof java.awt.image.DataBufferInt dbi
+		if (raster.getParent() == null
+				&& db instanceof java.awt.image.DataBufferInt dbi
+				&& dbi.getOffset() == 0
+				&& raster.getSampleModel() instanceof java.awt.image.SinglePixelPackedSampleModel sp
+				&& sp.getScanlineStride() == srcW
 				&& (imgType == BufferedImage.TYPE_INT_RGB || imgType == BufferedImage.TYPE_INT_ARGB || imgType == BufferedImage.TYPE_INT_ARGB_PRE)
 				&& (srcW > dstW || srcH > dstH)) {
 			int[] src = dbi.getData();
-			int[] dst = new int[dstW * dstH];
-			boolean opaque = (imgType == BufferedImage.TYPE_INT_RGB);
-			double sx = (double) srcW / dstW;
-			double sy = (double) srcH / dstH;
-			for (int y = 0; y < dstH; y++) {
-				int y0 = Math.min(srcH - 1, (int) (y * sy));
-				int y1 = Math.min(srcH - 1, (int) ((y + 0.5) * sy));
-				int row0 = y0 * srcW;
-				int row1 = y1 * srcW;
-				int dstRow = y * dstW;
-				for (int x = 0; x < dstW; x++) {
-					int x0 = Math.min(srcW - 1, (int) (x * sx));
-					int x1 = Math.min(srcW - 1, (int) ((x + 0.5) * sx));
-					int p00 = src[row0 + x0];
-					int p01 = src[row0 + x1];
-					int p10 = src[row1 + x0];
-					int p11 = src[row1 + x1];
-					int r = (((p00 >> 16) & 0xFF) + ((p01 >> 16) & 0xFF) + ((p10 >> 16) & 0xFF) + ((p11 >> 16) & 0xFF) + 2) >> 2;
-					int g = (((p00 >> 8) & 0xFF) + ((p01 >> 8) & 0xFF) + ((p10 >> 8) & 0xFF) + ((p11 >> 8) & 0xFF) + 2) >> 2;
-					int b = ((p00 & 0xFF) + (p01 & 0xFF) + (p10 & 0xFF) + (p11 & 0xFF) + 2) >> 2;
-					int a = opaque ? 255 : ((((p00 >>> 24) & 0xFF) + ((p01 >>> 24) & 0xFF) + ((p10 >>> 24) & 0xFF) + ((p11 >>> 24) & 0xFF) + 2) >> 2);
-					dst[dstRow + x] = (a << 24) | (r << 16) | (g << 8) | b;
+			if (src.length >= (long) srcW * srcH) {
+				int[] dst = new int[dstW * dstH];
+				boolean opaque = (imgType == BufferedImage.TYPE_INT_RGB);
+				double sx = (double) srcW / dstW;
+				double sy = (double) srcH / dstH;
+				for (int y = 0; y < dstH; y++) {
+					int y0 = Math.min(srcH - 1, (int) (y * sy));
+					int y1 = Math.min(srcH - 1, (int) ((y + 0.5) * sy));
+					int row0 = y0 * srcW;
+					int row1 = y1 * srcW;
+					int dstRow = y * dstW;
+					for (int x = 0; x < dstW; x++) {
+						int x0 = Math.min(srcW - 1, (int) (x * sx));
+						int x1 = Math.min(srcW - 1, (int) ((x + 0.5) * sx));
+						int p00 = src[row0 + x0];
+						int p01 = src[row0 + x1];
+						int p10 = src[row1 + x0];
+						int p11 = src[row1 + x1];
+						int r = (((p00 >> 16) & 0xFF) + ((p01 >> 16) & 0xFF) + ((p10 >> 16) & 0xFF) + ((p11 >> 16) & 0xFF) + 2) >> 2;
+						int g = (((p00 >> 8) & 0xFF) + ((p01 >> 8) & 0xFF) + ((p10 >> 8) & 0xFF) + ((p11 >> 8) & 0xFF) + 2) >> 2;
+						int b = ((p00 & 0xFF) + (p01 & 0xFF) + (p10 & 0xFF) + (p11 & 0xFF) + 2) >> 2;
+						int a = opaque ? 255 : ((((p00 >>> 24) & 0xFF) + ((p01 >>> 24) & 0xFF) + ((p10 >>> 24) & 0xFF) + ((p11 >>> 24) & 0xFF) + 2) >> 2);
+						dst[dstRow + x] = (a << 24) | (r << 16) | (g << 8) | b;
+					}
 				}
+				WritableImage wi = new WritableImage(dstW, dstH);
+				var pixelFormat = (imgType == BufferedImage.TYPE_INT_ARGB_PRE)
+						? javafx.scene.image.PixelFormat.getIntArgbPreInstance()
+						: javafx.scene.image.PixelFormat.getIntArgbInstance();
+				wi.getPixelWriter().setPixels(0, 0, dstW, dstH, pixelFormat, dst, 0, dstW);
+				return wi;
 			}
-			WritableImage wi = new WritableImage(dstW, dstH);
-			wi.getPixelWriter().setPixels(0, 0, dstW, dstH, javafx.scene.image.PixelFormat.getIntArgbInstance(), dst, 0, dstW);
-			return wi;
 		}
 
 		int type = (img.getTransparency() == Transparency.OPAQUE) ?

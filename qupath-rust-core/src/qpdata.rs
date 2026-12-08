@@ -129,7 +129,8 @@ pub struct QpRustStore {
 
 impl QpRustStore {
     pub fn open(path: &Path, expected_src_size: u64, expected_src_mtime_ms: u64) -> Result<Self, String> {
-        let file = File::open(path).map_err(|e| format!("open .qprust failed: {e}"))?;
+        let os_path = crate::cache::normalize_os_path(path);
+        let file = File::open(&os_path).map_err(|e| format!("open .qprust failed: {e}"))?;
         let mmap = unsafe { Mmap::map(&file).map_err(|e| format!("mmap .qprust failed: {e}"))? };
         let hdr_size = std::mem::size_of::<FileHeader>();
         if mmap.len() < hdr_size {
@@ -322,7 +323,9 @@ pub unsafe extern "C" fn qupath_store_write(
         reserved: [0; 2],
     };
 
-    let tmp_path = format!("{path_str}.tmp.{}", std::process::id());
+    let tmp_path_raw = format!("{path_str}.tmp.{}", std::process::id());
+    let tmp_path = crate::cache::normalize_os_path(Path::new(&tmp_path_raw));
+    let dst_path = crate::cache::normalize_os_path(Path::new(path_str));
     let write_res = (|| -> std::io::Result<()> {
         let mut f = std::io::BufWriter::with_capacity(4 * 1024 * 1024, File::create(&tmp_path)?);
         let zeros = [0u8; 8];
@@ -367,7 +370,7 @@ pub unsafe extern "C" fn qupath_store_write(
         let _ = fs::remove_file(&tmp_path);
         return -2;
     }
-    if fs::rename(&tmp_path, path_str).is_err() {
+    if fs::rename(&tmp_path, &dst_path).is_err() {
         let _ = fs::remove_file(&tmp_path);
         return -3;
     }
@@ -992,8 +995,23 @@ pub unsafe extern "C" fn qupath_store_rasterize_tile(
                 }
             }
             if show_nuclei && o.nuc_kind != ROI_NONE {
+                // Non-polygon nucleus ROIs (Rectangle/Ellipse) store [x, y, width, height] in verts[nuc_off..nuc_off+4]
+                let (n_min_x, n_min_y, n_max_x, n_max_y) =
+                    if matches!(o.nuc_kind, ROI_RECTANGLE | ROI_ELLIPSE)
+                        && o.nuc_len >= 4
+                        && (o.nuc_off as usize).saturating_add(4) <= verts.len()
+                    {
+                        let n0 = o.nuc_off as usize;
+                        let nx = verts[n0];
+                        let ny = verts[n0 + 1];
+                        let nw = verts[n0 + 2];
+                        let nh = verts[n0 + 3];
+                        (nx, ny, nx + nw, ny + nh)
+                    } else {
+                        (o.min_x, o.min_y, o.max_x, o.max_y)
+                    };
                 if !draw_roi(
-                    o.nuc_kind, o.nuc_off, o.nuc_len, o.min_x, o.min_y, o.max_x, o.max_y,
+                    o.nuc_kind, o.nuc_off, o.nuc_len, n_min_x, n_min_y, n_max_x, n_max_y,
                     out, &mut xs_buf, &mut ys_buf, &mut nodes, &mut rect_verts,
                 ) {
                     return -9;
@@ -1017,4 +1035,110 @@ pub unsafe extern "C" fn qupath_store_rasterize_tile(
 #[unsafe(no_mangle)]
 pub extern "C" fn qupath_store_close(handle_id: u64) {
     store_reg().write().remove(&handle_id);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::CString;
+
+    #[test]
+    fn rasterize_non_polygon_nucleus_uses_nuc_verts_not_cell_bounds() {
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!("qupath_test_nuc_bounds_{}.qprust", std::process::id()));
+        let path_c = CString::new(path.to_string_lossy().as_bytes()).unwrap();
+
+        // Cell ROI: rectangle at (10, 10, 80, 80) -> [10..90, 10..90]
+        // Nucleus ROI: rectangle at (40, 40, 20, 20) -> [40..60, 40..60]
+        let verts: [f32; 8] = [
+            10.0, 10.0, 80.0, 80.0, // roi_off = 0, roi_len = 4
+            40.0, 40.0, 20.0, 20.0, // nuc_off = 4, nuc_len = 4
+        ];
+        let obj = CompactObject {
+            uuid_hi: 1,
+            uuid_lo: 2,
+            parent_idx: -1,
+            class_idx: -1,
+            color: 0,
+            z: 0,
+            t: 0,
+            roi_off: 0,
+            roi_len: 4,
+            nuc_off: 4,
+            nuc_len: 4,
+            meas_schema_idx: -1,
+            meas_off: 0,
+            meas_len: 0,
+            min_x: 10.0,
+            min_y: 10.0,
+            max_x: 90.0,
+            max_y: 90.0,
+            centroid_x: 50.0,
+            centroid_y: 50.0,
+            area: 6400.0,
+            perimeter: 320.0,
+            kind: KIND_CELL,
+            roi_kind: ROI_RECTANGLE,
+            nuc_kind: ROI_RECTANGLE,
+            obj_flags: 0,
+            name_idx: -1,
+            metadata_idx: -1,
+            _pad: 0,
+        };
+        let meta = b"{}";
+        let rc = unsafe {
+            qupath_store_write(
+                path_c.as_ptr(),
+                123,
+                456,
+                meta.as_ptr(),
+                meta.len(),
+                &obj,
+                1,
+                verts.as_ptr(),
+                verts.len(),
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+            )
+        };
+        assert_eq!(rc, 0);
+
+        let handle = unsafe { qupath_store_open(path_c.as_ptr(), 123, 456) };
+        assert!(handle > 0);
+
+        // Rasterize ONLY nuclei (flags = fill(1) | stroke(2) | show_nuclei(8) = 11; show_boundaries=0)
+        let mut buf = vec![0u32; 100 * 100];
+        let drawn = unsafe {
+            qupath_store_rasterize_tile(
+                handle,
+                100,
+                100,
+                0.0,
+                0.0,
+                1.0,
+                0,
+                0,
+                1 | 2 | 8,
+                255,
+                0x00FF0000,
+                0x0000FF00,
+                std::ptr::null(),
+                std::ptr::null(),
+                0,
+                buf.as_mut_ptr(),
+            )
+        };
+        assert_eq!(drawn, 1);
+
+        // Inside nucleus [40..60, 40..60] MUST be painted
+        assert_ne!(buf[50 * 100 + 50], 0, "nucleus center should be painted");
+        // Inside cell [10..90, 10..90] but OUTSIDE nucleus [40..60] MUST remain untouched!
+        assert_eq!(buf[15 * 100 + 15], 0, "outer cell area must NOT be painted as nucleus");
+        assert_eq!(buf[10 * 100 + 50], 0, "cell top edge must NOT be painted as nucleus");
+
+        qupath_store_close(handle);
+        let _ = fs::remove_file(&path);
+    }
 }

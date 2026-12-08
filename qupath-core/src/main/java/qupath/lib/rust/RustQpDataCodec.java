@@ -90,6 +90,34 @@ public final class RustQpDataCodec {
         return t;
     });
 
+    private static final ExecutorService RTREE_WARM_POOL = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "qupath-qprust-rtree-warm");
+        t.setDaemon(true);
+        t.setPriority(Thread.MIN_PRIORITY);
+        return t;
+    });
+
+    private static final int MAX_PENDING_ASYNC_WRITES = 2;
+    private static final double ASYNC_WRITE_HEAP_LIMIT_RATIO = 0.70;
+    private record PendingAsyncWrite(Path qpdataPath, java.lang.ref.WeakReference<ImageData<?>> imageDataRef) {}
+    private static final Object PENDING_WRITE_LOCK = new Object();
+    private static final java.util.ArrayDeque<PendingAsyncWrite> PENDING_WRITES = new java.util.ArrayDeque<>(MAX_PENDING_ASYNC_WRITES + 1);
+    private static boolean writerDrainActive = false;
+
+    private static void scheduleWarmRtree(StoreSession session) {
+        java.lang.ref.WeakReference<StoreSession> ref = new java.lang.ref.WeakReference<>(session);
+        RTREE_WARM_POOL.execute(() -> {
+            StoreSession s = ref.get();
+            if (s == null)
+                return;
+            try {
+                RustCore.storeWarmRtree(s.handle);
+            } finally {
+                java.lang.ref.Reference.reachabilityFence(s);
+            }
+        });
+    }
+
     // Kind constants matching src/qpdata.rs
     public static final byte KIND_ROOT = 0;
     public static final byte KIND_ANNOTATION = 1;
@@ -149,6 +177,7 @@ public final class RustQpDataCodec {
         String stainsJson;
         String workflowJson;
         Map<String, Object> properties;
+        String serializedPropertiesBase64;
         List<ClassEntry> classes;
         List<List<String>> measSchemas;
         List<String> names;
@@ -176,6 +205,11 @@ public final class RustQpDataCodec {
     }
 
     private static Path resolveSidecarForRead(Path qpdataPath, long srcSize, long srcMtime) {
+        // NEVER stat or mmap sibling .qprust files on SMB/network shares unless explicitly enabled
+        if (!SIBLING_SIDECAR) {
+            Path local = localCacheSidecarPath(qpdataPath, srcSize, srcMtime);
+            return (local != null && Files.isRegularFile(local)) ? local : null;
+        }
         Path local = localCacheSidecarPath(qpdataPath, srcSize, srcMtime);
         if (local != null && Files.isRegularFile(local))
             return local;
@@ -187,9 +221,7 @@ public final class RustQpDataCodec {
 
     private static Path resolveSidecarForWrite(Path qpdataPath, long srcSize, long srcMtime) {
         if (!SIBLING_SIDECAR) {
-            Path local = localCacheSidecarPath(qpdataPath, srcSize, srcMtime);
-            if (local != null)
-                return local;
+            return localCacheSidecarPath(qpdataPath, srcSize, srcMtime);
         }
         return sidecarPath(qpdataPath);
     }
@@ -277,8 +309,8 @@ public final class RustQpDataCodec {
                     && lazySum.non_det != null;
 
             if (useLazy) {
-                // Warm Rust R*-tree immediately in background while reconstructing ONLY root + annotations (< 1 ms!)
-                java.util.concurrent.ForkJoinPool.commonPool().execute(() -> RustCore.storeWarmRtree(session.handle));
+                // Warm Rust R*-tree on dedicated low-priority thread (never saturate ForkJoinPool.commonPool())
+                scheduleWarmRtree(session);
 
                 Map<Integer, PathObject> nonDetMap = new HashMap<>(Math.max(16, lazySum.non_det.size() * 2));
                 for (LazyNonDetDto nd : lazySum.non_det) {
@@ -344,7 +376,7 @@ public final class RustQpDataCodec {
                     }
                 });
 
-                java.util.concurrent.ForkJoinPool.commonPool().execute(() -> RustCore.storeWarmRtree(session.handle));
+                scheduleWarmRtree(session);
 
                 if (nObj > 0 && objs[0] instanceof PathRootObject) {
                     long rHi = objsSeg.get(ValueLayout.JAVA_LONG, 0);
@@ -421,6 +453,19 @@ public final class RustQpDataCodec {
             if (meta.properties != null) {
                 for (var e : meta.properties.entrySet()) {
                     imageData.setProperty(e.getKey(), e.getValue());
+                }
+            }
+            if (meta.serializedPropertiesBase64 != null && !meta.serializedPropertiesBase64.isEmpty()) {
+                byte[] propBytes = java.util.Base64.getDecoder().decode(meta.serializedPropertiesBase64);
+                try (var ois = qupath.lib.io.PathIO.createObjectInputStream(new java.io.ByteArrayInputStream(propBytes))) {
+                    Object objProps = ois.readObject();
+                    if (objProps instanceof Map<?, ?> propMap) {
+                        for (var e : propMap.entrySet()) {
+                            if (e.getKey() instanceof String k) {
+                                imageData.setProperty(k, e.getValue());
+                            }
+                        }
+                    }
                 }
             }
             imageData.setLastSavedPath(qpdataPath.toAbsolutePath().toString(), true);
@@ -663,17 +708,65 @@ public final class RustQpDataCodec {
 
     /**
      * Schedule an asynchronous background write of {@code .qprust} sidecar after a cold {@code .qpdata} load.
+     * Uses a bounded weak-reference queue (max 2 latest entries) and skips under heap pressure (&gt;70%)
+     * so rapid slide stepping never pins multi-GB {@link ImageData} instances in JVM heap.
      */
     public static void writeSidecarAsync(Path qpdataPath, ImageData<?> imageData) {
         if (!RustCore.isAvailable() || qpdataPath == null || imageData == null)
             return;
-        WRITER_POOL.submit(() -> {
-            try {
-                writeSidecarSync(qpdataPath, imageData);
-            } catch (Throwable t) {
-                logger.warn("Background .qprust sidecar writer failed for {}: {}", qpdataPath, t.toString());
+        Path norm = qpdataPath.toAbsolutePath().normalize();
+        boolean shouldSchedule;
+        synchronized (PENDING_WRITE_LOCK) {
+            PENDING_WRITES.removeIf(p -> p.qpdataPath().equals(norm) || p.imageDataRef().get() == null);
+            while (PENDING_WRITES.size() >= MAX_PENDING_ASYNC_WRITES) {
+                PENDING_WRITES.pollFirst();
             }
-        });
+            PENDING_WRITES.addLast(new PendingAsyncWrite(norm, new java.lang.ref.WeakReference<>(imageData)));
+            shouldSchedule = !writerDrainActive;
+            if (shouldSchedule) {
+                writerDrainActive = true;
+            }
+        }
+        if (shouldSchedule) {
+            WRITER_POOL.execute(RustQpDataCodec::drainPendingAsyncWrites);
+        }
+    }
+
+    private static void drainPendingAsyncWrites() {
+        try {
+            while (true) {
+                PendingAsyncWrite next;
+                synchronized (PENDING_WRITE_LOCK) {
+                    next = PENDING_WRITES.pollFirst();
+                    if (next == null) {
+                        writerDrainActive = false;
+                        return;
+                    }
+                }
+                ImageData<?> img = next.imageDataRef().get();
+                if (img == null) {
+                    continue;
+                }
+                Runtime rt = Runtime.getRuntime();
+                long maxMem = rt.maxMemory();
+                long usedMem = rt.totalMemory() - rt.freeMemory();
+                if (maxMem > 0 && maxMem != Long.MAX_VALUE && usedMem > (long) (maxMem * ASYNC_WRITE_HEAP_LIMIT_RATIO)) {
+                    logger.debug("Skipping background .qprust sidecar write for {} due to heap pressure ({} MB / {} MB)",
+                            next.qpdataPath(), usedMem / (1024L * 1024L), maxMem / (1024L * 1024L));
+                    continue;
+                }
+                try {
+                    writeSidecarSync(next.qpdataPath(), img);
+                } catch (Throwable t) {
+                    logger.warn("Background .qprust sidecar writer failed for {}: {}", next.qpdataPath(), t.toString());
+                }
+            }
+        } catch (Throwable t) {
+            synchronized (PENDING_WRITE_LOCK) {
+                writerDrainActive = false;
+            }
+            logger.warn("Background .qprust sidecar drain aborted: {}", t.toString());
+        }
     }
 
     /**
@@ -698,15 +791,18 @@ public final class RustQpDataCodec {
             if (imageData.getHierarchy().getTMAGrid() != null)
                 return false;
 
-            // Validate properties are JSON-safe (avoid dropping complex serialized Java objects)
+            // Partition properties: JSON-safe primitives directly in MetaJson, non-primitive Serializable
+            // objects (e.g. PathObjectConnections) serialized as a Base64 blob; bail only if non-Serializable
             Map<String, Object> safeProps = new LinkedHashMap<>();
+            Map<String, Object> serializableProps = new LinkedHashMap<>();
             for (var e : imageData.getProperties().entrySet()) {
                 Object v = e.getValue();
                 if (v == null || v instanceof String || v instanceof Number || v instanceof Boolean) {
                     safeProps.put(e.getKey(), v);
+                } else if (v instanceof java.io.Serializable) {
+                    serializableProps.put(e.getKey(), v);
                 } else {
-                    // Non-primitive custom property (e.g., PathObjectConnections) -> bail out to stay 100% lossless
-                    logger.debug("Skipping .qprust sidecar due to non-JSON property {} ({})", e.getKey(), v.getClass().getName());
+                    logger.debug("Skipping .qprust sidecar due to non-Serializable property {} ({})", e.getKey(), v.getClass().getName());
                     return false;
                 }
             }
@@ -827,6 +923,17 @@ public final class RustQpDataCodec {
                 }
             }
             meta.properties = safeProps;
+            if (!serializableProps.isEmpty()) {
+                try (var baos = new java.io.ByteArrayOutputStream();
+                     var oos = new java.io.ObjectOutputStream(baos)) {
+                    oos.writeObject(serializableProps);
+                    oos.flush();
+                    meta.serializedPropertiesBase64 = java.util.Base64.getEncoder().encodeToString(baos.toByteArray());
+                } catch (Exception e) {
+                    logger.debug("Skipping .qprust sidecar because serializing complex properties failed: {}", e.toString());
+                    return false;
+                }
+            }
             meta.classes = classList;
             meta.measSchemas = schemaList;
             meta.names = namesList;
@@ -842,6 +949,8 @@ public final class RustQpDataCodec {
             long measOff = align8(wkbOff + totalWkbBytes);
 
             Path sidecar = resolveSidecarForWrite(qpdataPath, srcSize, srcMtime);
+            if (sidecar == null)
+                return false;
             if (sidecar.getParent() != null) {
                 Files.createDirectories(sidecar.getParent());
             }

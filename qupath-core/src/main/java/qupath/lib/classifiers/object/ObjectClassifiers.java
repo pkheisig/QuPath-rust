@@ -25,6 +25,8 @@ import com.google.gson.Gson;
 import com.google.gson.TypeAdapter;
 import com.google.gson.TypeAdapterFactory;
 import com.google.gson.reflect.TypeToken;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import qupath.lib.images.servers.ImageChannel;
 import qupath.lib.io.GsonTools;
 import qupath.lib.io.GsonTools.SubTypeAdapterFactory;
@@ -39,6 +41,8 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Function;
 
 /**
@@ -47,6 +51,167 @@ import java.util.function.Function;
  * @author Pete Bankhead
  */
 public class ObjectClassifiers {
+
+	private static final Logger logger = LoggerFactory.getLogger(ObjectClassifiers.class);
+
+	private static final Set<String> INTENSITY_COMPARTMENTS = Set.of("Nucleus", "Cytoplasm", "Membrane", "Cell");
+	private static final String SMOOTHED_PREFIX = "Smoothed: ";
+	private static final int MAX_LOGGED_FALLBACK_MAPPINGS = 256;
+	private static final Set<String> LOGGED_FALLBACK_MAPPINGS = ConcurrentHashMap.newKeySet();
+
+	/**
+	 * Convert between QuPath v0.5 ({@code <Channel>: <Compartment>: <Stat>}) and
+	 * QuPath v0.6+ ({@code <Compartment>: <Channel>: <Stat>}) intensity measurement names.
+	 * Also handles {@code Smoothed: <FWHM>: ...} prefixed intensity measurements.
+	 * <p>
+	 * Returns {@code null} if {@code name} does not match either compartment/channel pattern
+	 * (for example, Watershed measurements like {@code "Nucleus: CD3 mean"} or morphology features).
+	 *
+	 * @param name the measurement name to convert
+	 * @return the alternate-convention measurement name, or {@code null} if not applicable
+	 */
+	public static String swapLegacyIntensityMeasurementName(String name) {
+		if (name == null || name.isEmpty())
+			return null;
+		if (name.startsWith(SMOOTHED_PREFIX)) {
+			int secondSep = name.indexOf(": ", SMOOTHED_PREFIX.length());
+			if (secondSep > 0 && secondSep + 2 < name.length()) {
+				String swapped = swapLegacyIntensityMeasurementNameCore(name.substring(secondSep + 2));
+				if (swapped != null)
+					return name.substring(0, secondSep + 2) + swapped;
+			}
+			return null;
+		}
+		return swapLegacyIntensityMeasurementNameCore(name);
+	}
+
+	private static String swapLegacyIntensityMeasurementNameCore(String name) {
+		int firstSep = name.indexOf(": ");
+		if (firstSep <= 0)
+			return null;
+		int lastSep = name.lastIndexOf(": ");
+		if (lastSep <= firstSep)
+			return null;
+		String stat = name.substring(lastSep + 2);
+		if (stat.isEmpty() || INTENSITY_COMPARTMENTS.contains(stat))
+			return null;
+
+		int prevSep = name.lastIndexOf(": ", lastSep - 1);
+		String firstPart = name.substring(0, firstSep);
+		String prevPart = name.substring(prevSep + 2, lastSep);
+		boolean firstIsComp = INTENSITY_COMPARTMENTS.contains(firstPart);
+		boolean prevIsComp = INTENSITY_COMPARTMENTS.contains(prevPart);
+
+		if (firstIsComp == prevIsComp)
+			return null;
+
+		if (firstIsComp) {
+			String channel = name.substring(firstSep + 2, lastSep);
+			if (channel.isEmpty())
+				return null;
+			return channel + ": " + firstPart + ": " + stat;
+		} else {
+			String channel = name.substring(0, prevSep);
+			if (channel.isEmpty())
+				return null;
+			return prevPart + ": " + channel + ": " + stat;
+		}
+	}
+
+	private static void logLegacyMeasurementFallbackOnce(String requestedName, String resolvedName) {
+		if (LOGGED_FALLBACK_MAPPINGS.size() < MAX_LOGGED_FALLBACK_MAPPINGS) {
+			String key = requestedName + "\0" + resolvedName;
+			if (LOGGED_FALLBACK_MAPPINGS.add(key)) {
+				logger.info("Measurement '{}' not found; using compatible name '{}'", requestedName, resolvedName);
+			}
+		}
+	}
+
+	/**
+	 * Resolve a measurement name against a {@link MeasurementList}, falling back between
+	 * QuPath v0.5 and v0.6+ intensity measurement naming conventions if an exact match is not present.
+	 *
+	 * @param ml the measurement list to check
+	 * @param name the requested measurement name
+	 * @return {@code name} if present, the swapped legacy/modern name if present, or {@code null} otherwise
+	 */
+	public static String resolveMeasurementName(MeasurementList ml, String name) {
+		if (ml == null || name == null)
+			return null;
+		if (ml.containsKey(name))
+			return name;
+		return resolveMeasurementNameFallback(ml, name, swapLegacyIntensityMeasurementName(name));
+	}
+
+	/**
+	 * Resolve a measurement name against a {@link MeasurementList} using a precomputed alternate name.
+	 *
+	 * @param ml the measurement list to check
+	 * @param name the requested measurement name
+	 * @param precomputedAlt precomputed result of {@link #swapLegacyIntensityMeasurementName(String)} (may be {@code null})
+	 * @return {@code name} if present, {@code precomputedAlt} if present, or {@code null} otherwise
+	 */
+	public static String resolveMeasurementName(MeasurementList ml, String name, String precomputedAlt) {
+		if (ml == null || name == null)
+			return null;
+		if (ml.containsKey(name))
+			return name;
+		return resolveMeasurementNameFallback(ml, name, precomputedAlt);
+	}
+
+	private static String resolveMeasurementNameFallback(MeasurementList ml, String name, String alt) {
+		if (alt != null && ml.containsKey(alt)) {
+			logLegacyMeasurementFallbackOnce(name, alt);
+			return alt;
+		}
+		return null;
+	}
+
+	/**
+	 * Get a measurement value from a {@link MeasurementList}, falling back between
+	 * QuPath v0.5 and v0.6+ intensity measurement naming conventions if an exact match is not present.
+	 *
+	 * @param ml the measurement list to query
+	 * @param name the requested measurement name
+	 * @return the measurement value, or {@code Double.NaN} if neither the exact name nor its swapped form is present
+	 */
+	public static double getMeasurementWithLegacyFallback(MeasurementList ml, String name) {
+		if (ml == null || name == null)
+			return Double.NaN;
+		double val = ml.get(name);
+		if (!Double.isNaN(val) || ml.containsKey(name))
+			return val;
+		return getMeasurementFallbackValue(ml, name, swapLegacyIntensityMeasurementName(name));
+	}
+
+	/**
+	 * Get a measurement value from a {@link MeasurementList} using a precomputed alternate name
+	 * to avoid per-object string parsing in hot loops.
+	 *
+	 * @param ml the measurement list to query
+	 * @param name the requested measurement name
+	 * @param precomputedAlt precomputed result of {@link #swapLegacyIntensityMeasurementName(String)} (may be {@code null})
+	 * @return the measurement value, or {@code Double.NaN} if neither the exact name nor {@code precomputedAlt} is present
+	 */
+	public static double getMeasurementWithLegacyFallback(MeasurementList ml, String name, String precomputedAlt) {
+		if (ml == null || name == null)
+			return Double.NaN;
+		double val = ml.get(name);
+		if (!Double.isNaN(val) || ml.containsKey(name))
+			return val;
+		return getMeasurementFallbackValue(ml, name, precomputedAlt);
+	}
+
+	private static double getMeasurementFallbackValue(MeasurementList ml, String name, String alt) {
+		if (alt != null) {
+			double altVal = ml.get(alt);
+			if (!Double.isNaN(altVal) || ml.containsKey(alt)) {
+				logLegacyMeasurementFallbackOnce(name, alt);
+				return altVal;
+			}
+		}
+		return Double.NaN;
+	}
 
 	/**
 	 * {@link TypeAdapterFactory} to help with serializing {@linkplain ObjectClassifier ObjectClassifiers} to and from JSON.
@@ -393,6 +558,8 @@ public class ObjectClassifiers {
 		private String measurement;
 		private PathClass pathClassBelow, pathClassEquals, pathClassAbove;
 		private double threshold;
+		private transient String altMeasurement;
+		private transient volatile boolean altMeasurementInitialized;
 
 		ClassifyByMeasurementFunction(String measurement, double threshold, PathClass pathClassBelow, PathClass pathClassEquals, PathClass pathClassAbove) {
 			this.measurement = measurement;
@@ -410,9 +577,17 @@ public class ObjectClassifiers {
 			return measurement;
 		}
 
+		String getAltMeasurement() {
+			if (!altMeasurementInitialized) {
+				altMeasurement = swapLegacyIntensityMeasurementName(measurement);
+				altMeasurementInitialized = true;
+			}
+			return altMeasurement;
+		}
+
 		@Override
 		public PathClass apply(PathObject pathObject) {
-			double val = pathObject.getMeasurementList().get(measurement);
+			double val = getMeasurementWithLegacyFallback(pathObject.getMeasurementList(), measurement, getAltMeasurement());
 			if (Double.isNaN(val))
 				return null;
 			if (val > threshold)

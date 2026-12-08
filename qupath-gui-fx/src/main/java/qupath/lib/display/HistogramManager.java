@@ -86,32 +86,37 @@ class HistogramManager {
         if (channelsToProcess.isEmpty() || imgList.isEmpty())
             return;
 
-        // Fast path: compute all direct channel histograms in parallel in Rust!
+        // Fast path: compute all direct channel histograms in parallel in Rust (guarded against huge single-level images)!
         if (server instanceof qupath.lib.rust.RustTiffImageServer rustServer) {
-            var rustStats = rustServer.getOrComputeChannelStats(
-                    server.nZSlices() / 2, server.nTimepoints() / 2, 0.01);
-            if (rustStats != null && rustStats.size() == server.nChannels()) {
-                boolean isInt = !server.getPixelType().isFloatingPoint();
-                List<SingleChannelDisplayInfo> remaining = new ArrayList<>();
-                for (SingleChannelDisplayInfo ch : channelsToProcess) {
-                    if (ch instanceof DirectServerChannelInfo direct
-                            && direct.getChannel() >= 0 && direct.getChannel() < rustStats.size()) {
-                        var st = rustStats.get(direct.getChannel());
-                        var hist = Histogram.createFromPrecomputed(st.counts, st.min, st.max, isInt);
-                        map.put(getKey(ch), new HistogramForRegions(hist, imgList.keySet()));
-                        if (ch instanceof ChannelDisplayInfo.ModifiableChannelDisplayInfo mod) {
-                            float scale = server.nResolutions() > 1 ? 1.5f : 1.0f;
-                            if (!isInt || Math.max(Math.abs(ch.getMaxAllowed()), Math.abs(ch.getMinAllowed())) > 4096) {
-                                mod.setMinMaxAllowed((float) Math.min(0, st.min) * scale, (float) Math.max(0, st.max) * scale);
+            int histLevel = server.nResolutions() - 1;
+            var histLevelInfo = server.getMetadata().getLevel(histLevel);
+            long histLevelPixels = (long) histLevelInfo.getWidth() * histLevelInfo.getHeight();
+            if (histLevelPixels <= 4_000_000L) {
+                var rustStats = rustServer.getOrComputeChannelStats(
+                        server.nZSlices() / 2, server.nTimepoints() / 2, 0.01);
+                if (rustStats != null && rustStats.size() == server.nChannels()) {
+                    boolean isInt = !server.getPixelType().isFloatingPoint();
+                    List<SingleChannelDisplayInfo> remaining = new ArrayList<>();
+                    for (SingleChannelDisplayInfo ch : channelsToProcess) {
+                        if (ch instanceof DirectServerChannelInfo direct
+                                && direct.getChannel() >= 0 && direct.getChannel() < rustStats.size()) {
+                            var st = rustStats.get(direct.getChannel());
+                            var hist = Histogram.createFromPrecomputed(st.counts, st.min, st.max, isInt);
+                            map.put(getKey(ch), new HistogramForRegions(hist, imgList.keySet()));
+                            if (ch instanceof ChannelDisplayInfo.ModifiableChannelDisplayInfo mod) {
+                                float scale = server.nResolutions() > 1 ? 1.5f : 1.0f;
+                                if (!isInt || Math.max(Math.abs(ch.getMaxAllowed()), Math.abs(ch.getMinAllowed())) > 4096) {
+                                    mod.setMinMaxAllowed((float) Math.min(0, st.min) * scale, (float) Math.max(0, st.max) * scale);
+                                }
                             }
+                        } else {
+                            remaining.add(ch);
                         }
-                    } else {
-                        remaining.add(ch);
                     }
+                    channelsToProcess = remaining;
+                    if (channelsToProcess.isEmpty())
+                        return;
                 }
-                channelsToProcess = remaining;
-                if (channelsToProcess.isEmpty())
-                    return;
             }
         }
 

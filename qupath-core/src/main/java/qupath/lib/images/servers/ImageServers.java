@@ -358,14 +358,19 @@ public class ImageServers {
 		List<UriImageSupport<BufferedImage>> supports = new ArrayList<>();
 		// Fast path: when no specific builder was requested, let RustTiffServerBuilder claim
 		// supported local OME-TIFF / BigTIFF / QPTIFF files directly BEFORE probing Bio-Formats (~400ms).
+		boolean checkedRustTiff = false;
 		if (requestedClassnames.length == 0
 				&& qupath.lib.rust.RustCore.isAvailable()
 				&& uri != null && "file".equalsIgnoreCase(uri.getScheme())) {
+			checkedRustTiff = true;
 			try {
 				var rustSupport = getImageSupport(new qupath.lib.rust.RustTiffServerBuilder(), uri, serverArgs);
 				if (rustSupport != null && rustSupport.getSupportLevel() >= 5.5f) {
 					supports.add(rustSupport);
 					return supports;
+				}
+				if (rustSupport != null && rustSupport.getSupportLevel() > 0f) {
+					supports.add(rustSupport);
 				}
 			} catch (Exception e) {
 				logger.debug("RustTiffServerBuilder fast-path check failed: {}", e.getMessage());
@@ -395,6 +400,8 @@ public class ImageServers {
 		} else {
 			// If we don't know what builder we want, check all of them
 			for (var builder : availableBuilders) {
+				if (checkedRustTiff && builder instanceof qupath.lib.rust.RustTiffServerBuilder)
+					continue;
 				try {
 					var support = getImageSupport(builder, uri, serverArgs);
 					if (support != null && support.getSupportLevel() > 0f)

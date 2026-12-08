@@ -300,6 +300,7 @@ public class BrightnessContrastCommand implements Runnable {
 
 		// Update sliders when receiving focus - in case the display has been updated elsewhere
 		dialog.focusedProperty().addListener(this::handleDialogFocusChanged);
+		dialog.setOnHidden(e -> chartPane.clearCachedReferences());
 
 		paneWarnings.heightProperty().addListener((v, o, n) -> {
 			dialog.setHeight(dialog.getHeight() + n.doubleValue() - o.doubleValue());
@@ -533,6 +534,7 @@ public class BrightnessContrastCommand implements Runnable {
 
 		}
 		settingsPane.imageDisplayObjectProperty().set(newValue);
+		chartPane.clearCachedReferences();
 	}
 
 	private void handleImageDataChange(ObservableValue<? extends ImageData<BufferedImage>> source,
@@ -544,6 +546,7 @@ public class BrightnessContrastCommand implements Runnable {
 		if (newValue != null)
 			newValue.addPropertyChangeListener(imageDataPropertyChangeListener);
 
+		chartPane.clearCachedReferences();
 		updateSliders();
 		if (dialog != null && dialog.isShowing()) {
 			Platform.runLater(() -> chartPane.updateHistogram(imageDisplayProperty.get(), currentChannelProperty.get()));

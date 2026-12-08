@@ -147,6 +147,29 @@ public class CreateCompositeClassifierCommand implements Runnable {
 				var imageData = qupath.getImageData();
 				if (imageData != null) {
 					var pathObjects = classifier.getCompatibleObjects(imageData);
+					if (pathObjects.isEmpty()) {
+						Dialogs.showWarningNotification(title, "No compatible objects found for " + name);
+					} else {
+						var missingCounts = classifier.getMissingFeatures(imageData, pathObjects);
+						if (!missingCounts.isEmpty()) {
+							var sb = new StringBuilder("There are missing features!\n");
+							int n = pathObjects.size();
+							for (var missingEntry : missingCounts.entrySet()) {
+								double percent = missingEntry.getValue() * 100.0 / n;
+								sb.append("\t").append(missingEntry.getKey()).append(": ")
+									.append(missingEntry.getValue()).append(" objects (")
+									.append(GeneralTools.formatNumber(percent, 2)).append("%)")
+									.append("\n");
+							}
+							if (missingCounts.size() == 1)
+								Dialogs.showWarningNotification("Missing features", "Missing feature: " + missingCounts.keySet().iterator().next() + "\n\nSee the log for more details.");
+							else
+								Dialogs.showWarningNotification("Missing features", missingCounts.size() + " missing features!\n\nSee the log for more details.");
+							logger.warn(sb.toString());
+						} else {
+							logger.debug("No missing features found");
+						}
+					}
 					if (classifier.classifyObjects(imageData, pathObjects, true) > 0)
 						imageData.getHierarchy().fireObjectClassificationsChangedEvent(classifier, pathObjects);
 					if (name != null && !name.isBlank()) {

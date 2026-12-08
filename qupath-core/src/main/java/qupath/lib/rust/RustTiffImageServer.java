@@ -48,6 +48,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -73,13 +74,37 @@ public class RustTiffImageServer extends AbstractTileableImageServer {
     private final PixelType pixelType;
     private final boolean isRGB;
 
-    // Cache precomputed Rust channel stats by (z, t, saturation)
+    private static final long NEGATIVE_CACHE_TTL_NANOS = 30_000_000_000L; // 30 s
+    private static final int NEGATIVE_CACHE_MAX_ENTRIES = 256;
+    private static final ConcurrentHashMap<String, Long> NEGATIVE_CACHE = new ConcurrentHashMap<>();
+
+    private static final int MAX_OVERVIEW_CACHE_ENTRIES = 4;
+    private static final int MAX_WARMED_OVERVIEW_KEYS = 256;
+    private static final long MAX_RETAINED_SCRATCH_BYTES = 16L * 1024L * 1024L;
+
+    // Tracks (handle, z, t) planes known to have been loaded into Rust's off-heap OVERVIEW_RAM
+    private static final Map<String, Boolean> WARMED_OVERVIEWS = Collections.synchronizedMap(
+            new LinkedHashMap<>(64, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<String, Boolean> eldest) {
+                    return size() > MAX_WARMED_OVERVIEW_KEYS;
+                }
+            });
+
+    // Cache precomputed Rust channel stats by (z, t) matching Rust's cached 0.01 histograms
     private final Map<String, List<ChannelStats>> statsCache = new ConcurrentHashMap<>();
 
-    // Cache full lowest-resolution overview BufferedImages by (level, z, t) so slide switches hit memory in <0.1 ms
-    private final Map<String, BufferedImage> overviewCache = new ConcurrentHashMap<>();
+    // Bounded LRU cache of full lowest-resolution overview BufferedImages by (level, z, t)
+    // (Rust already caches overviews off-heap in OVERVIEW_RAM)
+    private final Map<String, BufferedImage> overviewCache = Collections.synchronizedMap(
+            new LinkedHashMap<>(8, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<String, BufferedImage> eldest) {
+                    return size() > MAX_OVERVIEW_CACHE_ENTRIES;
+                }
+            });
 
-    // Reusable per-thread native scratch arena to avoid repeated malloc/free on tile reads
+    // Reusable per-thread native scratch arena (capped at 16 MB; larger requests use a confined arena)
     private static final ThreadLocal<ScratchBuffer> SCRATCH = ThreadLocal.withInitial(ScratchBuffer::new);
 
     private static final class ScratchBuffer {
@@ -89,11 +114,8 @@ public class RustTiffImageServer extends AbstractTileableImageServer {
 
         MemorySegment ensure(long bytes) {
             if (bytes > cap || seg == null) {
-                if (arena != null) {
-                    arena.close();
-                }
-                long alloc = Math.max(bytes, 4L * 1024L * 1024L);
-                arena = Arena.ofShared();
+                long alloc = Math.min(MAX_RETAINED_SCRATCH_BYTES, Math.max(bytes, 4L * 1024L * 1024L));
+                arena = Arena.ofAuto();
                 seg = arena.allocate(alloc, 16);
                 cap = alloc;
             }
@@ -143,15 +165,28 @@ public class RustTiffImageServer extends AbstractTileableImageServer {
         public long[] counts;
     }
 
+    private static void recordNegative(String key, long nowNanos) {
+        if (NEGATIVE_CACHE.size() >= NEGATIVE_CACHE_MAX_ENTRIES) {
+            NEGATIVE_CACHE.entrySet().removeIf(e -> nowNanos - e.getValue() >= NEGATIVE_CACHE_TTL_NANOS);
+            if (NEGATIVE_CACHE.size() >= NEGATIVE_CACHE_MAX_ENTRIES) {
+                NEGATIVE_CACHE.clear();
+            }
+        }
+        NEGATIVE_CACHE.put(key, nowNanos);
+    }
+
     public static RustTiffImageServer tryOpen(URI uri, String... args) {
         if (!RustCore.isAvailable() || uri == null)
             return null;
         if (!"file".equalsIgnoreCase(uri.getScheme()))
             return null;
         Path path = GeneralTools.toPath(uri);
-        if (path == null || !Files.isRegularFile(path))
+        if (path == null)
             return null;
-        String lower = path.getFileName().toString().toLowerCase();
+        Path fileName = path.getFileName();
+        if (fileName == null)
+            return null;
+        String lower = fileName.toString().toLowerCase();
         if (!(lower.endsWith(".tif") || lower.endsWith(".tiff") || lower.endsWith(".qptiff") || lower.endsWith(".btf")))
             return null;
         // Skip Bio-Formats special flags Rust doesn't mirror yet (e.g. dimension swapping)
@@ -169,9 +204,26 @@ public class RustTiffImageServer extends AbstractTileableImageServer {
                 }
             }
         }
+        String absPath = path.toAbsolutePath().toString();
+        String negKey = absPath + "#" + series;
+        long now = System.nanoTime();
+        Long cachedNeg = NEGATIVE_CACHE.get(negKey);
+        if (cachedNeg != null) {
+            if (now - cachedNeg < NEGATIVE_CACHE_TTL_NANOS) {
+                return null;
+            }
+            NEGATIVE_CACHE.remove(negKey, cachedNeg);
+        }
+        if (!Files.isRegularFile(path)) {
+            recordNegative(negKey, now);
+            return null;
+        }
         try {
-            return new RustTiffImageServer(uri, path.toAbsolutePath().toString(), series, args);
+            RustTiffImageServer server = new RustTiffImageServer(uri, absPath, series, args);
+            NEGATIVE_CACHE.remove(negKey);
+            return server;
         } catch (Exception e) {
+            recordNegative(negKey, System.nanoTime());
             logger.debug("RustTiffImageServer declined {}: {}", uri, e.getMessage());
             return null;
         }
@@ -269,12 +321,32 @@ public class RustTiffImageServer extends AbstractTileableImageServer {
         return d;
     }
 
+    private String warmedKey(int z, int t) {
+        return handle + ":" + z + ":" + t;
+    }
+
+    /**
+     * Lightweight O(1) check whether the overview for {@code (z, t)} is already resident in memory
+     * (either in Rust off-heap overview RAM or the Java overview cache).
+     */
+    public boolean hasCachedOverview(int z, int t) {
+        if (WARMED_OVERVIEWS.containsKey(warmedKey(z, t))) {
+            return true;
+        }
+        int lastLvl = nResolutions() - 1;
+        return overviewCache.containsKey(lastLvl + ":" + z + ":" + t);
+    }
+
     /**
      * Warm the lowest-resolution overview planes + channel histograms into Rust off-heap RAM
      * and the local NVMe cache without allocating any Java pixel arrays.
      */
     public boolean preloadOverview(int z, int t) {
-        return RustCore.tiffPreloadOverview(handle, z, t);
+        boolean ok = RustCore.tiffPreloadOverview(handle, z, t);
+        if (ok) {
+            WARMED_OVERVIEWS.put(warmedKey(z, t), Boolean.TRUE);
+        }
+        return ok;
     }
 
     /**
@@ -294,20 +366,28 @@ public class RustTiffImageServer extends AbstractTileableImageServer {
         int[] dstPixels = ((DataBufferInt) out.getRaster().getDataBuffer()).getData();
         boolean ok = RustCore.tiffCompositeOverview(
                 handle, z, t, chIndices, mins, maxs, colors, invert, gamma, dstW, dstH, dstPixels);
-        return ok ? out : null;
+        if (ok) {
+            WARMED_OVERVIEWS.put(warmedKey(z, t), Boolean.TRUE);
+            return out;
+        }
+        return null;
     }
 
     /**
      * Compute (and cache) per-channel histograms and display ranges in parallel in Rust.
      */
     public List<ChannelStats> getOrComputeChannelStats(int z, int t, double saturation) {
-        String key = z + ":" + t + ":" + String.format("%.4f", saturation);
+        String key = z + ":" + t;
         return statsCache.computeIfAbsent(key, k -> {
-            String json = RustCore.tiffChannelStatsJson(handle, z, t, saturation);
+            String json = RustCore.tiffChannelStatsJson(handle, z, t, 0.01);
             if (json == null)
                 return null;
             Type listType = new TypeToken<List<ChannelStats>>() {}.getType();
-            return GSON.fromJson(json, listType);
+            List<ChannelStats> parsed = GSON.fromJson(json, listType);
+            if (parsed != null) {
+                WARMED_OVERVIEWS.put(warmedKey(z, t), Boolean.TRUE);
+            }
+            return parsed;
         });
     }
 
@@ -353,43 +433,59 @@ public class RustTiffImageServer extends AbstractTileableImageServer {
                     }
                 }
             } else {
-                // Fast path for full-image thumbnails requested at downsample > lowest pyramid level
-                // (e.g. ImageRegionStore.getThumbnail asks for ~1000px thumbnail when lowest level is 2056px).
+                // Fast path for full-image thumbnails and sub-regions (e.g. CroppedImageServer) requested at
+                // downsample > lowest pyramid level (e.g. thumbnail asks for ~1000px when lowest level is 2056px).
                 int lastLvl = nResolutions() - 1;
                 double lastDs = getDownsampleForResolution(lastLvl);
-                if (reqDs > lastDs && request.getX() == 0 && request.getY() == 0
-                        && request.getWidth() == getWidth() && request.getHeight() == getHeight()) {
-                    var levelMeta = getMetadata().getLevel(lastLvl);
+                var levelMeta = getMetadata().getLevel(lastLvl);
+                long ovPixels = (long) levelMeta.getWidth() * levelMeta.getHeight();
+                if (reqDs > lastDs && ovPixels <= 16_000_000L) {
                     String ovKey = lastLvl + ":" + request.getZ() + ":" + request.getT();
                     BufferedImage ov = overviewCache.get(ovKey);
                     if (ov == null) {
                         ov = readLevelRegionDirect(lastLvl, 0, 0, levelMeta.getWidth(), levelMeta.getHeight(), request.getZ(), request.getT());
                         overviewCache.put(ovKey, ov);
                     }
+                    double scaleX = (double) ov.getWidth() / getWidth();
+                    double scaleY = (double) ov.getHeight() / getHeight();
+                    double sx0 = request.getX() * scaleX;
+                    double sy0 = request.getY() * scaleY;
+                    double sw = request.getWidth() * scaleX;
+                    double sh = request.getHeight() * scaleY;
                     int dstW = Math.max(1, (int) Math.round(request.getWidth() / reqDs));
                     int dstH = Math.max(1, (int) Math.round(request.getHeight() / reqDs));
-                    return downsampleBufferedImage(ov, dstW, dstH);
+                    BufferedImage sliced = downsampleBufferedImage(ov, sx0, sy0, sw, sh, dstW, dstH);
+                    if (sliced != null) {
+                        return sliced;
+                    }
                 }
             }
         }
         return super.readRegion(request);
     }
 
-    private BufferedImage downsampleBufferedImage(BufferedImage src, int dstW, int dstH) {
+    private BufferedImage downsampleBufferedImage(
+            BufferedImage src, double sx0, double sy0, double sw, double sh, int dstW, int dstH) {
         int srcW = src.getWidth();
         int srcH = src.getHeight();
-        if (srcW == dstW && srcH == dstH)
+        if (sx0 == 0.0 && sy0 == 0.0 && sw == srcW && sh == srcH && srcW == dstW && srcH == dstH)
             return src;
+        double sx = sw / dstW;
+        double sy = sh / dstH;
+        int[] xMap = new int[dstW];
+        for (int x = 0; x < dstW; x++) {
+            xMap[x] = Math.max(0, Math.min(srcW - 1, (int) (sx0 + x * sx)));
+        }
+        int[] yRowMap = new int[dstH];
+        for (int y = 0; y < dstH; y++) {
+            yRowMap[y] = Math.max(0, Math.min(srcH - 1, (int) (sy0 + y * sy))) * srcW;
+        }
         if (isRGB && src.getType() == BufferedImage.TYPE_INT_RGB) {
             BufferedImage dst = new BufferedImage(dstW, dstH, BufferedImage.TYPE_INT_RGB);
             int[] s = ((DataBufferInt) src.getRaster().getDataBuffer()).getData();
             int[] d = ((DataBufferInt) dst.getRaster().getDataBuffer()).getData();
-            double sx = (double) srcW / dstW;
-            double sy = (double) srcH / dstH;
-            int[] xMap = new int[dstW];
-            for (int x = 0; x < dstW; x++) xMap[x] = Math.min(srcW - 1, (int) (x * sx));
             for (int y = 0; y < dstH; y++) {
-                int sRow = Math.min(srcH - 1, (int) (y * sy)) * srcW;
+                int sRow = yRowMap[y];
                 int dRow = y * dstW;
                 for (int x = 0; x < dstW; x++) {
                     d[dRow + x] = s[sRow + xMap[x]];
@@ -400,12 +496,6 @@ public class RustTiffImageServer extends AbstractTileableImageServer {
         DataBuffer srcDb = src.getRaster().getDataBuffer();
         int nc = nChannels();
         int dstPix = dstW * dstH;
-        double sx = (double) srcW / dstW;
-        double sy = (double) srcH / dstH;
-        int[] xMap = new int[dstW];
-        for (int x = 0; x < dstW; x++) xMap[x] = Math.min(srcW - 1, (int) (x * sx));
-        int[] yRowMap = new int[dstH];
-        for (int y = 0; y < dstH; y++) yRowMap[y] = Math.min(srcH - 1, (int) (y * sy)) * srcW;
 
         DataBuffer dstDb;
         int dataType;
@@ -479,8 +569,22 @@ public class RustTiffImageServer extends AbstractTileableImageServer {
             }
             dstDb = new DataBufferInt(db, dstPix);
             dataType = DataBuffer.TYPE_INT;
+        } else if (srcDb instanceof DataBufferDouble dbd) {
+            double[][] sb = dbd.getBankData();
+            double[][] db = new double[nc][dstPix];
+            for (int c = 0; c < nc; c++) {
+                double[] sc = sb[c];
+                double[] dc = db[c];
+                for (int y = 0; y < dstH; y++) {
+                    int sRow = yRowMap[y];
+                    int dRow = y * dstW;
+                    for (int x = 0; x < dstW; x++) dc[dRow + x] = sc[sRow + xMap[x]];
+                }
+            }
+            dstDb = new DataBufferDouble(db, dstPix);
+            dataType = DataBuffer.TYPE_DOUBLE;
         } else {
-            return src;
+            return null;
         }
         BandedSampleModel sm = new BandedSampleModel(dataType, dstW, dstH, nc);
         return new BufferedImage(colorModel, Raster.createWritableRaster(sm, dstDb, null), false, null);
@@ -504,7 +608,19 @@ public class RustTiffImageServer extends AbstractTileableImageServer {
         int nPix = w * h;
         long totalBytes = (long) nPix * nc * bytesPerSample;
 
+        if (totalBytes > MAX_RETAINED_SCRATCH_BYTES) {
+            try (Arena confined = Arena.ofConfined()) {
+                MemorySegment buf = confined.allocate(totalBytes, 16);
+                return readLevelRegionIntoBuffer(level, x, y, w, h, z, t, nc, nPix, totalBytes, buf);
+            }
+        }
         MemorySegment buf = SCRATCH.get().ensure(totalBytes);
+        return readLevelRegionIntoBuffer(level, x, y, w, h, z, t, nc, nPix, totalBytes, buf);
+    }
+
+    private BufferedImage readLevelRegionIntoBuffer(
+            int level, int x, int y, int w, int h, int z, int t,
+            int nc, int nPix, long totalBytes, MemorySegment buf) throws IOException {
         int rc = RustCore.tiffReadRegion(handle, level, x, y, w, h, z, t, null, buf, totalBytes);
         if (rc != 0) {
             String detail = RustCore.tiffLastError();

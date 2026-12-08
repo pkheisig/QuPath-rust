@@ -149,6 +149,8 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.stream.Collectors;
 
 
@@ -1089,10 +1091,20 @@ public class QuPathViewer implements TileListener<BufferedImage>, PathObjectHier
 		return (int)(sum + .5);
 	}
 
+	private static final ExecutorService ASYNC_THUMBNAIL_POOL = Executors.newFixedThreadPool(2, r -> {
+		Thread t = new Thread(r, "qupath-viewer-thumbnail");
+		t.setDaemon(true);
+		return t;
+	});
+
 	/**
 	 * Update colorOverlaySuggested from the entire (RGB, i.e. color-transformed) image thumbnail
 	 */
 	void updateSuggestedOverlayColorFromThumbnail() {
+		if (imgThumbnailRGB == null) {
+			colorOverlaySuggested = ColorToolsAwt.TRANSLUCENT_WHITE;
+			return;
+		}
 		if (getMeanBrightnessRGB(imgThumbnailRGB, 0, 0, imgThumbnailRGB.getWidth(), imgThumbnailRGB.getHeight()) > 127)
 			colorOverlaySuggested = ColorToolsAwt.TRANSLUCENT_BLACK;
 		else
@@ -1338,7 +1350,7 @@ public class QuPathViewer implements TileListener<BufferedImage>, PathObjectHier
 					&& getRenderer() instanceof ImageDisplay display) {
 				int dstW = server.getWidth();
 				int dstH = server.getHeight();
-				if (server.nResolutions() > 1) {
+				if (server.nResolutions() > 1 || (long) dstW * (long) dstH > 8_000_000L) {
 					double maxDim = Math.max(dstW, dstH);
 					double minDim = Math.min(dstW, dstH);
 					double ds = 1.0;
@@ -1347,15 +1359,71 @@ public class QuPathViewer implements TileListener<BufferedImage>, PathObjectHier
 					}
 					dstW = Math.max(1, (int) Math.round(dstW / ds));
 					dstH = Math.max(1, (int) Math.round(dstH / ds));
+					long dstPixels = (long) dstW * (long) dstH;
+					if (dstPixels > 8_000_000L) {
+						double scale = Math.sqrt((double) dstPixels / 8_000_000.0);
+						dstW = Math.max(1, (int) Math.round(dstW / scale));
+						dstH = Math.max(1, (int) Math.round(dstH / scale));
+					}
 				}
 				String sig = display.getDisplaySignature();
 				BufferedImage precomp = qupath.lib.rust.RustSlideCache.getPrecompositedThumbnail(
 						server.getPath(), sig, z, t, dstW, dstH);
 				if (precomp == null) {
-					precomp = display.tryCompositeOverviewDirect(rustServer, z, t, dstW, dstH, null);
-					if (precomp != null) {
-						qupath.lib.rust.RustSlideCache.putPrecompositedThumbnail(
-								server.getPath(), sig, z, t, dstW, dstH, precomp);
+					if (rustServer.hasCachedOverview(z, t)) {
+						precomp = display.tryCompositeOverviewDirect(rustServer, z, t, dstW, dstH, null);
+						if (precomp != null) {
+							qupath.lib.rust.RustSlideCache.putPrecompositedThumbnail(
+									server.getPath(), sig, z, t, dstW, dstH, precomp);
+						}
+					} else if (Platform.isFxApplicationThread()) {
+						// Overview not yet resident in memory: avoid synchronous FX-thread SMB decode;
+						// reuse cached regionStore thumbnail if present, else warm asynchronously and repaint when ready.
+						BufferedImage cachedThumb = regionStore.getCachedThumbnail(server, z, t);
+						if (cachedThumb != null) {
+							imgThumbnailRGB = createThumbnailRGB(cachedThumb);
+							thumbnailIsFullImage = imgThumbnailRGB.getWidth() == server.getWidth()
+									&& imgThumbnailRGB.getHeight() == server.getHeight();
+							if (updateOverlayColor)
+								colorOverlaySuggested = null;
+							return;
+						}
+						imgThumbnailRGB = null;
+						thumbnailIsFullImage = false;
+						if (updateOverlayColor)
+							colorOverlaySuggested = null;
+						final int targetW = dstW;
+						final int targetH = dstH;
+						final ImageDisplay.DisplaySnapshot snap = display.captureDirectSnapshot();
+						ASYNC_THUMBNAIL_POOL.execute(() -> {
+							try {
+								if (snap != null) {
+									BufferedImage asyncComp = ImageDisplay.compositeOverviewFromSnapshot(
+											rustServer, z, t, targetW, targetH, null, snap);
+									if (asyncComp != null) {
+										qupath.lib.rust.RustSlideCache.putPrecompositedThumbnail(
+												server.getPath(), snap.signature(), z, t, targetW, targetH, asyncComp);
+									}
+								} else {
+									regionStore.getThumbnail(server, z, t, true);
+								}
+							} catch (Exception ex) {
+								logger.debug("Async Rust thumbnail warm failed: {}", ex.getMessage());
+							}
+							Platform.runLater(() -> {
+								if (getServer() == server && getZPosition() == z && getTPosition() == t) {
+									updateThumbnail(updateOverlayColor);
+									repaint();
+								}
+							});
+						});
+						return;
+					} else {
+						precomp = display.tryCompositeOverviewDirect(rustServer, z, t, dstW, dstH, null);
+						if (precomp != null) {
+							qupath.lib.rust.RustSlideCache.putPrecompositedThumbnail(
+									server.getPath(), sig, z, t, dstW, dstH, precomp);
+						}
 					}
 				}
 				if (precomp != null) {
@@ -2161,12 +2229,26 @@ public class QuPathViewer implements TileListener<BufferedImage>, PathObjectHier
 			double lowResolutionDownsample = 0.5 * ((double)serverWidth / imgThumbnailRGB.getWidth() + (double)serverHeight / imgThumbnailRGB.getHeight());
 			requiresTiling = !thumbnailIsFullImage && lowResolutionDownsample > Math.max(downsampleFactor.get(), 1);
 			if (requiresTiling) {
-				imgThumbnail = regionStore.getThumbnail(server, getZPosition(), getTPosition(), true);
+				imgThumbnail = regionStore.getCachedThumbnail(server, getZPosition(), getTPosition());
+				if (imgThumbnail == null && !(server instanceof qupath.lib.rust.RustTiffImageServer rustServer
+						&& !rustServer.hasCachedOverview(getZPosition(), getTPosition())
+						&& Platform.isFxApplicationThread())) {
+					imgThumbnail = regionStore.getThumbnail(server, getZPosition(), getTPosition(), true);
+				}
 			}
+		} else if (server instanceof qupath.lib.rust.RustTiffImageServer rustServer
+				&& !rustServer.hasCachedOverview(getZPosition(), getTPosition())
+				&& Platform.isFxApplicationThread()) {
+			imgThumbnail = regionStore.getCachedThumbnail(server, getZPosition(), getTPosition());
+			requiresTiling = true;
 		} else {
 			imgThumbnail = regionStore.getThumbnail(server, getZPosition(), getTPosition(), true);
-			double lowResolutionDownsample = 0.5 * ((double)serverWidth / imgThumbnail.getWidth() + (double)serverHeight / imgThumbnail.getHeight());
-			requiresTiling = !thumbnailIsFullImage && lowResolutionDownsample > Math.max(downsampleFactor.get(), 1);
+			if (imgThumbnail != null) {
+				double lowResolutionDownsample = 0.5 * ((double)serverWidth / imgThumbnail.getWidth() + (double)serverHeight / imgThumbnail.getHeight());
+				requiresTiling = !thumbnailIsFullImage && lowResolutionDownsample > Math.max(downsampleFactor.get(), 1);
+			} else {
+				requiresTiling = true;
+			}
 		}
 
 		// Check if we will be painting some background beyond the image edge

@@ -21,6 +21,7 @@
 
 package qupath.opencv.ml.objects.features;
 
+import qupath.lib.classifiers.object.ObjectClassifiers;
 import qupath.lib.images.ImageData;
 import qupath.lib.measurements.MeasurementList;
 import qupath.lib.objects.PathObject;
@@ -41,15 +42,37 @@ import java.util.List;
 class DefaultFeatureExtractor<T> implements FeatureExtractor<T> {
 	
 	private List<String> measurements = new ArrayList<>();
+	private transient volatile String[] cachedAltMeasurements;
 	
 	DefaultFeatureExtractor(final Collection<String> measurements) {
 		this.measurements.addAll(measurements);
 	}
+
+	private String[] getAltMeasurements() {
+		String[] alts = cachedAltMeasurements;
+		int n = measurements.size();
+		if (alts == null || alts.length != n) {
+			alts = new String[n];
+			for (int i = 0; i < n; i++) {
+				alts[i] = ObjectClassifiers.swapLegacyIntensityMeasurementName(measurements.get(i));
+			}
+			cachedAltMeasurements = alts;
+		}
+		return alts;
+	}
 	
 	@Override
 	public void extractFeatures(ImageData<T> imageData, Collection<? extends PathObject> pathObjects, FloatBuffer buffer) {
-		for (var pathObject : pathObjects)
-			extractFeatures(pathObject, buffer);
+		int n = measurements.size();
+		String[] names = measurements.toArray(String[]::new);
+		String[] alts = getAltMeasurements();
+		for (var pathObject : pathObjects) {
+			var measurementList = pathObject.getMeasurementList();
+			for (int i = 0; i < n; i++) {
+				double value = ObjectClassifiers.getMeasurementWithLegacyFallback(measurementList, names[i], alts[i]);
+				buffer.put((float)value);
+			}
+		}
 	}
 	
 	@Override
@@ -62,20 +85,15 @@ class DefaultFeatureExtractor<T> implements FeatureExtractor<T> {
 		return measurements.size();
 	}
 	
-	private void extractFeatures(final PathObject pathObject, FloatBuffer buffer) {
-		var measurementList = pathObject.getMeasurementList();
-		for (var m : measurements) {
-			double value = measurementList.get(m);
-			buffer.put((float)value);
-		}
-	}
-	
 	@Override
 	public Collection<String> getMissingFeatures(ImageData<T> imageData, PathObject pathObject) {
 		List<String> missing = null;
 		var ml = pathObject.getMeasurementList();
-		for (var name : measurements) {
-			if (!ml.containsKey(name)) {
+		String[] alts = getAltMeasurements();
+		int n = measurements.size();
+		for (int i = 0; i < n; i++) {
+			var name = measurements.get(i);
+			if (ObjectClassifiers.resolveMeasurementName(ml, name, alts[i]) == null) {
 				if (missing == null)
 					missing = new ArrayList<>();
 				missing.add(name);

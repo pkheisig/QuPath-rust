@@ -124,6 +124,7 @@ import java.util.TreeMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
@@ -195,9 +196,29 @@ public class ProjectBrowser implements ChangeListener<ImageData<BufferedImage>> 
 	private static final String UNDEFINED_VALUE = "Undefined";
 
 	/**
-	 * To load thumbnails in the background
+	 * To generate missing thumbnails in the background
 	 */
 	private static ExecutorService executor;
+
+	/**
+	 * Small daemon pool for fast async thumbnail disk reads, summary stats, and URI existence checks
+	 * so the JavaFX Application Thread never blocks on SMB I/O.
+	 */
+	private static final ExecutorService asyncIoExecutor = Executors.newFixedThreadPool(
+			2, ThreadTools.createThreadFactory("project-browser-io", true));
+
+	private final AtomicBoolean treeRefreshPending = new AtomicBoolean(false);
+
+	private void requestTreeRefresh() {
+		if (treeRefreshPending.compareAndSet(false, true)) {
+			Platform.runLater(() -> {
+				treeRefreshPending.set(false);
+				if (tree != null) {
+					tree.refresh();
+				}
+			});
+		}
+	}
 
 	/**
 	 * Constructor.
@@ -539,6 +560,11 @@ public class ProjectBrowser implements ChangeListener<ImageData<BufferedImage>> 
 			imgThumbnail = resizeForThumbnail(imgThumbnail);
 			try {
 				entry.setThumbnail(imgThumbnail);
+				if (imgThumbnail != null) {
+					ProjectTreeRowCell.putThumbnailFx(entry, SwingFXUtils.toFXImage(imgThumbnail, null));
+				} else {
+					ProjectTreeRowCell.invalidateThumbnailCache(entry);
+				}
 			} catch (IOException e1) {
 				logger.error("Error writing thumbnail", e1);
 			}
@@ -686,8 +712,11 @@ public class ProjectBrowser implements ChangeListener<ImageData<BufferedImage>> 
 					logger.warn("Attempted to set metadata value for {}, but key was empty!", name);
 				} else {
 					// Set metadata for all entries
-					for (var temp : imageRows)
-						ProjectTreeRow.getEntry(temp).putMetadataValue(key, value);
+					for (var temp : imageRows) {
+						var entryTemp = ProjectTreeRow.getEntry(temp);
+						entryTemp.putMetadataValue(key, value);
+						ProjectTreeRowCell.invalidateSummaryCache(entryTemp);
+					}
 					syncProject(project);
 					tree.refresh();
 				}
@@ -840,6 +869,7 @@ public class ProjectBrowser implements ChangeListener<ImageData<BufferedImage>> 
 			return true;		
 		
 		this.project = project;
+		serversFailed.clear();
 		ProjectTreeRowCell.resetUriStatus();
 		tfFilter.textProperty().set("");
 		model = new ProjectImageTreeModel(project);
@@ -860,6 +890,7 @@ public class ProjectBrowser implements ChangeListener<ImageData<BufferedImage>> 
 			Platform.runLater(this::refreshProject);
 			return;
 		}
+		serversFailed.clear();
 		ProjectTreeRowCell.resetUriStatus();
 		refreshTree(null);
 	}
@@ -894,13 +925,14 @@ public class ProjectBrowser implements ChangeListener<ImageData<BufferedImage>> 
 
 	@Override
 	public void changed(final ObservableValue<? extends ImageData<BufferedImage>> source, final ImageData<BufferedImage> imageDataOld, final ImageData<BufferedImage> imageDataNew) {
+		// Never evict thumbnailFxCache on slide switches (avoids synchronous SMB thumbnail re-reads);
+		// only refresh lightweight summary/has-data metadata asynchronously if the previous slide may have been saved.
 		if (imageDataOld != null && project != null) {
-			ProjectTreeRowCell.invalidateEntryCache(project.getEntry(imageDataOld));
+			ProjectTreeRowCell.invalidateSummaryCache(project.getEntry(imageDataOld));
 		}
 		if (imageDataNew == null || project == null)
 			return;
 		ProjectImageEntry<BufferedImage> entry = project.getEntry(imageDataNew);
-		ProjectTreeRowCell.invalidateEntryCache(entry);
 		if (entry == null) {
 			// Previously we gave a choice... now we force the image to be included in the project to avoid complications
 //			if (DisplayHelpers.showYesNoDialog("Add to project", "Add " + imageDataNew.getServer().getShortServerName() + " to project?"))
@@ -1148,6 +1180,7 @@ public class ProjectBrowser implements ChangeListener<ImageData<BufferedImage>> 
 		// Try to set the name
 		boolean changed = setProjectEntryImageName(entry, name);
 		if (changed) {
+			ProjectTreeRowCell.invalidateSummaryCache(entry);
 			for (var viewer : qupath.getAllViewers()) {
 				var imageData = viewer.getImageData();
 				if (imageData == null)
@@ -1270,7 +1303,31 @@ public class ProjectBrowser implements ChangeListener<ImageData<BufferedImage>> 
 		private static final Map<URI, UriUpdater.UriStatus> uriStatus = new ConcurrentHashMap<>();
 		private static final Map<ProjectImageEntry<?>, Image> thumbnailFxCache = new ConcurrentHashMap<>();
 		private static final Map<ProjectImageEntry<?>, Boolean> hasDataCache = new ConcurrentHashMap<>();
+		private static final Map<ProjectImageEntry<?>, String> summaryCache = new ConcurrentHashMap<>();
+		private static final Set<String> thumbnailLoadsInFlight = ConcurrentHashMap.newKeySet();
+		private static final Set<String> thumbnailGenInFlight = ConcurrentHashMap.newKeySet();
+		private static final Set<String> summaryLoadsInFlight = ConcurrentHashMap.newKeySet();
+		private static final Set<URI> uriChecksInFlight = ConcurrentHashMap.newKeySet();
 		private static final Image NO_THUMBNAIL_SENTINEL = new javafx.scene.image.WritableImage(1, 1);
+
+		private static String entryCacheKey(ProjectImageEntry<?> entry) {
+			Path p = entry.getEntryPath();
+			return p != null ? p.toAbsolutePath().toString() : ("id:" + entry.getID());
+		}
+
+		private static String buildLightweightSummary(ProjectImageEntry<?> entry) {
+			StringBuilder sb = new StringBuilder();
+			sb.append(entry.getImageName()).append("\n");
+			sb.append("ID:\t").append(entry.getID()).append("\n");
+			var meta = entry.getMetadataMap();
+			if (!meta.isEmpty()) {
+				sb.append("\n");
+				for (var mapEntry : meta.entrySet()) {
+					sb.append(mapEntry.getKey()).append(":\t").append(mapEntry.getValue()).append("\n");
+				}
+			}
+			return sb.toString();
+		}
 
 		/**
 		 * Reset the cache of URI statuses and thumbnails (called when a new project is opened or refreshed).
@@ -1279,12 +1336,37 @@ public class ProjectBrowser implements ChangeListener<ImageData<BufferedImage>> 
 			uriStatus.clear();
 			thumbnailFxCache.clear();
 			hasDataCache.clear();
+			summaryCache.clear();
+			thumbnailLoadsInFlight.clear();
+			thumbnailGenInFlight.clear();
+			summaryLoadsInFlight.clear();
+			uriChecksInFlight.clear();
+		}
+
+		static void putThumbnailFx(ProjectImageEntry<?> entry, Image image) {
+			if (entry != null && image != null) {
+				thumbnailFxCache.put(entry, image);
+			}
+		}
+
+		static void invalidateThumbnailCache(ProjectImageEntry<?> entry) {
+			if (entry != null) {
+				thumbnailFxCache.remove(entry);
+			}
+		}
+
+		static void invalidateSummaryCache(ProjectImageEntry<?> entry) {
+			if (entry != null) {
+				hasDataCache.remove(entry);
+				summaryCache.remove(entry);
+			}
 		}
 
 		static void invalidateEntryCache(ProjectImageEntry<?> entry) {
 			if (entry != null) {
 				thumbnailFxCache.remove(entry);
 				hasDataCache.remove(entry);
+				summaryCache.remove(entry);
 			}
 		}
 
@@ -1353,16 +1435,33 @@ public class ProjectBrowser implements ChangeListener<ImageData<BufferedImage>> 
 			ProjectImageEntry<BufferedImage> entry = item.getType() == ProjectTreeRow.Type.IMAGE ? ProjectTreeRow.getEntry(item) : null;
 			if (isCurrentImage(entry))
 				getStyleClass().add("current-image");
-			if (entry != null && !hasDataCache.computeIfAbsent(entry, ProjectImageEntry::hasImageData))
+			Boolean hasData = entry == null ? null : hasDataCache.get(entry);
+			if (entry != null && Boolean.FALSE.equals(hasData))
 				getStyleClass().add("no-saved-data");
 
-			// Check for URIs
+			// Check for URIs asynchronously (zero SMB Files.notExists() on the JavaFX Application Thread)
 			if (entry != null && !PathPrefs.skipProjectUriChecksProperty().get()) {
 				try {
 					for (var uri : entry.getURIs()) {
-						if (uriStatus.computeIfAbsent(uri, ProjectTreeRowCell::checkUri) == UriUpdater.UriStatus.MISSING) {
+						UriUpdater.UriStatus status = uriStatus.get(uri);
+						if (status == UriUpdater.UriStatus.MISSING) {
 							urisMissing.set(true);
 							break;
+						} else if (status == null && uriChecksInFlight.add(uri)) {
+							final URI uriToCheck = uri;
+							asyncIoExecutor.submit(() -> {
+								try {
+									UriUpdater.UriStatus checked = checkUri(uriToCheck);
+									uriStatus.put(uriToCheck, checked);
+									if (checked == UriUpdater.UriStatus.MISSING) {
+										requestTreeRefresh();
+									}
+								} catch (Throwable t) {
+									logger.debug("Async URI check failed for {}: {}", uriToCheck, t.toString());
+								} finally {
+									uriChecksInFlight.remove(uriToCheck);
+								}
+							});
 						}
 					}
 				} catch (IOException e) {
@@ -1377,34 +1476,77 @@ public class ProjectBrowser implements ChangeListener<ImageData<BufferedImage>> 
 				setGraphic(null);
 			} else {
 				setGraphic(viewPane);
-				// Set whatever tooltip we have
+				// Set whatever tooltip we have without blocking on SMB file.exists()/file.length()
 				tooltip.setGraphic(null);
 				showTooltip.set(true);
 
 				setText(entry.getImageName());
+				String cachedSummary = summaryCache.get(entry);
+				String summaryText = cachedSummary != null ? cachedSummary : buildLightweightSummary(entry);
 				if (urisMissing.get())
-					tooltip.setText("Warning: At least one file is missing!\n\n" + entry.getSummary());
+					tooltip.setText("Warning: At least one file is missing!\n\n" + summaryText);
 				else
-					tooltip.setText(entry.getSummary());
+					tooltip.setText(summaryText);
+
+				if (cachedSummary == null || hasData == null) {
+					final String metaKey = entryCacheKey(entry);
+					if (summaryLoadsInFlight.add(metaKey)) {
+						final ProjectImageEntry<BufferedImage> entryForMeta = entry;
+						asyncIoExecutor.submit(() -> {
+							try {
+								boolean exists = entryForMeta.hasImageData();
+								String fullSummary = entryForMeta.getSummary();
+								Boolean prevHas = hasDataCache.put(entryForMeta, exists);
+								String prevSummary = summaryCache.put(entryForMeta, fullSummary);
+								if (!Objects.equals(prevHas, exists) || !Objects.equals(prevSummary, fullSummary)) {
+									requestTreeRefresh();
+								}
+							} catch (Throwable t) {
+								logger.debug("Async summary/status check failed for {}: {}", entryForMeta.getImageName(), t.toString());
+							} finally {
+								summaryLoadsInFlight.remove(metaKey);
+							}
+						});
+					}
+				}
 
 				if (thumbnailSize.get() == ProjectThumbnailSize.HIDDEN) {
 					viewTooltip.setImage(null);
 					viewCanvas.getGraphicsContext2D().clearRect(0, 0, viewCanvas.getWidth(), viewCanvas.getHeight());
 				} else {
 					try {
-						// Fetch the FX thumbnail from in-memory cache (avoids synchronous SMB disk I/O + ImageIO.read on every slide switch!)
+						// Pure in-memory lookup on FX thread — NEVER call entry.getThumbnail() synchronously here!
 						Image image = thumbnailFxCache.get(entry);
-						if (image == null) {
-							BufferedImage img = entry.getThumbnail();
-							if (img != null) {
-								image = SwingFXUtils.toFXImage(img, null);
-								thumbnailFxCache.put(entry, image);
-							} else {
-								thumbnailFxCache.put(entry, NO_THUMBNAIL_SENTINEL);
-								image = NO_THUMBNAIL_SENTINEL;
+						if (serversFailed.contains(item)) {
+							setGraphic(IconFactory.createNode(15, 15, PathIcons.INACTIVE_SERVER));
+						} else if (image == null) {
+							// Lightweight placeholder until background disk read completes
+							viewTooltip.setImage(null);
+							viewCanvas.getGraphicsContext2D().clearRect(0, 0, viewCanvas.getWidth(), viewCanvas.getHeight());
+							final String thumbKey = entryCacheKey(entry);
+							if (thumbnailLoadsInFlight.add(thumbKey)) {
+								final ProjectImageEntry<BufferedImage> entryToLoad = entry;
+								final ProjectTreeRow rowItem = item;
+								asyncIoExecutor.submit(() -> {
+									try {
+										BufferedImage img = entryToLoad.getThumbnail();
+										if (img != null) {
+											Image fxImg = SwingFXUtils.toFXImage(img, null);
+											thumbnailFxCache.put(entryToLoad, fxImg);
+										} else {
+											thumbnailFxCache.put(entryToLoad, NO_THUMBNAIL_SENTINEL);
+										}
+										requestTreeRefresh();
+									} catch (Throwable ex) {
+										logger.warn("Unable to read thumbnail for {} ({})", entryToLoad.getImageName(), ex.getMessage());
+										serversFailed.add(rowItem);
+										requestTreeRefresh();
+									} finally {
+										thumbnailLoadsInFlight.remove(thumbKey);
+									}
+								});
 							}
-						}
-						if (image != NO_THUMBNAIL_SENTINEL) {
+						} else if (image != NO_THUMBNAIL_SENTINEL) {
 							viewTooltip.setImage(image);
 							tooltip.setGraphic(viewTooltip);
 							GuiTools.paintImage(viewCanvas, image);
@@ -1412,33 +1554,43 @@ public class ProjectBrowser implements ChangeListener<ImageData<BufferedImage>> 
 							if (getGraphic() == null)
 								setGraphic(viewPane);
 						} else if (!serversFailed.contains(item)) {
-							tooltip.setGraphic(viewTooltip);
+							viewTooltip.setImage(null);
 							viewCanvas.getGraphicsContext2D().clearRect(0, 0, viewCanvas.getWidth(), viewCanvas.getHeight());
-							executor.submit(() -> {
-								final ProjectTreeRow objectTemp = getItem();
-								final ProjectImageEntry<BufferedImage> entryTemp = ProjectTreeRow.getEntry(objectTemp);
-								try {
-									if (entryTemp != null && objectCell != objectTemp && entryTemp.getThumbnail() == null) {
-										try (ImageServer<BufferedImage> server = entryTemp.getServerBuilder().build()) {
-											BufferedImage thumb = ProjectCommands.getThumbnailRGB(server);
-											entryTemp.setThumbnail(thumb);
-											if (thumb != null) {
-												thumbnailFxCache.put(entryTemp, SwingFXUtils.toFXImage(thumb, null));
+							final String genKey = entryCacheKey(entry);
+							if (thumbnailGenInFlight.add(genKey)) {
+								final ProjectTreeRow objectTemp = item;
+								final ProjectImageEntry<BufferedImage> entryTemp = entry;
+								executor.submit(() -> {
+									try {
+										if (entryTemp != null && entryTemp.getThumbnail() == null) {
+											try (ImageServer<BufferedImage> server = entryTemp.getServerBuilder().build()) {
+												BufferedImage thumb = ProjectCommands.getThumbnailRGB(server);
+												entryTemp.setThumbnail(thumb);
+												if (thumb != null) {
+													thumbnailFxCache.put(entryTemp, SwingFXUtils.toFXImage(thumb, null));
+												}
+												requestTreeRefresh();
+											} catch (Exception ex) {
+												logger.warn("Error opening ImageServer (thumbnail generation): {}", ex.getLocalizedMessage(), ex);
+												serversFailed.add(objectTemp);
+												requestTreeRefresh();
 											}
-											objectCell = objectTemp;
-											tree.refresh();
-										} catch (Exception ex) {
-											logger.warn("Error opening ImageServer (thumbnail generation): {}", ex.getLocalizedMessage(), ex);
-											Platform.runLater(() -> setGraphic(IconFactory.createNode(15, 15, PathIcons.INACTIVE_SERVER)));
-											serversFailed.add(item);
+										} else if (entryTemp != null) {
+											BufferedImage existingThumb = entryTemp.getThumbnail();
+											if (existingThumb != null) {
+												thumbnailFxCache.put(entryTemp, SwingFXUtils.toFXImage(existingThumb, null));
+												requestTreeRefresh();
+											}
 										}
+									} catch (Throwable ex) {
+										logger.warn("Error getting thumbnail: {}", ex.getLocalizedMessage());
+										serversFailed.add(objectTemp);
+										requestTreeRefresh();
+									} finally {
+										thumbnailGenInFlight.remove(genKey);
 									}
-								} catch (IOException ex) {
-									logger.warn("Error getting thumbnail: {}", ex.getLocalizedMessage());
-									Platform.runLater(() -> setGraphic(IconFactory.createNode(15, 15, PathIcons.INACTIVE_SERVER)));
-									serversFailed.add(item);
-								}
-							});
+								});
+							}
 						} else
 							setGraphic(IconFactory.createNode(15, 15, PathIcons.INACTIVE_SERVER));
 					} catch (Exception e) {

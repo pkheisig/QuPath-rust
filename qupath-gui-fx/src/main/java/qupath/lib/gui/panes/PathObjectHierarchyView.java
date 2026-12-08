@@ -387,7 +387,8 @@ public class PathObjectHierarchyView implements ChangeListener<ImageData<Buffere
 			if (found == null)
 				return;
 			deepestItem = found;
-			treeItems = found.getChildren();
+			if (!ancestors.isEmpty())
+				treeItems = found.getChildren();
 		}
 		if (deepestItem != null && deepestItem.getValue() == pathObjectSelected) {
 			TreeItem<PathObject> parent = deepestItem.getParent();
@@ -435,7 +436,10 @@ public class PathObjectHierarchyView implements ChangeListener<ImageData<Buffere
 		if (hierarchy != null) {
 			hierarchy.addListener(this);
 			hierarchy.getSelectionModel().addPathObjectSelectionListener(this);
-			treeView.setRoot(createNode(hierarchy.getRootObject()));
+			if (!disableUpdates.get())
+				treeView.setRoot(createNode(hierarchy.getRootObject()));
+			else
+				treeView.setRoot(createNode(new PathRootObject()));
 		} else
 			treeView.setRoot(createNode(new PathRootObject()));
 //			model.setPathObject(hierarchy.getSelectionModel().getSelectedPathObject());
@@ -468,53 +472,73 @@ public class PathObjectHierarchyView implements ChangeListener<ImageData<Buffere
 	static class PathObjectTreeItem extends TreeItem<PathObject> {
 
 		private boolean childrenSet = false;
+		private boolean lazyDetectionsPending = false;
 		private Boolean isLeaf = null;
 
 		public PathObjectTreeItem(PathObject value) {
 			super(value);
+			expandedProperty().addListener((v, o, n) -> {
+				if (Boolean.TRUE.equals(n) && lazyDetectionsPending) {
+					lazyDetectionsPending = false;
+					childrenSet = false;
+					populateChildren(super.getChildren());
+				}
+			});
 		}
 
 		@Override
 		public ObservableList<TreeItem<PathObject>> getChildren() {
 			ObservableList<TreeItem<PathObject>> children = super.getChildren();
-			var value = getValue();
 			if (!childrenSet && children.isEmpty()) {
-				childrenSet = true;
-				boolean includeDetections = PathPrefs.detectionTreeDisplayModeProperty().get() != DetectionTreeDisplayModes.NONE;
-				var childArray = includeDetections
-						? value.getChildObjectsAsArray()
-						: value.getMaterializedChildObjectsAsArray();
-				if (childArray.length > 0) {
-					// We want annotations first, then TMA cores, then everything else
-					// We should sort the annotations, but not the rest (because TMA cores are already ordered, and detections may be numerous)
-					List<PathObject> sortable = new ArrayList<>();
-					List<PathObject> tmaCores = new ArrayList<>();
-					List<PathObject> others = new ArrayList<>();
-					for (var child : childArray) {
-						assert child != value;
-						if (child.isTMACore())
-							tmaCores.add(child);
-						else if (child.isAnnotation() || child.hasChildObjects())
-							sortable.add(child);
-						else if (includeDetections)
-							others.add(child);
-					}
-					Collections.sort(sortable, DefaultPathObjectComparator.getInstance());
-					
-					// Create nodes in a predictable order
-					List<TreeItem<PathObject>> newChildren = new ArrayList<>();
-					for (var child : sortable)
-						newChildren.add(createNode(child));
-					for (var child : tmaCores)
-						newChildren.add(createNode(child));
-					for (var child : others)
-						newChildren.add(createNode(child));
-						
-					children.setAll(newChildren);
-				} else if (!children.isEmpty())
-					children.clear();
+				populateChildren(children);
 			}
 			return children;
+		}
+
+		private void populateChildren(ObservableList<TreeItem<PathObject>> children) {
+			var value = getValue();
+			childrenSet = true;
+			if (value == null) {
+				if (!children.isEmpty())
+					children.clear();
+				return;
+			}
+			boolean includeDetections = PathPrefs.detectionTreeDisplayModeProperty().get() != DetectionTreeDisplayModes.NONE;
+			boolean hasLazyDetections = value.getLazyDetectionChildCount() > 0;
+			boolean materializeDetections = includeDetections && (!hasLazyDetections || isExpanded());
+			lazyDetectionsPending = includeDetections && hasLazyDetections && !isExpanded();
+			var childArray = materializeDetections
+					? value.getChildObjectsAsArray()
+					: value.getMaterializedChildObjectsAsArray();
+			if (childArray.length > 0) {
+				// We want annotations first, then TMA cores, then everything else
+				// We should sort the annotations, but not the rest (because TMA cores are already ordered, and detections may be numerous)
+				List<PathObject> sortable = new ArrayList<>();
+				List<PathObject> tmaCores = new ArrayList<>();
+				List<PathObject> others = new ArrayList<>();
+				for (var child : childArray) {
+					assert child != value;
+					if (child.isTMACore())
+						tmaCores.add(child);
+					else if (child.isAnnotation() || child.hasChildObjects())
+						sortable.add(child);
+					else if (includeDetections)
+						others.add(child);
+				}
+				Collections.sort(sortable, DefaultPathObjectComparator.getInstance());
+				
+				// Create nodes in a predictable order
+				List<TreeItem<PathObject>> newChildren = new ArrayList<>(sortable.size() + tmaCores.size() + others.size());
+				for (var child : sortable)
+					newChildren.add(createNode(child));
+				for (var child : tmaCores)
+					newChildren.add(createNode(child));
+				for (var child : others)
+					newChildren.add(createNode(child));
+					
+				children.setAll(newChildren);
+			} else if (!children.isEmpty())
+				children.clear();
 		}
 
 		@Override

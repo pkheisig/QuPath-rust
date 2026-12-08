@@ -97,6 +97,11 @@ public class PathIO {
 	private static final Logger logger = LoggerFactory.getLogger(PathIO.class);
 	
 	/**
+	 * Read buffer size (2 MB) for .qpdata files to minimize SMB/network round-trips on cold opens.
+	 */
+	private static final int QPDATA_READ_BUFFER_SIZE = 2 << 20;
+	
+	/**
 	 * Data file version identifier, written within the .qpdata file.
 	 * Version 1.0 was the first...
 	 * Version 2 switched to integers, and includes Locale information
@@ -286,7 +291,7 @@ public class PathIO {
 		if (fast != null) {
 			return fast;
 		}
-		try (var stream = new BufferedInputStream(Files.newInputStream(path))) {
+		try (var stream = new BufferedInputStream(Files.newInputStream(path), QPDATA_READ_BUFFER_SIZE)) {
 			var imageData = readImageDataSerialized(stream, server);
 			// Set the last saved path (actually the path from which this was opened)
 			imageData.setLastSavedPath(path.toAbsolutePath().toString(), true);
@@ -309,7 +314,10 @@ public class PathIO {
 		Locale locale = Locale.getDefault(Category.FORMAT);
 		boolean localeChanged = false;
 
-		try (ObjectInputStream inStream = createObjectInputStream(new BufferedInputStream(stream))) {
+		InputStream buffered = (stream instanceof BufferedInputStream)
+				? stream
+				: new BufferedInputStream(stream, QPDATA_READ_BUFFER_SIZE);
+		try (ObjectInputStream inStream = createObjectInputStream(buffered)) {
 			
 			ServerBuilder<T> serverBuilder = requestedServerBuilder;
 			PathObjectHierarchy hierarchy = null;
@@ -535,7 +543,7 @@ public class PathIO {
 		if (fast != null) {
 			return fast;
 		}
-		try (var stream = new BufferedInputStream(Files.newInputStream(path))) {
+		try (var stream = new BufferedInputStream(Files.newInputStream(path), QPDATA_READ_BUFFER_SIZE)) {
 			var imageData = readImageDataSerialized(stream, null, serverBuilder);
 			// Set the last saved path (actually the path from which this was opened)
 			imageData.setLastSavedPath(path.toAbsolutePath().toString(), true);
@@ -741,7 +749,7 @@ public class PathIO {
 	 */
 	public static PathObjectHierarchy readHierarchy(final Path path) throws IOException {
 		logger.info("Reading hierarchy from {}", path.getFileName().toString());
-		try (var stream = Files.newInputStream(path)) {
+		try (var stream = new BufferedInputStream(Files.newInputStream(path), QPDATA_READ_BUFFER_SIZE)) {
 			return readHierarchy(stream);
 		}
 	}
@@ -758,7 +766,10 @@ public class PathIO {
 		Locale locale = Locale.getDefault(Category.FORMAT);
 		boolean localeChanged = false;
 
-		try (ObjectInputStream inStream = createObjectInputStream(new BufferedInputStream(fileIn))) {
+		InputStream buffered = (fileIn instanceof BufferedInputStream)
+				? fileIn
+				: new BufferedInputStream(fileIn, QPDATA_READ_BUFFER_SIZE);
+		try (ObjectInputStream inStream = createObjectInputStream(buffered)) {
 			
 			if (!inStream.readUTF().startsWith("Data file version")) {
 				logger.error("Input stream is not from a valid QuPath data file!");
@@ -853,7 +864,7 @@ public class PathIO {
 		}
 
 		
-		try (var stream = new BufferedInputStream(Files.newInputStream(path))) {
+		try (var stream = new BufferedInputStream(Files.newInputStream(path), QPDATA_READ_BUFFER_SIZE)) {
 			InputStream stream2;
 			// Handle gzip compression
 			if (name.endsWith(EXT_GZIP)) {

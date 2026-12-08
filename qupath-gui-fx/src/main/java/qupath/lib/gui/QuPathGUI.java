@@ -173,6 +173,8 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ExecutorCompletionService;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 
 
@@ -1031,6 +1033,130 @@ public class QuPathGUI {
 	}
 	
 	
+	private static final ExecutorService FOREGROUND_OPEN_POOL = Executors.newFixedThreadPool(2, r -> {
+		Thread t = new Thread(r, "qupath-slide-open-fg");
+		t.setDaemon(true);
+		t.setPriority(Thread.MAX_PRIORITY);
+		return t;
+	});
+
+	private final AtomicLong openRequestSeq = new AtomicLong(0L);
+
+	/**
+	 * Immutable snapshot of active display settings captured on the JavaFX Application Thread
+	 * so background overview pre-compositing never reads live JavaFX ObservableLists.
+	 */
+	private static final class DisplayOverviewSnapshot {
+		final String signature;
+		final int[] chIndices;
+		final float[] mins;
+		final float[] maxs;
+		final int[] colors;
+		final boolean invert;
+		final boolean empty;
+
+		private DisplayOverviewSnapshot(
+				String signature, int[] chIndices, float[] mins, float[] maxs, int[] colors,
+				boolean invert, boolean empty) {
+			this.signature = signature;
+			this.chIndices = chIndices;
+			this.mins = mins;
+			this.maxs = maxs;
+			this.colors = colors;
+			this.invert = invert;
+			this.empty = empty;
+		}
+
+		static DisplayOverviewSnapshot capture(qupath.lib.display.ImageDisplay display) {
+			if (display == null)
+				return null;
+			String sig = display.getDisplaySignature();
+			if (sig == null)
+				return null;
+			qupath.lib.display.ChannelDisplayMode mode = display.displayMode().getValue();
+			if (mode == null)
+				mode = qupath.lib.display.ChannelDisplayMode.COLOR;
+			boolean isGray = mode == qupath.lib.display.ChannelDisplayMode.GRAYSCALE
+					|| mode == qupath.lib.display.ChannelDisplayMode.INVERTED_GRAYSCALE;
+			boolean isInv = mode.invertColors();
+			List<qupath.lib.display.ChannelDisplayInfo> sel = List.copyOf(display.selectedChannels());
+			if (sel.isEmpty()) {
+				return new DisplayOverviewSnapshot(sig, new int[0], new float[0], new float[0], new int[0], isInv, true);
+			}
+			int nc = sel.size();
+			int[] chIdx = new int[nc];
+			float[] mins = new float[nc];
+			float[] maxs = new float[nc];
+			int[] colors = new int[nc];
+			for (int i = 0; i < nc; i++) {
+				qupath.lib.display.ChannelDisplayInfo info = sel.get(i);
+				if (!(info instanceof qupath.lib.display.DirectServerChannelInfo direct))
+					return null;
+				chIdx[i] = direct.getChannel();
+				mins[i] = direct.getMinDisplay();
+				maxs[i] = direct.getMaxDisplay();
+				if (isGray) {
+					colors[i] = 0x00FFFFFF;
+				} else {
+					Integer col = direct.getColor();
+					int rgb = col == null ? 0x00FFFFFF : col;
+					if (isInv) {
+						int r = 255 - qupath.lib.common.ColorTools.red(rgb);
+						int g = 255 - qupath.lib.common.ColorTools.green(rgb);
+						int b = 255 - qupath.lib.common.ColorTools.blue(rgb);
+						colors[i] = (r << 16) | (g << 8) | b;
+					} else {
+						colors[i] = rgb & 0x00FFFFFF;
+					}
+				}
+			}
+			return new DisplayOverviewSnapshot(sig, chIdx, mins, maxs, colors, isInv, false);
+		}
+
+		BufferedImage composite(qupath.lib.rust.RustTiffImageServer rustServer, int z, int t, int dstW, int dstH) {
+			if (!qupath.lib.rust.RustCore.isAvailable() || rustServer == null || dstW <= 0 || dstH <= 0)
+				return null;
+			if (empty) {
+				BufferedImage out = new BufferedImage(dstW, dstH, BufferedImage.TYPE_INT_RGB);
+				int fill = invert ? 0xFFFFFFFF : 0xFF000000;
+				Arrays.fill(((java.awt.image.DataBufferInt) out.getRaster().getDataBuffer()).getData(), fill);
+				return out;
+			}
+			int serverCh = rustServer.nChannels();
+			for (int c : chIndices) {
+				if (c < 0 || c >= serverCh)
+					return null;
+			}
+			return rustServer.compositeOverviewDirect(z, t, chIndices, mins, maxs, colors, invert, 1.0f, dstW, dstH, null);
+		}
+	}
+
+	private static int[] computePrecompositeOverviewDims(qupath.lib.rust.RustTiffImageServer rustServer) {
+		int dstW = rustServer.getWidth();
+		int dstH = rustServer.getHeight();
+		long maxPixels = 8_000_000L;
+		if (rustServer.nResolutions() > 1 || (long) dstW * (long) dstH > maxPixels) {
+			double maxDim = Math.max(dstW, dstH);
+			double minDim = Math.min(dstW, dstH);
+			double ds = minDim > 16 ? Math.max(1.0, Math.min(maxDim / 1000.0, minDim / 16.0)) : 1.0;
+			int scaledW = Math.max(1, (int) Math.round(dstW / ds));
+			int scaledH = Math.max(1, (int) Math.round(dstH / ds));
+			if ((long) scaledW * (long) scaledH > maxPixels) {
+				double capDs = Math.sqrt(((double) dstW * (double) dstH) / (double) maxPixels);
+				ds = Math.max(ds, capDs);
+				scaledW = Math.max(1, (int) Math.floor(dstW / ds));
+				scaledH = Math.max(1, (int) Math.floor(dstH / ds));
+			}
+			while ((long) scaledW * (long) scaledH > maxPixels && (scaledW > 1 || scaledH > 1)) {
+				scaledW = Math.max(1, (scaledW * 9) / 10);
+				scaledH = Math.max(1, (scaledH * 9) / 10);
+			}
+			dstW = scaledW;
+			dstH = scaledH;
+		}
+		return new int[] { dstW, dstH };
+	}
+
 	private volatile Runnable pendingBeforeExitHook;
 
 	/**
@@ -1123,6 +1249,7 @@ public class QuPathGUI {
 		threadPoolManager.close();
 
 		// Shut down all our image servers
+		openRequestSeq.incrementAndGet();
 		closeAllOpenImagesWithoutPrompts();
 		qupath.lib.rust.RustSlideCache.clear();
 
@@ -1561,11 +1688,15 @@ public class QuPathGUI {
 		Project<BufferedImage> project = getProject();
 		if (entry == null || project == null)
 			return false;
-		
+
+		qupath.lib.rust.RustSlideCache.noteUserInteraction();
+
 		// Check if we're changing ImageData at all
 		var viewer = getViewer();
 		ImageData<BufferedImage> imageData = viewer.getImageData();
 		if (imageData != null && project.getEntry(imageData) == entry) {
+			openRequestSeq.incrementAndGet();
+			updateCursorForSelectedTool();
 			return false;
 		}
 		
@@ -1573,7 +1704,9 @@ public class QuPathGUI {
 		for (QuPathViewer v : viewerManager.getAllViewers()) {
 			ImageData<BufferedImage> data = v.getImageData();
 			if (data != null && project.getEntry(data) == entry) {
+				openRequestSeq.incrementAndGet();
 				viewerManager.setActiveViewer(v);
+				updateCursorForSelectedTool();
 				return true;
 			}
 		}
@@ -1584,57 +1717,133 @@ public class QuPathGUI {
 				return false;
 		}
 
-		// Check if we need to rotate the image
-		try {
-			imageData = qupath.lib.rust.RustSlideCache.getOrLoad(entry);
-			viewer.setImageData(imageData);
-			var activeDisplay = viewer.getImageDisplay();
-			String displaySig = activeDisplay != null ? activeDisplay.getDisplaySignature() : null;
-			if (activeDisplay != null && displaySig != null && PathPrefs.keepDisplaySettingsProperty().get()) {
-				final String sig = displaySig;
-				qupath.lib.rust.RustSlideCache.prefetchNeighbors(project, entry, sig, rustServer -> {
-					int z = rustServer.nZSlices() / 2;
-					int t = rustServer.nTimepoints() / 2;
-					int dstW = rustServer.getWidth();
-					int dstH = rustServer.getHeight();
-					if (rustServer.nResolutions() > 1) {
-						double maxDim = Math.max(dstW, dstH);
-						double minDim = Math.min(dstW, dstH);
-						double ds = minDim > 16 ? Math.max(1.0, Math.min(maxDim / 1000.0, minDim / 16.0)) : 1.0;
-						dstW = Math.max(1, (int) Math.round(dstW / ds));
-						dstH = Math.max(1, (int) Math.round(dstH / ds));
-					}
-					if (qupath.lib.rust.RustSlideCache.getPrecompositedThumbnail(rustServer.getPath(), sig, z, t, dstW, dstH) != null)
-						return null;
-					BufferedImage pre = activeDisplay.tryCompositeOverviewDirect(rustServer, z, t, dstW, dstH, null);
-					if (pre != null) {
-						qupath.lib.rust.RustSlideCache.putPrecompositedThumbnail(rustServer.getPath(), sig, z, t, dstW, dstH, pre);
-					}
-					return pre;
-				});
-			} else {
-				qupath.lib.rust.RustSlideCache.prefetchNeighbors(project, entry);
+		final long reqSeq = openRequestSeq.incrementAndGet();
+
+		// Off-FX callers (scripts / synchronous callers) keep synchronous behavior
+		if (!Platform.isFxApplicationThread()) {
+			try {
+				ImageData<BufferedImage> loaded = qupath.lib.rust.RustSlideCache.getOrLoad(entry);
+				applyOpenedImageEntry(project, viewer, entry, loaded);
+				return true;
+			} catch (Exception e) {
+				Dialogs.showErrorMessage("Load ImageData", "Error attempting to load image data\n" + e.getLocalizedMessage());
+				logger.error(e.getMessage(), e);
+				viewer.resetImageData();
+				return false;
 			}
-			if (imageData != null && (imageData.getImageType() == null || imageData.getImageType() == ImageType.UNSET)) {
-				var setType = PathPrefs.imageTypeSettingProperty().get();
-				if (setType == ImageTypeSetting.AUTO_ESTIMATE || setType == ImageTypeSetting.PROMPT) {
-					var type = GuiTools.estimateImageType(imageData.getServer(), imageRegionStore.getThumbnail(imageData.getServer(), 0, 0, true));
-					logger.info("Image type estimated to be {}", type);
-					if (setType == ImageTypeSetting.PROMPT) {
-						ImageDetailsPane.promptToSetImageType(imageData, type);
-					} else {
-						imageData.setImageType(type);
-						imageData.setChanged(false); // Don't want to retain this as a change resulting in a prompt to save the data
+		}
+
+		// Warm cache hit on FX thread: apply immediately with zero flicker and zero SMB I/O
+		ImageData<BufferedImage> cached = qupath.lib.rust.RustSlideCache.getIfCached(entry);
+		if (cached != null) {
+			try {
+				applyOpenedImageEntry(project, viewer, entry, cached);
+				updateCursorForSelectedTool();
+				return true;
+			} catch (Exception e) {
+				Dialogs.showErrorMessage("Load ImageData", "Error attempting to load image data\n" + e.getLocalizedMessage());
+				logger.error(e.getMessage(), e);
+				viewer.resetImageData();
+				updateCursorForSelectedTool();
+				return false;
+			}
+		}
+
+		// Cold cache miss on FX thread: load off-FX on dedicated high-priority loader (latest-click-wins)
+		// so Windows DWM / macOS AppKit never freeze on multi-GB SMB .qpdata reads!
+		final Project<BufferedImage> targetProject = project;
+		final QuPathViewer targetViewer = viewer;
+		if (targetViewer != null && targetViewer.getView() != null) {
+			targetViewer.getView().setCursor(Cursor.WAIT);
+		}
+		FOREGROUND_OPEN_POOL.execute(() -> {
+			if (openRequestSeq.get() != reqSeq || getProject() != targetProject)
+				return;
+			try {
+				ImageData<BufferedImage> loaded = qupath.lib.rust.RustSlideCache.getOrLoad(entry);
+				if (openRequestSeq.get() != reqSeq || getProject() != targetProject)
+					return;
+				if (loaded != null) {
+					ImageServer<BufferedImage> server = loaded.getServer();
+					if (server instanceof qupath.lib.rust.RustTiffImageServer rustServer
+							&& qupath.lib.rust.RustSlideCache.isOverviewWithinPixelLimit(rustServer)) {
+						int z = rustServer.nZSlices() / 2;
+						int t = rustServer.nTimepoints() / 2;
+						rustServer.preloadOverview(z, t);
+						rustServer.getOrComputeChannelStats(z, t, 0.01);
 					}
 				}
+				if (openRequestSeq.get() != reqSeq || getProject() != targetProject)
+					return;
+				Platform.runLater(() -> {
+					if (openRequestSeq.get() != reqSeq || getProject() != targetProject)
+						return;
+					try {
+						applyOpenedImageEntry(targetProject, targetViewer, entry, loaded);
+					} catch (Exception e) {
+						Dialogs.showErrorMessage("Load ImageData", "Error attempting to load image data\n" + e.getLocalizedMessage());
+						logger.error(e.getMessage(), e);
+						targetViewer.resetImageData();
+					} finally {
+						updateCursorForSelectedTool();
+					}
+				});
+			} catch (Throwable t) {
+				logger.error("Error attempting to load image data for {}: {}", entry.getImageName(), t.getMessage(), t);
+				Platform.runLater(() -> {
+					if (openRequestSeq.get() != reqSeq || getProject() != targetProject)
+						return;
+					updateCursorForSelectedTool();
+					Dialogs.showErrorMessage("Load ImageData", "Error attempting to load image data\n" + t.getLocalizedMessage());
+					targetViewer.resetImageData();
+				});
 			}
-			return true;
-		} catch (Exception e) {
-			Dialogs.showErrorMessage("Load ImageData", "Error attempting to load image data\n" + e.getLocalizedMessage());
-			logger.error(e.getMessage(), e);
-			// If this failed
-			viewer.resetImageData();
-			return false;
+		});
+		return true;
+	}
+
+	private void applyOpenedImageEntry(
+			Project<BufferedImage> project,
+			QuPathViewer viewer,
+			ProjectImageEntry<BufferedImage> entry,
+			ImageData<BufferedImage> imageData) throws IOException {
+		viewer.setImageData(imageData);
+		var activeDisplay = viewer.getImageDisplay();
+		DisplayOverviewSnapshot snapshot = (Platform.isFxApplicationThread()
+				&& activeDisplay != null
+				&& PathPrefs.keepDisplaySettingsProperty().get())
+				? DisplayOverviewSnapshot.capture(activeDisplay)
+				: null;
+		if (snapshot != null) {
+			qupath.lib.rust.RustSlideCache.prefetchNeighbors(project, entry, snapshot.signature, rustServer -> {
+				int z = rustServer.nZSlices() / 2;
+				int t = rustServer.nTimepoints() / 2;
+				int[] dims = computePrecompositeOverviewDims(rustServer);
+				int dstW = dims[0];
+				int dstH = dims[1];
+				if (qupath.lib.rust.RustSlideCache.getPrecompositedThumbnail(rustServer.getPath(), snapshot.signature, z, t, dstW, dstH) != null)
+					return null;
+				BufferedImage pre = snapshot.composite(rustServer, z, t, dstW, dstH);
+				if (pre != null) {
+					qupath.lib.rust.RustSlideCache.putPrecompositedThumbnail(rustServer.getPath(), snapshot.signature, z, t, dstW, dstH, pre);
+				}
+				return pre;
+			});
+		} else {
+			qupath.lib.rust.RustSlideCache.prefetchNeighbors(project, entry);
+		}
+		if (imageData != null && (imageData.getImageType() == null || imageData.getImageType() == ImageType.UNSET)) {
+			var setType = PathPrefs.imageTypeSettingProperty().get();
+			if (setType == ImageTypeSetting.AUTO_ESTIMATE || setType == ImageTypeSetting.PROMPT) {
+				var type = GuiTools.estimateImageType(imageData.getServer(), imageRegionStore.getThumbnail(imageData.getServer(), 0, 0, true));
+				logger.info("Image type estimated to be {}", type);
+				if (setType == ImageTypeSetting.PROMPT) {
+					ImageDetailsPane.promptToSetImageType(imageData, type);
+				} else {
+					imageData.setImageType(type);
+					imageData.setChanged(false); // Don't want to retain this as a change resulting in a prompt to save the data
+				}
+			}
 		}
 	}
 	
@@ -2701,6 +2910,7 @@ public class QuPathGUI {
 				list.add(0, uri);
 		}
 		
+		openRequestSeq.incrementAndGet();
 		this.projectProperty.set(project);
 		var projectBrowser = mainPaneManager.getAnalysisTabPane().getProjectBrowser();
 		if (projectBrowser != null && !projectBrowser.setProject(project)) {

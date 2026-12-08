@@ -26,6 +26,7 @@ package qupath.lib.images.servers;
 import org.locationtech.jts.geom.Geometry;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import qupath.lib.color.ColorModelFactory;
 import qupath.lib.images.servers.ImageServerBuilder.ServerBuilder;
 import qupath.lib.regions.ImageRegion;
 import qupath.lib.regions.RegionRequest;
@@ -48,6 +49,7 @@ import java.util.Map.Entry;
 import java.util.Set;
 import java.util.TreeSet;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * An ImageServer that combines regions from multiple separate ImageServers, 
@@ -129,7 +131,9 @@ public class SparseImageServer extends AbstractTileableImageServer {
 				server = manager.getServer(region, 1);
 				if (metadata == null) {
 					metadata = server.getMetadata();
-					colorModel = server.getDefaultThumbnail(0, 0).getColorModel();
+					colorModel = metadata.isRGB()
+							? new BufferedImage(1, 1, BufferedImage.TYPE_INT_RGB).getColorModel()
+							: ColorModelFactory.createColorModel(metadata.getPixelType(), metadata.getChannels());
 				}
 				if (path == null)
 					paths.add(region.toString() + " (" + server.getPath() + ")");
@@ -222,6 +226,7 @@ public class SparseImageServer extends AbstractTileableImageServer {
 	protected BufferedImage readTile(final TileRequest tileRequest) throws IOException {
 		
 		WritableRaster raster = null;
+		ColorModel tileColorModel = colorModel;
 		
 		for (ImageRegion subRegion : manager.getRegions()) {
 			
@@ -253,8 +258,12 @@ public class SparseImageServer extends AbstractTileableImageServer {
 						xr, yr, xr2-xr, yr2-yr, tileRequest.getZ() + originZ, tileRequest.getT() + originT);
 				
 				BufferedImage imgTemp = null;
-				synchronized (serverTemp) {
-					imgTemp = serverTemp.readRegion(requestTemp);					
+				if (serverTemp instanceof qupath.lib.rust.RustTiffImageServer) {
+					imgTemp = serverTemp.readRegion(requestTemp);
+				} else {
+					synchronized (serverTemp) {
+						imgTemp = serverTemp.readRegion(requestTemp);
+					}
 				}
 				
 				if (imgTemp == null)
@@ -262,7 +271,10 @@ public class SparseImageServer extends AbstractTileableImageServer {
 				
 				// If we don't have an output image yet, create a compatible one
 				if (raster == null) {
-					raster = imgTemp.getRaster().createCompatibleWritableRaster(tileRequest.getTileWidth(), tileRequest.getTileHeight());					
+					raster = imgTemp.getRaster().createCompatibleWritableRaster(tileRequest.getTileWidth(), tileRequest.getTileHeight());
+					if (tileColorModel == null || !tileColorModel.isCompatibleRaster(raster)) {
+						tileColorModel = imgTemp.getColorModel();
+					}
 				}
 				
 				int x = (int)Math.round((x1 - tileRequest.getImageX() - originX) / downsample);
@@ -278,7 +290,7 @@ public class SparseImageServer extends AbstractTileableImageServer {
 		if (raster == null) {
 			return getEmptyTile(tileRequest.getTileWidth(), tileRequest.getTileHeight(), true);
 		}
-		return new BufferedImage(colorModel, raster, false, null);
+		return new BufferedImage(tileColorModel, raster, false, null);
 	}
 
 	/**
@@ -345,8 +357,12 @@ public class SparseImageServer extends AbstractTileableImageServer {
 				subReq = RegionRequest.createInstance(subServer.getPath(), reqDownsample, 0, 0, subW, subH, sub.getZ(), sub.getT());
 			}
 			BufferedImage img;
-			synchronized (subServer) {
+			if (subServer instanceof qupath.lib.rust.RustTiffImageServer) {
 				img = subServer.readRegion(subReq);
+			} else {
+				synchronized (subServer) {
+					img = subServer.readRegion(subReq);
+				}
 			}
 			if (img != null) {
 				RegionRequest mosaicKey = RegionRequest.createInstance(
@@ -505,7 +521,8 @@ public class SparseImageServer extends AbstractTileableImageServer {
 		private Set<Double> downsamples = new TreeSet<>();
 		
 		private transient List<ImageRegion> regionList;
-		private transient Map<ServerBuilder<BufferedImage>, ImageServer<BufferedImage>> serverMap = new HashMap<>();
+		private transient Map<ServerBuilder<BufferedImage>, ImageServer<BufferedImage>> serverMap = new ConcurrentHashMap<>();
+		private transient ConcurrentHashMap<ServerBuilder<BufferedImage>, Object> builderLocks = new ConcurrentHashMap<>();
 		
 		/**
 		 * Add the path to a new ImageServer for a specified region & downsample.
@@ -576,29 +593,40 @@ public class SparseImageServer extends AbstractTileableImageServer {
 		 * @return
 		 * @throws IOException 
 		 */
-		public synchronized ImageServer<BufferedImage> getServer(ImageRegion region, double downsample) throws IOException {
-			// Get the best resolution map for the specified region & return null if none found
-			List<SparseImageServerManagerResolution> resolutions = regionMap.get(region);
-			if (resolutions == null || resolutions.isEmpty())
-				return null;
-			int level = resolutions.size()-1;
-			while (level > 0 && resolutions.get(level).getDownsample() > downsample) {
-				level--;
+		public ImageServer<BufferedImage> getServer(ImageRegion region, double downsample) throws IOException {
+			// Resolve builder under monitor briefly, then build outside synchronized(this) using a per-builder lock
+			ServerBuilder<BufferedImage> builder;
+			synchronized (this) {
+				// Get the best resolution map for the specified region & return null if none found
+				List<SparseImageServerManagerResolution> resolutions = regionMap.get(region);
+				if (resolutions == null || resolutions.isEmpty())
+					return null;
+				int level = resolutions.size() - 1;
+				while (level > 0 && resolutions.get(level).getDownsample() > downsample) {
+					level--;
+				}
+				builder = resolutions.get(level).getServerBuilder();
 			}
-			
+
 			// Create a new ImageServer if we need to, or reuse an existing one
 			// Note: the same server might be reused for multiple regions/resolutions if they have the same path
-			ServerBuilder<BufferedImage> builder = resolutions.get(level).getServerBuilder();
 			ImageServer<BufferedImage> server = serverMap.get(builder);
-			if (server == null) {
-				try {
-					server = builder.build();
-				} catch (IOException e) {
-					throw e;
-				} catch (Exception e) {
-					throw new IOException(e);
+			if (server != null)
+				return server;
+
+			Object lock = builderLocks.computeIfAbsent(builder, k -> new Object());
+			synchronized (lock) {
+				server = serverMap.get(builder);
+				if (server == null) {
+					try {
+						server = builder.build();
+					} catch (IOException e) {
+						throw e;
+					} catch (Exception e) {
+						throw new IOException(e);
+					}
+					serverMap.put(builder, server);
 				}
-				serverMap.put(builder, server);
 			}
 			return server;
 		}

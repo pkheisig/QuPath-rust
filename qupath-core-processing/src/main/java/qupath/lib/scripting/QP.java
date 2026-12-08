@@ -4641,6 +4641,31 @@ public class QP {
 		ObjectClassifier classifier = loadObjectClassifier(names);
 		
 		var pathObjects = classifier.getCompatibleObjects(imageData);
+		if (!pathObjects.isEmpty()) {
+			Map<String, Integer> missingCounts = classifier.getMissingFeatures(imageData, pathObjects);
+			if (!missingCounts.isEmpty()) {
+				int maxSample = 10;
+				var sb = new StringBuilder();
+				sb.append("Missing features for object classifier ")
+					.append(Arrays.toString(names))
+					.append(" (").append(missingCounts.size()).append(" missing):\n");
+				int n = pathObjects.size();
+				int shown = 0;
+				for (var entry : missingCounts.entrySet()) {
+					if (shown < maxSample) {
+						double percent = entry.getValue() * 100.0 / n;
+						sb.append("\t").append(entry.getKey()).append(": ")
+							.append(entry.getValue()).append(" objects (")
+							.append(GeneralTools.formatNumber(percent, 2)).append("%)\n");
+					}
+					shown++;
+				}
+				if (shown > maxSample) {
+					sb.append("\t... and ").append(shown - maxSample).append(" more missing feature(s)\n");
+				}
+				logger.warn(sb.toString());
+			}
+		}
 		if (classifier.classifyObjects(imageData, pathObjects, true) > 0)
 			imageData.getHierarchy().fireObjectClassificationsChangedEvent(classifier, pathObjects);
 	}

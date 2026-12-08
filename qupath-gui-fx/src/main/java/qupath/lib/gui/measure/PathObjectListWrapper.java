@@ -130,10 +130,15 @@ public class PathObjectListWrapper {
         Object lastNameList = null;
         for (PathObject temp : this.pathObjects) {
             // Fast identity-dedup: RustMeasurementList and closed NumericMeasurementList share the exact same immutable names List!
+            // Cap seenNameLists at 1024 entries so dynamic per-object lists cannot grow the map unboundedly.
             var names = temp.getMeasurementList().getNames();
             if (names != lastNameList && !names.isEmpty()) {
                 lastNameList = names;
-                if (seenNameLists.putIfAbsent(names, Boolean.TRUE) == null) {
+                if (seenNameLists.size() < 1024) {
+                    if (seenNameLists.putIfAbsent(names, Boolean.TRUE) == null) {
+                        featureNames.addAll(names);
+                    }
+                } else {
                     featureNames.addAll(names);
                 }
             }

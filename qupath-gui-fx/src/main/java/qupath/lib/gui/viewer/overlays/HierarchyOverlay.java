@@ -63,10 +63,10 @@ import java.awt.Shape;
 import java.awt.geom.Line2D;
 import java.awt.geom.Rectangle2D;
 import java.awt.image.BufferedImage;
+import java.lang.ref.WeakReference;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
-import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.Map;
 import java.util.Set;
@@ -109,31 +109,19 @@ public class HierarchyOverlay extends AbstractOverlay {
 	 */
 	private final transient DetectionComparator comparator = new DetectionComparator();
 
-	private static final int OVERLAY_SERVER_CACHE_SIZE = 6;
-
 	private static final class CachedOverlayEntry {
-		final PathHierarchyImageServer server;
+		// WeakReference avoids pinning the ImageData key via PathHierarchyImageServer.imageData inside WeakHashMap
+		final WeakReference<PathHierarchyImageServer> serverRef;
 		long hierarchyEventCount;
 
 		CachedOverlayEntry(PathHierarchyImageServer server, long hierarchyEventCount) {
-			this.server = server;
+			this.serverRef = new WeakReference<>(server);
 			this.hierarchyEventCount = hierarchyEventCount;
 		}
 	}
 
 	private final Map<ImageData<BufferedImage>, CachedOverlayEntry> overlayServerCache =
-			Collections.synchronizedMap(new LinkedHashMap<>(16, 0.75f, true) {
-				@Override
-				protected boolean removeEldestEntry(Map.Entry<ImageData<BufferedImage>, CachedOverlayEntry> eldest) {
-					if (size() > OVERLAY_SERVER_CACHE_SIZE) {
-						CachedOverlayEntry old = eldest.getValue();
-						if (regionStore != null && old != null && old.server != null)
-							regionStore.clearCacheForServer(old.server);
-						return true;
-					}
-					return false;
-				}
-			});
+			Collections.synchronizedMap(new WeakHashMap<>());
 
 	/**
 	 * Constructor. Note that a {@link HierarchyOverlay} cannot adapt very efficient to changes in {@link ImageData}, and therefore 
@@ -158,13 +146,14 @@ public class HierarchyOverlay extends AbstractOverlay {
 		long eventCount = imageData.getHierarchy() != null ? imageData.getHierarchy().getEventCount() : -1L;
 		synchronized (overlayServerCache) {
 			CachedOverlayEntry entry = overlayServerCache.get(imageData);
-			if (entry != null) {
+			PathHierarchyImageServer cachedServer = entry != null ? entry.serverRef.get() : null;
+			if (entry != null && cachedServer != null) {
 				if (entry.hierarchyEventCount != eventCount) {
 					if (regionStore != null)
-						regionStore.clearCacheForServer(entry.server);
+						regionStore.clearCacheForServer(cachedServer);
 					entry.hierarchyEventCount = eventCount;
 				}
-				overlayServer = entry.server;
+				overlayServer = cachedServer;
 			} else {
 				PathHierarchyImageServer created = new PathHierarchyImageServer(imageData, getOverlayOptions());
 				overlayServerCache.put(imageData, new CachedOverlayEntry(created, eventCount));
@@ -180,6 +169,10 @@ public class HierarchyOverlay extends AbstractOverlay {
 	 * too long could become a memory leak.
 	 */
 	public void resetImageData() {
+		clearAllCachedOverlays();
+		synchronized (overlayServerCache) {
+			overlayServerCache.clear();
+		}
 		this.imageData = null;
 		this.overlayServer = null;
 	}
@@ -550,8 +543,9 @@ public class HierarchyOverlay extends AbstractOverlay {
 		if (regionStore != null) {
 			synchronized (overlayServerCache) {
 				for (CachedOverlayEntry entry : overlayServerCache.values()) {
-					if (entry != null && entry.server != null)
-						regionStore.clearCacheForServer(entry.server);
+					PathHierarchyImageServer s = entry != null ? entry.serverRef.get() : null;
+					if (s != null)
+						regionStore.clearCacheForServer(s);
 				}
 			}
 		}

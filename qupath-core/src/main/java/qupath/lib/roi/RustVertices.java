@@ -14,6 +14,7 @@ import qupath.lib.geom.Point2;
 
 import java.lang.foreign.MemorySegment;
 import java.lang.foreign.ValueLayout;
+import java.lang.ref.Reference;
 import java.util.AbstractList;
 import java.util.List;
 
@@ -49,20 +50,32 @@ final class RustVertices implements Vertices {
 
     @Override
     public float getX(int idx) {
-        return vertsSeg.getAtIndex(ValueLayout.JAVA_FLOAT, (long) floatOffset + (long) idx * 2L);
+        try {
+            return vertsSeg.getAtIndex(ValueLayout.JAVA_FLOAT, (long) floatOffset + (long) idx * 2L);
+        } finally {
+            Reference.reachabilityFence(keepAlive);
+        }
     }
 
     @Override
     public float getY(int idx) {
-        return vertsSeg.getAtIndex(ValueLayout.JAVA_FLOAT, (long) floatOffset + (long) idx * 2L + 1L);
+        try {
+            return vertsSeg.getAtIndex(ValueLayout.JAVA_FLOAT, (long) floatOffset + (long) idx * 2L + 1L);
+        } finally {
+            Reference.reachabilityFence(keepAlive);
+        }
     }
 
     @Override
     public float[] getX(float[] xArray) {
         if (xArray == null || xArray.length < nVertices)
             xArray = new float[nVertices];
-        for (int i = 0; i < nVertices; i++) {
-            xArray[i] = getX(i);
+        try {
+            for (int i = 0; i < nVertices; i++) {
+                xArray[i] = vertsSeg.getAtIndex(ValueLayout.JAVA_FLOAT, (long) floatOffset + (long) i * 2L);
+            }
+        } finally {
+            Reference.reachabilityFence(keepAlive);
         }
         return xArray;
     }
@@ -71,15 +84,26 @@ final class RustVertices implements Vertices {
     public float[] getY(float[] yArray) {
         if (yArray == null || yArray.length < nVertices)
             yArray = new float[nVertices];
-        for (int i = 0; i < nVertices; i++) {
-            yArray[i] = getY(i);
+        try {
+            for (int i = 0; i < nVertices; i++) {
+                yArray[i] = vertsSeg.getAtIndex(ValueLayout.JAVA_FLOAT, (long) floatOffset + (long) i * 2L + 1L);
+            }
+        } finally {
+            Reference.reachabilityFence(keepAlive);
         }
         return yArray;
     }
 
     @Override
     public Point2 get(int idx) {
-        return new Point2(getX(idx), getY(idx));
+        try {
+            long base = (long) floatOffset + (long) idx * 2L;
+            return new Point2(
+                    vertsSeg.getAtIndex(ValueLayout.JAVA_FLOAT, base),
+                    vertsSeg.getAtIndex(ValueLayout.JAVA_FLOAT, base + 1L));
+        } finally {
+            Reference.reachabilityFence(keepAlive);
+        }
     }
 
     @Override

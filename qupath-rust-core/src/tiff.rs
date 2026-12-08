@@ -7,7 +7,7 @@
 //! by using OS positional I/O (`pread` / `seek_read`) + Rayon parallel tile decoding.
 
 use flate2::read::ZlibDecoder;
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use quick_xml::events::Event;
 use quick_xml::Reader;
 use rayon::prelude::*;
@@ -16,10 +16,19 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::Read;
 use std::os::raw::c_char;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use crate::{cstr_to_str, string_to_c};
+
+const HEADER_BUF_WINDOW: usize = 64 * 1024; // 64 KiB sliding read-ahead window for IFD/header parsing
+const COALESCE_MAX_GAP: u64 = 64 * 1024; // Merge adjacent blocks with gap <= 64 KiB
+const COALESCE_MAX_CHUNK: u64 = 4 * 1024 * 1024; // Max 4 MiB per coalesced read
+const MAX_OVERVIEW_PIXELS: u64 = 4_000_000; // Guard against giant single-level TIFFs in overview cache
+const NEG_CACHE_TTL: Duration = Duration::from_secs(30);
+const NEG_CACHE_MAX_ENTRIES: usize = 256;
 
 // TIFF Tag IDs
 const TAG_NEW_SUBFILE_TYPE: u16 = 254;
@@ -136,7 +145,7 @@ pub struct TiffHandle {
     path: String,
     series: usize,
     mtime_nanos: u128,
-    file: File,
+    reader: TiffFileReader,
     file_len: u64,
     endian: Endian,
     meta: TiffMetaJson,
@@ -144,9 +153,9 @@ pub struct TiffHandle {
     dim_order: String,
 }
 
-// Cross-platform lock-free positional read
+// Cross-platform positional read on a single File handle
 #[cfg(unix)]
-fn read_at_exact(file: &File, mut offset: u64, mut buf: &mut [u8]) -> std::io::Result<()> {
+fn read_at_exact_file(file: &File, mut offset: u64, mut buf: &mut [u8]) -> std::io::Result<()> {
     use std::os::unix::fs::FileExt;
     while !buf.is_empty() {
         let n = file.read_at(buf, offset)?;
@@ -163,7 +172,7 @@ fn read_at_exact(file: &File, mut offset: u64, mut buf: &mut [u8]) -> std::io::R
 }
 
 #[cfg(windows)]
-fn read_at_exact(file: &File, mut offset: u64, mut buf: &mut [u8]) -> std::io::Result<()> {
+fn read_at_exact_file(file: &File, mut offset: u64, mut buf: &mut [u8]) -> std::io::Result<()> {
     use std::os::windows::fs::FileExt;
     while !buf.is_empty() {
         let n = file.seek_read(buf, offset)?;
@@ -177,6 +186,154 @@ fn read_at_exact(file: &File, mut offset: u64, mut buf: &mut [u8]) -> std::io::R
         buf = &mut buf[n..];
     }
     Ok(())
+}
+
+/// Platform-optimal concurrent positional reader:
+/// - Unix/macOS: `pread` (`FileExt::read_at`) is lock-free in the kernel, so one `File` handle suffices.
+/// - Windows: `FileObject->Lock` serializes concurrent `seek_read`s on a single handle in the kernel;
+///   we keep a small pool of up to 8 read-only `File` handles opened lazily on demand and leased via RAII!
+#[cfg(unix)]
+struct TiffFileReader {
+    file: File,
+}
+
+#[cfg(unix)]
+impl TiffFileReader {
+    fn new(file: File, _os_path: PathBuf) -> Self {
+        Self { file }
+    }
+
+    #[inline]
+    fn read_at_exact(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+        read_at_exact_file(&self.file, offset, buf)
+    }
+}
+
+#[cfg(windows)]
+const WIN_HANDLE_POOL_MAX: usize = 8;
+
+#[cfg(windows)]
+struct TiffFileReader {
+    file_path: PathBuf,
+    pool: Mutex<Vec<File>>,
+}
+
+#[cfg(windows)]
+struct PooledFileGuard<'a> {
+    pool: &'a Mutex<Vec<File>>,
+    file: Option<File>,
+}
+
+#[cfg(windows)]
+impl Drop for PooledFileGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(f) = self.file.take() {
+            let mut guard = self.pool.lock();
+            if guard.len() < WIN_HANDLE_POOL_MAX {
+                guard.push(f);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+impl TiffFileReader {
+    fn new(initial_file: File, os_path: PathBuf) -> Self {
+        let mut handles = Vec::with_capacity(WIN_HANDLE_POOL_MAX);
+        handles.push(initial_file);
+        Self {
+            file_path: os_path,
+            pool: Mutex::new(handles),
+        }
+    }
+
+    fn lease(&self) -> std::io::Result<PooledFileGuard<'_>> {
+        let existing = self.pool.lock().pop();
+        let file = match existing {
+            Some(f) => f,
+            None => File::open(&self.file_path)?,
+        };
+        Ok(PooledFileGuard {
+            pool: &self.pool,
+            file: Some(file),
+        })
+    }
+
+    fn read_at_exact(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+        let lease = self.lease()?;
+        let file = lease.file.as_ref().expect("leased file handle missing");
+        read_at_exact_file(file, offset, buf)
+    }
+}
+
+/// 64 KiB sliding read-ahead window for IFD header & tag parsing so opening a TIFF over SMB
+/// issues ~10–30 reads instead of 1,500–2,500 tiny sequential syscalls.
+struct BufferedRangeReader<'a> {
+    file: &'a File,
+    file_len: u64,
+    win_start: u64,
+    win_len: usize,
+    buf: Vec<u8>,
+}
+
+impl<'a> BufferedRangeReader<'a> {
+    fn new(file: &'a File, file_len: u64) -> Self {
+        Self {
+            file,
+            file_len,
+            win_start: 0,
+            win_len: 0,
+            buf: vec![0u8; HEADER_BUF_WINDOW],
+        }
+    }
+
+    fn read_exact_at(&mut self, offset: u64, dst: &mut [u8]) -> std::io::Result<()> {
+        if dst.is_empty() {
+            return Ok(());
+        }
+        let end = offset.checked_add(dst.len() as u64).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "offset overflow")
+        })?;
+        if end > self.file_len {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "unexpected EOF in buffered TIFF read",
+            ));
+        }
+
+        let win_end = self.win_start + (self.win_len as u64);
+        if self.win_len > 0 && offset >= self.win_start && end <= win_end {
+            let s = (offset - self.win_start) as usize;
+            dst.copy_from_slice(&self.buf[s..s + dst.len()]);
+            return Ok(());
+        }
+
+        // Large single tag (e.g. OME-XML or big tile offset array): read directly without thrashing the IFD window
+        if dst.len() > HEADER_BUF_WINDOW {
+            return read_at_exact_file(self.file, offset, dst);
+        }
+
+        // On backward jump (e.g. libtiff writing tag arrays right before IFD), include 16 KiB look-behind
+        let cand_start = if self.win_len > 0 && offset < self.win_start {
+            offset.saturating_sub(16 * 1024)
+        } else {
+            offset
+        };
+        let cand_avail = (self.file_len - cand_start).min(HEADER_BUF_WINDOW as u64) as usize;
+        let (win_start, win_len) = if cand_start + (cand_avail as u64) < end {
+            let a = (self.file_len - offset).min(HEADER_BUF_WINDOW as u64) as usize;
+            (offset, a)
+        } else {
+            (cand_start, cand_avail)
+        };
+        read_at_exact_file(self.file, win_start, &mut self.buf[..win_len])?;
+        self.win_start = win_start;
+        self.win_len = win_len;
+
+        let s = (offset - self.win_start) as usize;
+        dst.copy_from_slice(&self.buf[s..s + dst.len()]);
+        Ok(())
+    }
 }
 
 #[inline]
@@ -217,7 +374,7 @@ fn type_size(ty: u16) -> Option<u64> {
 }
 
 fn read_tag_bytes(
-    file: &File,
+    reader: &mut BufferedRangeReader<'_>,
     file_len: u64,
     endian: Endian,
     bigtiff: bool,
@@ -240,7 +397,7 @@ fn read_tag_bytes(
             return Err(format!("TIFF tag out of bounds: off={off} total={total} len={file_len}"));
         }
         let mut buf = vec![0u8; total as usize];
-        read_at_exact(file, off, &mut buf).map_err(|e| e.to_string())?;
+        reader.read_exact_at(off, &mut buf).map_err(|e| e.to_string())?;
         Ok(buf)
     }
 }
@@ -284,21 +441,22 @@ fn parse_rational(bytes: &[u8], endian: Endian) -> Option<f64> {
 }
 
 fn parse_ifd(
-    file: &File,
+    reader: &mut BufferedRangeReader<'_>,
     file_len: u64,
     endian: Endian,
     bigtiff: bool,
     offset: u64,
     parse_subifds: bool,
     parse_description: bool,
+    fail_fast_codec: bool,
 ) -> Result<(Ifd, u64), String> {
     let (n_entries, entries_off, entry_size) = if bigtiff {
         let mut hdr = [0u8; 8];
-        read_at_exact(file, offset, &mut hdr).map_err(|e| e.to_string())?;
+        reader.read_exact_at(offset, &mut hdr).map_err(|e| e.to_string())?;
         (r_u64(&hdr, endian), offset + 8, 20u64)
     } else {
         let mut hdr = [0u8; 2];
-        read_at_exact(file, offset, &mut hdr).map_err(|e| e.to_string())?;
+        reader.read_exact_at(offset, &mut hdr).map_err(|e| e.to_string())?;
         (r_u16(&hdr, endian) as u64, offset + 2, 12u64)
     };
 
@@ -308,7 +466,7 @@ fn parse_ifd(
     let next_ptr_size = if bigtiff { 8u64 } else { 4u64 };
     let block_len = (n_entries * entry_size + next_ptr_size) as usize;
     let mut block = vec![0u8; block_len];
-    read_at_exact(file, entries_off, &mut block).map_err(|e| e.to_string())?;
+    reader.read_exact_at(entries_off, &mut block).map_err(|e| e.to_string())?;
 
     let mut ifd = Ifd {
         width: 0,
@@ -381,7 +539,7 @@ fn parse_ifd(
             continue;
         }
 
-        let raw = read_tag_bytes(file, file_len, endian, bigtiff, ty, count, val_field)?;
+        let raw = read_tag_bytes(reader, file_len, endian, bigtiff, ty, count, val_field)?;
         match tag {
             TAG_NEW_SUBFILE_TYPE => {
                 if let Some(&v) = parse_u64_vec(&raw, ty, count, endian).first() {
@@ -407,6 +565,10 @@ fn parse_ifd(
             TAG_COMPRESSION => {
                 if let Some(&v) = parse_u64_vec(&raw, ty, count, endian).first() {
                     ifd.compression = v as u16;
+                    // Fail fast before reading large OME-XML / offset arrays / SubIFDs on unsupported codecs
+                    if fail_fast_codec && !is_supported_compression(ifd.compression) {
+                        return Err(format!("Unsupported TIFF compression {}", ifd.compression));
+                    }
                 }
             }
             TAG_PHOTOMETRIC => {
@@ -491,6 +653,10 @@ fn parse_ifd(
         }
     }
 
+    if fail_fast_codec && !is_supported_compression(ifd.compression) {
+        return Err(format!("Unsupported TIFF compression {}", ifd.compression));
+    }
+
     if parse_subifds && !sub_ifd_offsets.is_empty() {
         let mut seen: Vec<u64> = Vec::with_capacity(sub_ifd_offsets.len() * 2);
         for sub_off in sub_ifd_offsets {
@@ -498,7 +664,7 @@ fn parse_ifd(
             let mut cur = sub_off;
             while cur != 0 && !seen.contains(&cur) {
                 seen.push(cur);
-                let (sub, next) = parse_ifd(file, file_len, endian, bigtiff, cur, false, false)?;
+                let (sub, next) = parse_ifd(reader, file_len, endian, bigtiff, cur, false, false, false)?;
                 ifd.sub_ifds.push(sub);
                 cur = next;
             }
@@ -766,7 +932,8 @@ fn is_supported_compression(comp: u16) -> bool {
 
 impl TiffHandle {
     pub fn open(path: &str, series: usize) -> Result<Self, String> {
-        let file = File::open(path).map_err(|e| format!("open failed: {e}"))?;
+        let os_path = crate::cache::normalize_os_path(Path::new(path));
+        let file = File::open(&os_path).map_err(|e| format!("open failed: {e}"))?;
         let file_meta = file.metadata().map_err(|e| e.to_string())?;
         let file_len = file_meta.len();
         let mtime_nanos = crate::cache::file_mtime_nanos(&file_meta);
@@ -774,8 +941,9 @@ impl TiffHandle {
             return Err("File too small to be TIFF".into());
         }
 
+        let mut hdr_reader = BufferedRangeReader::new(&file, file_len);
         let mut hdr = [0u8; 16];
-        read_at_exact(&file, 0, &mut hdr).map_err(|e| e.to_string())?;
+        hdr_reader.read_exact_at(0, &mut hdr).map_err(|e| e.to_string())?;
         let endian = match &hdr[0..2] {
             b"II" => Endian::Little,
             b"MM" => Endian::Big,
@@ -794,7 +962,7 @@ impl TiffHandle {
             _ => return Err(format!("Not a TIFF file (magic {magic})")),
         };
 
-        // Walk all top-level IFDs
+        // Walk all top-level IFDs through the 64 KiB sliding read-ahead buffer
         let mut ifds = Vec::new();
         let mut cur = first_ifd;
         let mut idx = 0usize;
@@ -803,9 +971,20 @@ impl TiffHandle {
             if idx > 16384 {
                 return Err("Too many IFDs".into());
             }
-            // Parse ImageDescription on IFD 0, and on subsequent IFDs (up to 64) if PerkinElmer-QPI
+            // Parse ImageDescription on IFD 0, and on subsequent IFDs (up to 64) if PerkinElmer-QPI.
+            // Fail fast on unsupported compression codecs on the very first IFD before reading OME-XML/SubIFDs.
             let parse_desc = idx == 0 || (is_qpi && idx < 64);
-            let (ifd, next) = parse_ifd(&file, file_len, endian, bigtiff, cur, true, parse_desc)?;
+            let fail_fast_codec = idx == 0;
+            let (ifd, next) = parse_ifd(
+                &mut hdr_reader,
+                file_len,
+                endian,
+                bigtiff,
+                cur,
+                true,
+                parse_desc,
+                fail_fast_codec,
+            )?;
             if idx == 0 {
                 if let Some(ref d) = ifd.description {
                     if d.contains("PerkinElmer-QPI-ImageDescription") {
@@ -817,6 +996,7 @@ impl TiffHandle {
             cur = next;
             idx += 1;
         }
+        drop(hdr_reader);
         if ifds.is_empty() {
             return Err("TIFF has no IFDs".into());
         }
@@ -1057,7 +1237,7 @@ impl TiffHandle {
             path: path.to_string(),
             series,
             mtime_nanos,
-            file,
+            reader: TiffFileReader::new(file, os_path),
             file_len,
             endian,
             meta,
@@ -1082,35 +1262,32 @@ impl TiffHandle {
         }
     }
 
-    fn decode_block(
+    fn needs_endian_swap(&self, bps: usize) -> bool {
+        if bps <= 1 {
+            return false;
+        }
+        match self.endian {
+            Endian::Little => cfg!(target_endian = "big"),
+            Endian::Big => cfg!(target_endian = "little"),
+        }
+    }
+
+    fn decompress_block(
         &self,
         ifd: &Ifd,
         block_idx: usize,
+        compressed: &[u8],
         block_w: usize,
         block_h: usize,
         samples: usize,
     ) -> Result<Vec<u8>, String> {
         let bps = (ifd.bits_per_sample / 8) as usize;
         let expected_len = block_w * block_h * samples * bps;
-        if block_idx >= ifd.offsets.len() || block_idx >= ifd.byte_counts.len() {
-            return Ok(vec![0u8; expected_len]);
-        }
-        let off = ifd.offsets[block_idx];
-        let count = ifd.byte_counts[block_idx];
-        if count == 0 || off == 0 {
-            return Ok(vec![0u8; expected_len]);
-        }
-        if off.saturating_add(count) > self.file_len {
-            return Err(format!("TIFF tile out of bounds: off={off} count={count}"));
-        }
-
-        let mut compressed = vec![0u8; count as usize];
-        read_at_exact(&self.file, off, &mut compressed).map_err(|e| e.to_string())?;
 
         let mut decoded = match ifd.compression {
-            1 => compressed,
+            1 => compressed.to_vec(),
             8 | 32946 => {
-                let mut dec = ZlibDecoder::new(&compressed[..]);
+                let mut dec = ZlibDecoder::new(compressed);
                 let mut out = Vec::with_capacity(expected_len);
                 dec.read_to_end(&mut out).map_err(|e| format!("deflate: {e}"))?;
                 out
@@ -1148,25 +1325,26 @@ impl TiffHandle {
                 }
                 out
             }
-            50000 => zstd::bulk::decompress(&compressed, expected_len.max(1024 * 1024))
+            50000 => zstd::bulk::decompress(compressed, expected_len.max(1024 * 1024))
                 .map_err(|e| format!("zstd: {e}"))?,
-            32773 => decode_packbits(&compressed, expected_len),
+            32773 => decode_packbits(compressed, expected_len),
             7 => {
                 // JPEG (prepend JPEGTables if present)
-                let jpeg_buf = if let Some(ref tables) = ifd.jpeg_tables {
+                if let Some(ref tables) = ifd.jpeg_tables {
                     if tables.len() >= 4 && compressed.len() >= 2 {
                         let mut merged = Vec::with_capacity(tables.len() + compressed.len());
                         merged.extend_from_slice(&tables[..tables.len() - 2]); // strip EOI
                         merged.extend_from_slice(&compressed[2..]); // strip SOI
-                        merged
+                        let mut decoder = zune_jpeg::JpegDecoder::new(merged);
+                        decoder.decode().map_err(|e| format!("jpeg: {e:?}"))?
                     } else {
-                        compressed
+                        let mut decoder = zune_jpeg::JpegDecoder::new(compressed);
+                        decoder.decode().map_err(|e| format!("jpeg: {e:?}"))?
                     }
                 } else {
-                    compressed
-                };
-                let mut decoder = zune_jpeg::JpegDecoder::new(jpeg_buf);
-                decoder.decode().map_err(|e| format!("jpeg: {e:?}"))?
+                    let mut decoder = zune_jpeg::JpegDecoder::new(compressed);
+                    decoder.decode().map_err(|e| format!("jpeg: {e:?}"))?
+                }
             }
             c => return Err(format!("Unsupported compression {c}")),
         };
@@ -1196,12 +1374,56 @@ impl TiffHandle {
         Ok(decoded)
     }
 
+    fn decode_block(
+        &self,
+        ifd: &Ifd,
+        block_idx: usize,
+        block_w: usize,
+        block_h: usize,
+        samples: usize,
+    ) -> Result<Vec<u8>, String> {
+        let bps = (ifd.bits_per_sample / 8) as usize;
+        let expected_len = block_w * block_h * samples * bps;
+        if block_idx >= ifd.offsets.len() || block_idx >= ifd.byte_counts.len() {
+            return Ok(vec![0u8; expected_len]);
+        }
+        let off = ifd.offsets[block_idx];
+        let count = ifd.byte_counts[block_idx];
+        if count == 0 || off == 0 {
+            return Ok(vec![0u8; expected_len]);
+        }
+        if off.saturating_add(count) > self.file_len {
+            return Err(format!("TIFF tile out of bounds: off={off} count={count}"));
+        }
+
+        let mut compressed = vec![0u8; count as usize];
+        self.reader.read_at_exact(off, &mut compressed).map_err(|e| e.to_string())?;
+        self.decompress_block(ifd, block_idx, &compressed, block_w, block_h, samples)
+    }
+
     /// Read a tile region `(x, y, w, h)` at pyramid `level` (in level pixel coordinates!)
     /// for all channels (`channel_idx < 0`) or a single channel (`channel_idx >= 0`).
     /// Output is planar native-endian bytes: channel `k` occupies `[k * w * h * bps .. (k+1) * w * h * bps]`.
-    /// For RGB (`is_rgb == true` and `channel_idx < 0`), output is packed `i32` `0xFFRRGGBB` (`w * h * 4` bytes)
-    /// when `rgb_packed == true`, or planar 3x u8 when `rgb_packed == false`.
+    /// Executes all SMB/TIFF reads inside the dedicated `IO_POOL` so foreground compute (`compositor.rs`)
+    /// is never starved by slow network reads and never work-steals SMB I/O onto the JavaFX thread.
     pub fn read_level_region(
+        &self,
+        level: usize,
+        x: u32,
+        y: u32,
+        w: u32,
+        h: u32,
+        z: u32,
+        t: u32,
+        channels: &[u32],
+        out: &mut [u8],
+    ) -> Result<(), String> {
+        crate::cache::io_pool().install(|| {
+            self.read_level_region_inner(level, x, y, w, h, z, t, channels, out)
+        })
+    }
+
+    fn read_level_region_inner(
         &self,
         level: usize,
         x: u32,
@@ -1331,6 +1553,7 @@ impl TiffHandle {
         let bps = (ifd.bits_per_sample / 8) as usize;
         let px_bytes = samples * bps;
         let dst_stride = (w as usize) * px_bytes;
+        let zero_copy_raw = ifd.compression == 1 && ifd.predictor <= 1 && !self.needs_endian_swap(bps);
 
         if ifd.is_tiled {
             let tw = ifd.tile_width;
@@ -1352,43 +1575,7 @@ impl TiffHandle {
 
             let tile_stride = (tw as usize) * px_bytes;
             let n_tiles_req = ((ty1 - ty0 + 1) as usize) * ((tx1 - tx0 + 1) as usize);
-            if n_tiles_req > 1 {
-                let mut coords = Vec::with_capacity(n_tiles_req);
-                for ty in ty0..=ty1 {
-                    for tx in tx0..=tx1 {
-                        coords.push((tx, ty));
-                    }
-                }
-                let decoded: Result<Vec<(u32, u32, Vec<u8>)>, String> = coords
-                    .into_par_iter()
-                    .map(|(tx, ty)| {
-                        let idx = (ty * tiles_x + tx) as usize;
-                        let tile = self.decode_block(ifd, idx, tw as usize, th as usize, samples)?;
-                        Ok((tx, ty, tile))
-                    })
-                    .collect();
-                let decoded = decoded?;
-                for (tx, ty, tile) in decoded {
-                    let tile_x0 = tx * tw;
-                    let tile_y0 = ty * th;
-                    let copy_x0 = x.max(tile_x0);
-                    let copy_y0 = y.max(tile_y0);
-                    let copy_x1 = (x + w).min(tile_x0 + tw).min(ifd.width);
-                    let copy_y1 = (y + h).min(tile_y0 + th).min(ifd.height);
-                    if copy_x1 <= copy_x0 || copy_y1 <= copy_y0 {
-                        continue;
-                    }
-                    let cw_bytes = ((copy_x1 - copy_x0) as usize) * px_bytes;
-                    let src_x = ((copy_x0 - tile_x0) as usize) * px_bytes;
-                    let dst_x = ((copy_x0 - x) as usize) * px_bytes;
-                    for ry in copy_y0..copy_y1 {
-                        let s_off = ((ry - tile_y0) as usize) * tile_stride + src_x;
-                        let d_off = ((ry - y) as usize) * dst_stride + dst_x;
-                        dst[d_off..d_off + cw_bytes]
-                            .copy_from_slice(&tile[s_off..s_off + cw_bytes]);
-                    }
-                }
-            } else {
+            if n_tiles_req == 1 {
                 let idx = (ty0 * tiles_x + tx0) as usize;
                 let tile = self.decode_block(ifd, idx, tw as usize, th as usize, samples)?;
                 let tile_x0 = tx0 * tw;
@@ -1408,32 +1595,220 @@ impl TiffHandle {
                             .copy_from_slice(&tile[s_off..s_off + cw_bytes]);
                     }
                 }
+                return Ok(());
+            }
+
+            // Multi-tile region / overview: coalesce nearby tiles (gap <= 64 KiB, max 4 MiB chunk),
+            // issue one read_at_exact per merged chunk, and decompress directly into `dst`!
+            let mut reqs: Vec<BlockReq> = Vec::with_capacity(n_tiles_req);
+            for ty in ty0..=ty1 {
+                for tx in tx0..=tx1 {
+                    let tile_x0 = tx * tw;
+                    let tile_y0 = ty * th;
+                    let copy_x0 = x.max(tile_x0);
+                    let copy_y0 = y.max(tile_y0);
+                    let copy_x1 = (x + w).min(tile_x0 + tw).min(ifd.width);
+                    let copy_y1 = (y + h).min(tile_y0 + th).min(ifd.height);
+                    if copy_x1 <= copy_x0 || copy_y1 <= copy_y0 {
+                        continue;
+                    }
+                    let idx = (ty * tiles_x + tx) as usize;
+                    let (off, count) = if idx < ifd.offsets.len() && idx < ifd.byte_counts.len() {
+                        (ifd.offsets[idx], ifd.byte_counts[idx])
+                    } else {
+                        (0, 0)
+                    };
+                    if off == 0 || count == 0 {
+                        let cw_bytes = ((copy_x1 - copy_x0) as usize) * px_bytes;
+                        let dst_x = ((copy_x0 - x) as usize) * px_bytes;
+                        for ry in copy_y0..copy_y1 {
+                            let d_off = ((ry - y) as usize) * dst_stride + dst_x;
+                            dst[d_off..d_off + cw_bytes].fill(0);
+                        }
+                        continue;
+                    }
+                    if off.saturating_add(count) > self.file_len {
+                        return Err(format!("TIFF tile out of bounds: off={off} count={count}"));
+                    }
+                    reqs.push(BlockReq {
+                        block_idx: idx,
+                        off,
+                        count,
+                        bx: tx,
+                        by: ty,
+                        block_w: tw as usize,
+                        block_h: th as usize,
+                    });
+                }
+            }
+
+            let chunks = coalesce_blocks(&mut reqs);
+            let sync_dst = SyncMutBytes::new(dst);
+            let expected_tile_bytes = (tw as usize) * (th as usize) * px_bytes;
+
+            let process_chunk = |chunk: &CoalescedChunk| -> Result<(), String> {
+                let mut chunk_buf = vec![0u8; (chunk.end_off - chunk.start_off) as usize];
+                self.reader
+                    .read_at_exact(chunk.start_off, &mut chunk_buf)
+                    .map_err(|e| e.to_string())?;
+                let slice_reqs = &reqs[chunk.block_range.clone()];
+                let decode_one = |req: &BlockReq| -> Result<(), String> {
+                    let rel = (req.off - chunk.start_off) as usize;
+                    let comp = &chunk_buf[rel..rel + req.count as usize];
+                    let tile_x0 = req.bx * tw;
+                    let tile_y0 = req.by * th;
+                    let copy_x0 = x.max(tile_x0);
+                    let copy_y0 = y.max(tile_y0);
+                    let copy_x1 = (x + w).min(tile_x0 + tw).min(ifd.width);
+                    let copy_y1 = (y + h).min(tile_y0 + th).min(ifd.height);
+                    let cw_bytes = ((copy_x1 - copy_x0) as usize) * px_bytes;
+                    let src_x = ((copy_x0 - tile_x0) as usize) * px_bytes;
+                    let dst_x = ((copy_x0 - x) as usize) * px_bytes;
+
+                    if zero_copy_raw && comp.len() >= expected_tile_bytes {
+                        for ry in copy_y0..copy_y1 {
+                            let s_off = ((ry - tile_y0) as usize) * tile_stride + src_x;
+                            let d_off = ((ry - y) as usize) * dst_stride + dst_x;
+                            // Safety: distinct (tx, ty) tiles map to strictly disjoint rectangles in `dst`.
+                            unsafe { sync_dst.write_disjoint(d_off, &comp[s_off..s_off + cw_bytes]); }
+                        }
+                    } else {
+                        let tile = self.decompress_block(
+                            ifd,
+                            req.block_idx,
+                            comp,
+                            req.block_w,
+                            req.block_h,
+                            samples,
+                        )?;
+                        for ry in copy_y0..copy_y1 {
+                            let s_off = ((ry - tile_y0) as usize) * tile_stride + src_x;
+                            let d_off = ((ry - y) as usize) * dst_stride + dst_x;
+                            // Safety: distinct (tx, ty) tiles map to strictly disjoint rectangles in `dst`.
+                            unsafe { sync_dst.write_disjoint(d_off, &tile[s_off..s_off + cw_bytes]); }
+                        }
+                    }
+                    Ok(())
+                };
+                if slice_reqs.len() > 1 {
+                    slice_reqs.par_iter().try_for_each(decode_one)
+                } else {
+                    slice_reqs.iter().try_for_each(decode_one)
+                }
+            };
+
+            if chunks.len() > 1 {
+                chunks.par_iter().try_for_each(process_chunk)?;
+            } else {
+                chunks.iter().try_for_each(process_chunk)?;
             }
         } else {
-            // Stripped TIFF
+            // Stripped TIFF: coalesce contiguous strips (gap <= 64 KiB, max 4 MiB chunk)
             let rps = ifd.rows_per_strip.max(1);
             let s0 = y / rps;
             let s1 = (y + h - 1) / rps;
             let strip_stride = (ifd.width as usize) * px_bytes;
+            let copy_x0 = x;
+            let copy_x1 = (x + w).min(ifd.width);
+            if copy_x1 <= copy_x0 {
+                return Ok(());
+            }
+            let cw_bytes = ((copy_x1 - copy_x0) as usize) * px_bytes;
+            let src_x = (copy_x0 as usize) * px_bytes;
+
+            let mut reqs: Vec<BlockReq> = Vec::with_capacity((s1 - s0 + 1) as usize);
             for s in s0..=s1 {
                 let sy0 = s * rps;
                 let sh = rps.min(ifd.height.saturating_sub(sy0));
-                let strip = self.decode_block(ifd, s as usize, ifd.width as usize, sh as usize, samples)?;
-                let copy_y0 = y.max(sy0);
-                let copy_y1 = (y + h).min(sy0 + sh);
-                let copy_x0 = x;
-                let copy_x1 = (x + w).min(ifd.width);
-                if copy_x1 <= copy_x0 || copy_y1 <= copy_y0 {
+                if sh == 0 {
                     continue;
                 }
-                let cw_bytes = ((copy_x1 - copy_x0) as usize) * px_bytes;
-                let src_x = (copy_x0 as usize) * px_bytes;
-                for ry in copy_y0..copy_y1 {
-                    let s_off = ((ry - sy0) as usize) * strip_stride + src_x;
-                    let d_off = ((ry - y) as usize) * dst_stride;
-                    dst[d_off..d_off + cw_bytes]
-                        .copy_from_slice(&strip[s_off..s_off + cw_bytes]);
+                let copy_y0 = y.max(sy0);
+                let copy_y1 = (y + h).min(sy0 + sh);
+                if copy_y1 <= copy_y0 {
+                    continue;
                 }
+                let idx = s as usize;
+                let (off, count) = if idx < ifd.offsets.len() && idx < ifd.byte_counts.len() {
+                    (ifd.offsets[idx], ifd.byte_counts[idx])
+                } else {
+                    (0, 0)
+                };
+                if off == 0 || count == 0 {
+                    for ry in copy_y0..copy_y1 {
+                        let d_off = ((ry - y) as usize) * dst_stride;
+                        dst[d_off..d_off + cw_bytes].fill(0);
+                    }
+                    continue;
+                }
+                if off.saturating_add(count) > self.file_len {
+                    return Err(format!("TIFF strip out of bounds: off={off} count={count}"));
+                }
+                reqs.push(BlockReq {
+                    block_idx: idx,
+                    off,
+                    count,
+                    bx: 0,
+                    by: s,
+                    block_w: ifd.width as usize,
+                    block_h: sh as usize,
+                });
+            }
+
+            let chunks = coalesce_blocks(&mut reqs);
+            let sync_dst = SyncMutBytes::new(dst);
+
+            let process_chunk = |chunk: &CoalescedChunk| -> Result<(), String> {
+                let mut chunk_buf = vec![0u8; (chunk.end_off - chunk.start_off) as usize];
+                self.reader
+                    .read_at_exact(chunk.start_off, &mut chunk_buf)
+                    .map_err(|e| e.to_string())?;
+                let slice_reqs = &reqs[chunk.block_range.clone()];
+                let decode_one = |req: &BlockReq| -> Result<(), String> {
+                    let rel = (req.off - chunk.start_off) as usize;
+                    let comp = &chunk_buf[rel..rel + req.count as usize];
+                    let sy0 = req.by * rps;
+                    let sh = req.block_h as u32;
+                    let copy_y0 = y.max(sy0);
+                    let copy_y1 = (y + h).min(sy0 + sh);
+                    let expected_strip_bytes = req.block_w * req.block_h * px_bytes;
+
+                    if zero_copy_raw && comp.len() >= expected_strip_bytes {
+                        for ry in copy_y0..copy_y1 {
+                            let s_off = ((ry - sy0) as usize) * strip_stride + src_x;
+                            let d_off = ((ry - y) as usize) * dst_stride;
+                            // Safety: distinct strips cover strictly disjoint row intervals in `dst`.
+                            unsafe { sync_dst.write_disjoint(d_off, &comp[s_off..s_off + cw_bytes]); }
+                        }
+                    } else {
+                        let strip = self.decompress_block(
+                            ifd,
+                            req.block_idx,
+                            comp,
+                            req.block_w,
+                            req.block_h,
+                            samples,
+                        )?;
+                        for ry in copy_y0..copy_y1 {
+                            let s_off = ((ry - sy0) as usize) * strip_stride + src_x;
+                            let d_off = ((ry - y) as usize) * dst_stride;
+                            // Safety: distinct strips cover strictly disjoint row intervals in `dst`.
+                            unsafe { sync_dst.write_disjoint(d_off, &strip[s_off..s_off + cw_bytes]); }
+                        }
+                    }
+                    Ok(())
+                };
+                if slice_reqs.len() > 1 {
+                    slice_reqs.par_iter().try_for_each(decode_one)
+                } else {
+                    slice_reqs.iter().try_for_each(decode_one)
+                }
+            };
+
+            if chunks.len() > 1 {
+                chunks.par_iter().try_for_each(process_chunk)?;
+            } else {
+                chunks.iter().try_for_each(process_chunk)?;
             }
         }
         Ok(())
@@ -1453,13 +1828,53 @@ impl TiffHandle {
     }
 
     /// Get (or load via off-heap RAM cache -> local NVMe cache -> TIFF decode) the overview planes + stats.
-    /// Guarantees the overview is decoded at most ONCE per slide and shared across stats, thumbnails, and compositing!
+    /// Single-flight per `(handle_id, z, t)` guarantees concurrent FX + prefetch threads never decode
+    /// the same overview over SMB twice, and guards against giant single-level TIFFs (> 4M px).
     pub fn get_or_load_overview(
         &self,
         handle_id: u64,
         z: u32,
         t: u32,
     ) -> Result<Arc<crate::cache::OverviewData>, String> {
+        let level = self.preferred_overview_level();
+        let lvl = &self.levels[level];
+        let w = lvl.meta.width;
+        let h = lvl.meta.height;
+        if (w as u64).saturating_mul(h as u64) > MAX_OVERVIEW_PIXELS {
+            return Err("lowest level too large for overview cache".into());
+        }
+
+        if let Some(hit) = crate::cache::get_overview_ram(handle_id, z, t) {
+            return Ok(hit);
+        }
+
+        // Single-flight deduplication per (handle_id, z, t)
+        let flight_key = (handle_id, z, t);
+        let key_lock = {
+            let mut map = overview_inflight().lock();
+            Arc::clone(map.entry(flight_key).or_insert_with(|| Arc::new(Mutex::new(()))))
+        };
+        let _flight_guard = key_lock.lock();
+        struct InflightCleanup<'a> {
+            key: (u64, u32, u32),
+            arc: &'a Arc<Mutex<()>>,
+        }
+        impl Drop for InflightCleanup<'_> {
+            fn drop(&mut self) {
+                let mut map = overview_inflight().lock();
+                if let Some(existing) = map.get(&self.key) {
+                    if Arc::ptr_eq(existing, self.arc) && Arc::strong_count(existing) == 2 {
+                        map.remove(&self.key);
+                    }
+                }
+            }
+        }
+        let _cleanup = InflightCleanup {
+            key: flight_key,
+            arc: &key_lock,
+        };
+
+        // Re-check RAM cache after acquiring single-flight lock (another thread may have populated it!)
         if let Some(hit) = crate::cache::get_overview_ram(handle_id, z, t) {
             return Ok(hit);
         }
@@ -1480,10 +1895,6 @@ impl TiffHandle {
             }
         }
 
-        let level = self.preferred_overview_level();
-        let lvl = &self.levels[level];
-        let w = lvl.meta.width;
-        let h = lvl.meta.height;
         let bps = self.meta.bytes_per_sample as usize;
         let nc = self.meta.size_c as usize;
         let channels: Vec<u32> = (0..nc as u32).collect();
@@ -1521,6 +1932,8 @@ impl TiffHandle {
     }
 
     /// Compute min/max/percentiles (and 1024-bin histograms) for all channels using the cached overview.
+    /// When `saturation != 0.01`, derives the requested saturation range directly from the existing
+    /// 1024-bin `ov.stats` histograms in `< 0.05 ms` instead of rescanning all pixels!
     pub fn compute_channel_stats(
         &self,
         handle_id: u64,
@@ -1532,17 +1945,94 @@ impl TiffHandle {
         if (saturation - 0.01).abs() < 1e-4 {
             return Ok(ov.stats.clone());
         }
-        let nc = ov.size_c as usize;
-        let plane_bytes = (ov.width as usize) * (ov.height as usize) * (ov.bytes_per_sample as usize);
-        let ptype = ov.pixel_type_code;
-        let stats: Vec<ChannelStatsJson> = (0..nc)
-            .into_par_iter()
-            .map(|c| {
-                let slice = &ov.planes[c * plane_bytes..(c + 1) * plane_bytes];
-                compute_single_channel_stats(slice, ptype, saturation)
+        let stats: Vec<ChannelStatsJson> = ov
+            .stats
+            .iter()
+            .map(|st| {
+                let (display_min, display_max) =
+                    display_range_from_histogram(st.min, st.max, &st.counts, saturation);
+                ChannelStatsJson {
+                    min: st.min,
+                    max: st.max,
+                    display_min,
+                    display_max,
+                    n_bins: st.n_bins,
+                    counts: st.counts.clone(),
+                }
             })
             .collect();
         Ok(stats)
+    }
+}
+
+struct BlockReq {
+    block_idx: usize,
+    off: u64,
+    count: u64,
+    bx: u32,
+    by: u32,
+    block_w: usize,
+    block_h: usize,
+}
+
+struct CoalescedChunk {
+    start_off: u64,
+    end_off: u64,
+    block_range: std::ops::Range<usize>,
+}
+
+fn coalesce_blocks(reqs: &mut [BlockReq]) -> Vec<CoalescedChunk> {
+    if reqs.is_empty() {
+        return Vec::new();
+    }
+    reqs.sort_by_key(|r| r.off);
+    let mut chunks: Vec<CoalescedChunk> = Vec::with_capacity(reqs.len().min(32));
+    for (i, r) in reqs.iter().enumerate() {
+        let r_end = r.off.saturating_add(r.count);
+        if let Some(last) = chunks.last_mut() {
+            let merged_end = last.end_off.max(r_end);
+            if r.off <= last.end_off.saturating_add(COALESCE_MAX_GAP)
+                && merged_end.saturating_sub(last.start_off) <= COALESCE_MAX_CHUNK
+            {
+                last.end_off = merged_end;
+                last.block_range.end = i + 1;
+                continue;
+            }
+        }
+        chunks.push(CoalescedChunk {
+            start_off: r.off,
+            end_off: r_end,
+            block_range: i..i + 1,
+        });
+    }
+    chunks
+}
+
+#[derive(Clone, Copy)]
+struct SyncMutBytes {
+    ptr: *mut u8,
+    len: usize,
+}
+
+unsafe impl Send for SyncMutBytes {}
+unsafe impl Sync for SyncMutBytes {}
+
+impl SyncMutBytes {
+    fn new(slice: &mut [u8]) -> Self {
+        Self {
+            ptr: slice.as_mut_ptr(),
+            len: slice.len(),
+        }
+    }
+
+    #[inline]
+    unsafe fn write_disjoint(&self, offset: usize, src: &[u8]) {
+        debug_assert!(offset.checked_add(src.len()).is_some_and(|e| e <= self.len));
+        if offset + src.len() <= self.len {
+            unsafe {
+                std::ptr::copy_nonoverlapping(src.as_ptr(), self.ptr.add(offset), src.len());
+            }
+        }
     }
 }
 
@@ -1554,6 +2044,57 @@ pub struct ChannelStatsJson {
     pub display_max: f64,
     pub n_bins: usize,
     pub counts: Vec<u64>,
+}
+
+fn display_range_from_histogram(
+    vmin: f64,
+    vmax: f64,
+    counts: &[u64],
+    saturation: f64,
+) -> (f64, f64) {
+    let n_bins = counts.len();
+    if !vmin.is_finite() || !vmax.is_finite() || vmin >= vmax || n_bins == 0 {
+        return (vmin, vmax);
+    }
+    let total: u64 = counts.iter().copied().sum();
+    let mut count_sum = total;
+    let mut start_bin = 0usize;
+    let mut end_bin = n_bins;
+    if n_bins > 2 {
+        if counts[0] > counts[1] {
+            count_sum = count_sum.saturating_sub(counts[0]);
+            start_bin = 1;
+        }
+        if counts[n_bins - 1] > counts[n_bins - 2] {
+            count_sum = count_sum.saturating_sub(counts[n_bins - 1]);
+            end_bin = n_bins - 1;
+        }
+    }
+    let bin_w = (vmax - vmin) / (n_bins as f64);
+    let mut disp_min = vmin;
+    let mut disp_max = vmax;
+    if saturation > 0.0 && saturation < 1.0 && count_sum > 0 {
+        let count_max = (count_sum as f64) * saturation;
+        let mut rem = count_max;
+        for i in start_bin..end_bin {
+            let c = counts[i] as f64;
+            if rem < c {
+                disp_min = vmin + (i as f64) * bin_w + (rem / c) * bin_w;
+                break;
+            }
+            rem -= c;
+        }
+        rem = count_max;
+        for i in (start_bin..end_bin).rev() {
+            let c = counts[i] as f64;
+            if rem < c {
+                disp_max = vmin + ((i + 1) as f64) * bin_w - (rem / c) * bin_w;
+                break;
+            }
+            rem -= c;
+        }
+    }
+    (disp_min, disp_max)
 }
 
 fn compute_single_channel_stats(slice: &[u8], pixel_type: u32, saturation: f64) -> ChannelStatsJson {
@@ -1618,52 +2159,14 @@ fn compute_single_channel_stats(slice: &[u8], pixel_type: u32, saturation: f64) 
     let n_bins = 1024usize;
     let mut counts = vec![0u64; n_bins];
     let inv_range = (n_bins as f64) / (vmax - vmin);
-    let mut total: u64 = 0;
     read_vals(&mut |v| {
         let b = ((v - vmin) * inv_range) as isize;
         let idx = b.clamp(0, (n_bins - 1) as isize) as usize;
         counts[idx] += 1;
-        total += 1;
     });
 
     // Match QuPath ImageDisplay.autoSetDisplayRange logic
-    let mut count_sum = total;
-    let mut start_bin = 0usize;
-    let mut end_bin = n_bins;
-    if n_bins > 2 {
-        if counts[0] > counts[1] {
-            count_sum = count_sum.saturating_sub(counts[0]);
-            start_bin = 1;
-        }
-        if counts[n_bins - 1] > counts[n_bins - 2] {
-            count_sum = count_sum.saturating_sub(counts[n_bins - 1]);
-            end_bin = n_bins - 1;
-        }
-    }
-    let bin_w = (vmax - vmin) / (n_bins as f64);
-    let mut disp_min = vmin;
-    let mut disp_max = vmax;
-    if saturation > 0.0 && saturation < 1.0 && count_sum > 0 {
-        let count_max = (count_sum as f64) * saturation;
-        let mut rem = count_max;
-        for i in start_bin..end_bin {
-            let c = counts[i] as f64;
-            if rem < c {
-                disp_min = vmin + (i as f64) * bin_w + (rem / c) * bin_w;
-                break;
-            }
-            rem -= c;
-        }
-        rem = count_max;
-        for i in (start_bin..end_bin).rev() {
-            let c = counts[i] as f64;
-            if rem < c {
-                disp_max = vmin + ((i + 1) as f64) * bin_w - (rem / c) * bin_w;
-                break;
-            }
-            rem -= c;
-        }
-    }
+    let (disp_min, disp_max) = display_range_from_histogram(vmin, vmax, &counts, saturation);
 
     ChannelStatsJson {
         min: vmin,
@@ -1827,21 +2330,35 @@ struct Registry {
 
 static REGISTRY: OnceLock<RwLock<Registry>> = OnceLock::new();
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
-static LAST_ERROR: OnceLock<RwLock<Option<String>>> = OnceLock::new();
+static NEG_CACHE: OnceLock<Mutex<HashMap<(String, usize), (Instant, String)>>> = OnceLock::new();
+static OVERVIEW_INFLIGHT: OnceLock<Mutex<HashMap<(u64, u32, u32), Arc<Mutex<()>>>>> = OnceLock::new();
 
-fn set_last_error(err: String) {
-    let lock = LAST_ERROR.get_or_init(|| RwLock::new(None));
-    *lock.write() = Some(err);
+thread_local! {
+    static LAST_ERROR: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
 }
 
-/// Return the most recent TIFF read/open error string (caller frees with `qupath_free_string`), or null.
+fn neg_cache() -> &'static Mutex<HashMap<(String, usize), (Instant, String)>> {
+    NEG_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn overview_inflight() -> &'static Mutex<HashMap<(u64, u32, u32), Arc<Mutex<()>>>> {
+    OVERVIEW_INFLIGHT.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn set_last_error(err: String) {
+    LAST_ERROR.with(|cell| {
+        *cell.borrow_mut() = Some(err);
+    });
+}
+
+/// Return the most recent TIFF read/open error string for the calling thread
+/// (caller frees with `qupath_free_string`), or null.
 #[unsafe(no_mangle)]
 pub extern "C" fn qupath_tiff_last_error() -> *mut c_char {
-    let lock = LAST_ERROR.get_or_init(|| RwLock::new(None));
-    match lock.read().as_deref() {
+    LAST_ERROR.with(|cell| match cell.borrow().as_deref() {
         Some(s) => string_to_c(s.to_string()),
         None => std::ptr::null_mut(),
-    }
+    })
 }
 
 fn registry() -> &'static RwLock<Registry> {
@@ -1855,6 +2372,8 @@ fn registry() -> &'static RwLock<Registry> {
 
 /// Open a TIFF / BigTIFF / OME-TIFF / QPTIFF file (cached by `(path, series)`).
 /// Returns handle > 0 on success, or 0 on error (writing error message into `err_out` if non-null).
+/// Failed opens (unsupported codecs, missing files) are negatively cached for 30 s (max 256 entries)
+/// so retries fail in `< 1 µs` without re-probing SMB.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn qupath_tiff_open(
     path: *const c_char,
@@ -1871,8 +2390,27 @@ pub unsafe extern "C" fn qupath_tiff_open(
             return *id;
         }
     }
+    {
+        let mut neg = neg_cache().lock();
+        if let Some((ts, msg)) = neg.get(&key) {
+            if ts.elapsed() < NEG_CACHE_TTL {
+                let err_msg = msg.clone();
+                drop(neg);
+                set_last_error(err_msg.clone());
+                if !err_out.is_null() {
+                    unsafe {
+                        *err_out = string_to_c(err_msg);
+                    }
+                }
+                return 0;
+            } else {
+                neg.remove(&key);
+            }
+        }
+    }
     match TiffHandle::open(path_str, series as usize) {
         Ok(handle) => {
+            neg_cache().lock().remove(&key);
             let arc = Arc::new(handle);
             let mut reg = registry().write();
             if let Some((id, _)) = reg.by_key.get(&key) {
@@ -1884,6 +2422,24 @@ pub unsafe extern "C" fn qupath_tiff_open(
             id
         }
         Err(e) => {
+            {
+                let mut neg = neg_cache().lock();
+                let now = Instant::now();
+                if neg.len() >= NEG_CACHE_MAX_ENTRIES {
+                    neg.retain(|_, (ts, _)| now.saturating_duration_since(*ts) < NEG_CACHE_TTL);
+                    if neg.len() >= NEG_CACHE_MAX_ENTRIES {
+                        if let Some(oldest) = neg
+                            .iter()
+                            .min_by_key(|(_, (ts, _))| *ts)
+                            .map(|(k, _)| k.clone())
+                        {
+                            neg.remove(&oldest);
+                        }
+                    }
+                }
+                neg.insert(key, (now, e.clone()));
+            }
+            set_last_error(e.clone());
             if !err_out.is_null() {
                 unsafe {
                     *err_out = string_to_c(e);
@@ -2127,5 +2683,255 @@ pub extern "C" fn qupath_tiff_close(handle_id: u64) {
     let mut reg = registry().write();
     if reg.by_id.remove(&handle_id).is_some() {
         reg.by_key.retain(|_, (id, _)| *id != handle_id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::{CStr, CString};
+    use std::io::Write;
+
+    fn make_req(idx: usize, off: u64, count: u64) -> BlockReq {
+        BlockReq {
+            block_idx: idx,
+            off,
+            count,
+            bx: 0,
+            by: idx as u32,
+            block_w: 16,
+            block_h: 16,
+        }
+    }
+
+    #[test]
+    fn coalesce_sorts_merges_and_caps_chunks() {
+        let mut reqs = vec![
+            make_req(2, 500_000, 10_000),              // far jump (> 64 KiB gap)
+            make_req(0, 1_000, 4_000),                 // chunk 0 start
+            make_req(1, 10_000, 4_000),                // 5 KiB gap -> merge with chunk 0
+            make_req(3, 520_000, 3_900_000),           // 10 KiB gap -> total 3_920_000 <= 4 MiB -> merge with chunk 1
+            make_req(4, 4_425_000, 400_000),           // 5 KiB gap but total 4_325_000 > 4 MiB (4_194_304) -> new chunk 2
+        ];
+        let chunks = coalesce_blocks(&mut reqs);
+        assert_eq!(chunks.len(), 3);
+        assert_eq!((chunks[0].start_off, chunks[0].end_off, chunks[0].block_range.clone()), (1_000, 14_000, 0..2));
+        assert_eq!((chunks[1].start_off, chunks[1].end_off, chunks[1].block_range.clone()), (500_000, 4_420_000, 2..4));
+        assert_eq!((chunks[2].start_off, chunks[2].end_off, chunks[2].block_range.clone()), (4_425_000, 4_825_000, 4..5));
+    }
+
+    #[test]
+    fn buffered_range_reader_forward_backward_and_bypass() {
+        let path = std::env::temp_dir().join(format!("qupath_test_buf_reader_{}.bin", std::process::id()));
+        let len = 200_000usize;
+        let data: Vec<u8> = (0..len).map(|i| ((i * 31 + 7) & 0xFF) as u8).collect();
+        std::fs::write(&path, &data).unwrap();
+        let file = File::open(&path).unwrap();
+        let mut r = BufferedRangeReader::new(&file, len as u64);
+
+        let mut tmp = vec![0u8; 64];
+        r.read_exact_at(100, &mut tmp).unwrap();
+        assert_eq!(&tmp[..], &data[100..164]);
+
+        // Hit inside same 64 KiB window
+        r.read_exact_at(40_000, &mut tmp).unwrap();
+        assert_eq!(&tmp[..], &data[40_000..40_064]);
+
+        // Jump forward, then backward (triggers 16 KiB look-behind)
+        r.read_exact_at(120_000, &mut tmp).unwrap();
+        assert_eq!(&tmp[..], &data[120_000..120_064]);
+        r.read_exact_at(110_000, &mut tmp).unwrap();
+        assert_eq!(&tmp[..], &data[110_000..110_064]);
+
+        // Large read (> 64 KiB) bypasses window cleanly
+        let mut big = vec![0u8; 80_000];
+        r.read_exact_at(50_000, &mut big).unwrap();
+        assert_eq!(&big[..], &data[50_000..130_000]);
+
+        drop(file);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn histogram_resaturation_matches_full_pixel_scan() {
+        let mut raw = Vec::with_capacity(4096 * 2);
+        for i in 0u16..4096u16 {
+            let v = (i.wrapping_mul(17) % 1000) + 10;
+            raw.extend_from_slice(&v.to_ne_bytes());
+        }
+        let base = compute_single_channel_stats(&raw, PIXEL_UINT16, 0.01);
+        for sat in [0.001, 0.005, 0.05, 0.1] {
+            let full = compute_single_channel_stats(&raw, PIXEL_UINT16, sat);
+            let (dmin, dmax) = display_range_from_histogram(base.min, base.max, &base.counts, sat);
+            assert!((full.display_min - dmin).abs() < 1e-12);
+            assert!((full.display_max - dmax).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn thread_local_last_error_is_isolated() {
+        set_last_error("main-thread-err".into());
+        let child_res = std::thread::spawn(|| {
+            // Fresh thread has no error yet
+            assert!(qupath_tiff_last_error().is_null());
+            set_last_error("child-thread-err".into());
+            let ptr = qupath_tiff_last_error();
+            let s = unsafe { CStr::from_ptr(ptr).to_string_lossy().into_owned() };
+            unsafe { crate::qupath_free_string(ptr) };
+            s
+        })
+        .join()
+        .unwrap();
+        assert_eq!(child_res, "child-thread-err");
+
+        let ptr = qupath_tiff_last_error();
+        let main_s = unsafe { CStr::from_ptr(ptr).to_string_lossy().into_owned() };
+        unsafe { crate::qupath_free_string(ptr) };
+        assert_eq!(main_s, "main-thread-err");
+    }
+
+    #[test]
+    fn fail_fast_codec_and_negative_cache() {
+        // Build a minimal Classic Little-Endian TIFF with IFD0 compression=33003 (unsupported JPEG2000)
+        // and bogus ImageDescription offset that would fail with OOB if fail-fast didn't trigger first!
+        let path = std::env::temp_dir().join(format!("qupath_test_failfast_{}.tif", std::process::id()));
+        let mut f = File::create(&path).unwrap();
+        // Header: "II", 42, IFD offset = 8
+        f.write_all(b"II").unwrap();
+        f.write_all(&42u16.to_le_bytes()).unwrap();
+        f.write_all(&8u32.to_le_bytes()).unwrap();
+        // IFD0: 4 entries (Width, Length, Compression=33003, ImageDescription pointing to bogus offset 999999)
+        f.write_all(&4u16.to_le_bytes()).unwrap();
+        let write_entry = |f: &mut File, tag: u16, ty: u16, count: u32, val: u32| {
+            f.write_all(&tag.to_le_bytes()).unwrap();
+            f.write_all(&ty.to_le_bytes()).unwrap();
+            f.write_all(&count.to_le_bytes()).unwrap();
+            f.write_all(&val.to_le_bytes()).unwrap();
+        };
+        write_entry(&mut f, TAG_IMAGE_WIDTH, 4, 1, 100);
+        write_entry(&mut f, TAG_IMAGE_LENGTH, 4, 1, 100);
+        write_entry(&mut f, TAG_COMPRESSION, 3, 1, 33003);
+        write_entry(&mut f, TAG_IMAGE_DESCRIPTION, 2, 1000, 999_999); // would fail OOB if read!
+        f.write_all(&0u32.to_le_bytes()).unwrap(); // next IFD = 0
+        f.flush().unwrap();
+        drop(f);
+
+        let path_c = CString::new(path.to_string_lossy().as_bytes()).unwrap();
+        let mut err_ptr: *mut c_char = std::ptr::null_mut();
+        let h1 = unsafe { qupath_tiff_open(path_c.as_ptr(), 0, &mut err_ptr) };
+        assert_eq!(h1, 0);
+        assert!(!err_ptr.is_null());
+        let err1 = unsafe { CStr::from_ptr(err_ptr).to_string_lossy().into_owned() };
+        unsafe { crate::qupath_free_string(err_ptr) };
+        assert!(err1.contains("Unsupported TIFF compression 33003"), "got: {err1}");
+
+        // Delete file and retry: negative cache should return the same cached error immediately!
+        let _ = std::fs::remove_file(&path);
+        let mut err_ptr2: *mut c_char = std::ptr::null_mut();
+        let h2 = unsafe { qupath_tiff_open(path_c.as_ptr(), 0, &mut err_ptr2) };
+        assert_eq!(h2, 0);
+        assert!(!err_ptr2.is_null());
+        let err2 = unsafe { CStr::from_ptr(err_ptr2).to_string_lossy().into_owned() };
+        unsafe { crate::qupath_free_string(err_ptr2) };
+        assert_eq!(err1, err2);
+    }
+
+    #[test]
+    fn giant_single_level_tiff_rejected_for_overview_cache() {
+        // Minimal single-level 3000x2000 (6_000_000 px > 4_000_000) uncompressed TIFF
+        let path = std::env::temp_dir().join(format!("qupath_test_giant_{}.tif", std::process::id()));
+        let mut f = File::create(&path).unwrap();
+        f.write_all(b"II").unwrap();
+        f.write_all(&42u16.to_le_bytes()).unwrap();
+        f.write_all(&8u32.to_le_bytes()).unwrap();
+        f.write_all(&5u16.to_le_bytes()).unwrap();
+        let write_entry = |f: &mut File, tag: u16, ty: u16, count: u32, val: u32| {
+            f.write_all(&tag.to_le_bytes()).unwrap();
+            f.write_all(&ty.to_le_bytes()).unwrap();
+            f.write_all(&count.to_le_bytes()).unwrap();
+            f.write_all(&val.to_le_bytes()).unwrap();
+        };
+        write_entry(&mut f, TAG_IMAGE_WIDTH, 4, 1, 3000);
+        write_entry(&mut f, TAG_IMAGE_LENGTH, 4, 1, 2000);
+        write_entry(&mut f, TAG_BITS_PER_SAMPLE, 3, 1, 8);
+        write_entry(&mut f, TAG_COMPRESSION, 3, 1, 1);
+        write_entry(&mut f, TAG_SAMPLES_PER_PIXEL, 3, 1, 1);
+        f.write_all(&0u32.to_le_bytes()).unwrap();
+        f.flush().unwrap();
+        drop(f);
+
+        let handle = TiffHandle::open(path.to_str().unwrap(), 0).unwrap();
+        let err = handle.get_or_load_overview(999_999, 0, 0).err().unwrap();
+        assert!(err.contains("lowest level too large for overview cache"), "got: {err}");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn coalesced_stripped_read_and_single_flight_overview() {
+        // Minimal 16x16 u8 stripped TIFF with 4 strips (4 rows each = 64 bytes/strip)
+        let path = std::env::temp_dir().join(format!("qupath_test_strips_{}.tif", std::process::id()));
+        let mut buf: Vec<u8> = Vec::new();
+        // Header: "II", 42, IFD offset = 8
+        buf.extend_from_slice(b"II");
+        buf.extend_from_slice(&42u16.to_le_bytes());
+        buf.extend_from_slice(&8u32.to_le_bytes());
+        // IFD at offset 8: 8 entries -> 2 + 8*12 + 4 = 102 bytes -> ends at 110
+        let strip_offsets_off = 112u32;
+        let strip_counts_off = 128u32;
+        let data_off = 144u32;
+
+        buf.extend_from_slice(&8u16.to_le_bytes());
+        let push_entry = |b: &mut Vec<u8>, tag: u16, ty: u16, count: u32, val: u32| {
+            b.extend_from_slice(&tag.to_le_bytes());
+            b.extend_from_slice(&ty.to_le_bytes());
+            b.extend_from_slice(&count.to_le_bytes());
+            b.extend_from_slice(&val.to_le_bytes());
+        };
+        push_entry(&mut buf, TAG_IMAGE_WIDTH, 4, 1, 16);
+        push_entry(&mut buf, TAG_IMAGE_LENGTH, 4, 1, 16);
+        push_entry(&mut buf, TAG_BITS_PER_SAMPLE, 3, 1, 8);
+        push_entry(&mut buf, TAG_COMPRESSION, 3, 1, 1);
+        push_entry(&mut buf, TAG_STRIP_OFFSETS, 4, 4, strip_offsets_off);
+        push_entry(&mut buf, TAG_SAMPLES_PER_PIXEL, 3, 1, 1);
+        push_entry(&mut buf, TAG_ROWS_PER_STRIP, 4, 1, 4);
+        push_entry(&mut buf, TAG_STRIP_BYTE_COUNTS, 4, 4, strip_counts_off);
+        buf.extend_from_slice(&0u32.to_le_bytes()); // next IFD = 0
+        buf.resize(strip_offsets_off as usize, 0);
+        for s in 0u32..4 {
+            buf.extend_from_slice(&(data_off + s * 64).to_le_bytes());
+        }
+        assert_eq!(buf.len(), strip_counts_off as usize);
+        for _ in 0..4 {
+            buf.extend_from_slice(&64u32.to_le_bytes());
+        }
+        assert_eq!(buf.len(), data_off as usize);
+        let expected: Vec<u8> = (0u16..256).map(|i| i as u8).collect();
+        buf.extend_from_slice(&expected);
+        std::fs::write(&path, &buf).unwrap();
+
+        let handle = Arc::new(TiffHandle::open(path.to_str().unwrap(), 0).unwrap());
+        // Read full region via coalesced stripped reader on IO_POOL
+        let mut out = vec![0u8; 256];
+        handle.read_level_region(0, 0, 0, 16, 16, 0, 0, &[0], &mut out).unwrap();
+        assert_eq!(out, expected);
+
+        // Concurrent get_or_load_overview (single-flight deduplication)
+        let hid = 888_001u64;
+        let h1 = Arc::clone(&handle);
+        let h2 = Arc::clone(&handle);
+        let t1 = std::thread::spawn(move || h1.get_or_load_overview(hid, 0, 0).unwrap());
+        let t2 = std::thread::spawn(move || h2.get_or_load_overview(hid, 0, 0).unwrap());
+        let ov1 = t1.join().unwrap();
+        let ov2 = t2.join().unwrap();
+        assert!(Arc::ptr_eq(&ov1, &ov2), "single-flight should share exact same Arc<OverviewData>");
+        assert_eq!(ov1.planes, expected);
+
+        // Histogram-based saturation recomputation works without pixel rescan
+        let st = handle.compute_channel_stats(hid, 0, 0, 0.05).unwrap();
+        assert_eq!(st.len(), 1);
+        assert!(st[0].display_min >= 0.0 && st[0].display_max <= 255.0);
+
+        crate::cache::evict_handle_ram(hid);
+        let _ = std::fs::remove_file(&path);
     }
 }

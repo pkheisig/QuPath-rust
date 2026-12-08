@@ -8,6 +8,9 @@
 
 use rayon::prelude::*;
 
+/// L1D-friendly stack accumulator tile size (4,096 pixels => 48 KiB for 3×f32, 24 KiB for 3×u16).
+const COMPOSITE_TILE_PIXELS: usize = 4096;
+
 /// Composite `n_channels` planar `f32` channels (each of length `n_pixels`) into packed `0xFFRRGGBB` `u32` pixels.
 ///
 /// Channel parameters are passed as parallel arrays of length `n_channels`:
@@ -73,15 +76,15 @@ pub unsafe extern "C" fn qupath_composite_f32(
     }
     let do_invert = invert != 0;
 
-    // Parallelize in L1-cache-friendly tiles of 16,384 pixels (only parallelize if large enough)
-    let chunk_size = 16384usize;
+    // Parallelize in L1-cache-friendly tiles of 4,096 pixels (only parallelize if large enough)
+    let chunk_size = COMPOSITE_TILE_PIXELS;
     let process_chunk = |chunk_idx: usize, dst: &mut [u32]| {
         let base = chunk_idx * chunk_size;
         let len = dst.len();
-        // Accumulate into small stack/L1 buffers so LLVM auto-vectorizes NEON/AVX2 across pixels!
-        let mut acc_r = [0.0f32; 16384];
-        let mut acc_g = [0.0f32; 16384];
-        let mut acc_b = [0.0f32; 16384];
+        // Accumulate into small stack/L1 buffers (~48 KiB) so LLVM auto-vectorizes NEON/AVX2 across pixels!
+        let mut acc_r = [0.0f32; COMPOSITE_TILE_PIXELS];
+        let mut acc_g = [0.0f32; COMPOSITE_TILE_PIXELS];
+        let mut acc_b = [0.0f32; COMPOSITE_TILE_PIXELS];
 
         for c in 0..nc {
             let src = &planes[c][base..base + len];
@@ -156,7 +159,7 @@ pub unsafe extern "C" fn qupath_composite_u16(
     }
     let nc = n_channels as usize;
     let out = unsafe { std::slice::from_raw_parts_mut(out_rgb_ptr, n_pixels) };
-    if nc == 0 || planes_ptr.is_null() {
+    if nc == 0 || planes_ptr.is_null() || mins_ptr.is_null() || maxs_ptr.is_null() || colors_ptr.is_null() {
         out.fill(if invert != 0 { 0xFFFFFFFF } else { 0xFF000000 });
         return 0;
     }
@@ -193,14 +196,14 @@ pub unsafe extern "C" fn qupath_composite_u16(
         }
     }
     let do_invert = invert != 0;
-    let chunk_size = 16384usize;
+    let chunk_size = COMPOSITE_TILE_PIXELS;
 
     let process_chunk = |chunk_idx: usize, dst: &mut [u32]| {
         let base = chunk_idx * chunk_size;
         let len = dst.len();
-        let mut acc_r = [0.0f32; 16384];
-        let mut acc_g = [0.0f32; 16384];
-        let mut acc_b = [0.0f32; 16384];
+        let mut acc_r = [0.0f32; COMPOSITE_TILE_PIXELS];
+        let mut acc_g = [0.0f32; COMPOSITE_TILE_PIXELS];
+        let mut acc_b = [0.0f32; COMPOSITE_TILE_PIXELS];
 
         for c in 0..nc {
             let src = &planes[c][base..base + len];
@@ -265,7 +268,7 @@ pub unsafe extern "C" fn qupath_composite_u8(
     }
     let nc = n_channels as usize;
     let out = unsafe { std::slice::from_raw_parts_mut(out_rgb_ptr, n_pixels) };
-    if nc == 0 || planes_ptr.is_null() {
+    if nc == 0 || planes_ptr.is_null() || mins_ptr.is_null() || maxs_ptr.is_null() || colors_ptr.is_null() {
         out.fill(if invert != 0 { 0xFFFFFFFF } else { 0xFF000000 });
         return 0;
     }
@@ -314,14 +317,14 @@ pub unsafe extern "C" fn qupath_composite_u8(
         }
     }
     let do_invert = invert != 0;
-    let chunk_size = 16384usize;
+    let chunk_size = COMPOSITE_TILE_PIXELS;
 
     let process_chunk = |chunk_idx: usize, dst: &mut [u32]| {
         let base = chunk_idx * chunk_size;
         let len = dst.len();
-        let mut acc_r = [0u16; 16384];
-        let mut acc_g = [0u16; 16384];
-        let mut acc_b = [0u16; 16384];
+        let mut acc_r = [0u16; COMPOSITE_TILE_PIXELS];
+        let mut acc_g = [0u16; COMPOSITE_TILE_PIXELS];
+        let mut acc_b = [0u16; COMPOSITE_TILE_PIXELS];
         for c in 0..nc {
             let src = &planes[c][base..base + len];
             let lr = &luts_r[c];
@@ -383,6 +386,9 @@ pub fn composite_overview_planes(
     let dw = dst_w as usize;
     let dh = dst_h as usize;
     let n_out = dw * dh;
+    if n_out == 0 {
+        return Ok(());
+    }
     if out.len() < n_out {
         return Err("output buffer too small".into());
     }
@@ -395,6 +401,10 @@ pub fn composite_overview_planes(
 
     let sw = ov.width as usize;
     let sh = ov.height as usize;
+    if sw == 0 || sh == 0 {
+        out.fill(if invert { 0xFFFFFFFF } else { 0xFF000000 });
+        return Ok(());
+    }
     let src_pix = sw * sh;
     let bps = ov.bytes_per_sample as usize;
     let plane_bytes = src_pix * bps;
@@ -517,120 +527,197 @@ pub fn composite_overview_planes(
 
     let ptype = ov.pixel_type_code;
     let raw = &ov.planes;
-    out.par_chunks_exact_mut(dw).enumerate().for_each(|(y, dst_row)| {
-        let s_row = y_row[y];
-        let mut acc_r = vec![0.0f32; dw];
-        let mut acc_g = vec![0.0f32; dw];
-        let mut acc_b = vec![0.0f32; dw];
+    // Process row bands in parallel with reusable per-thread scratch vectors (zero per-row heap allocs).
+    let rows_per_band = 16usize;
+    let band_pixels = dw * rows_per_band;
+    out.par_chunks_mut(band_pixels)
+        .enumerate()
+        .map_init(
+            || (vec![0.0f32; dw], vec![0.0f32; dw], vec![0.0f32; dw]),
+            |(acc_r, acc_g, acc_b), (band_idx, band_out)| {
+                let y0 = band_idx * rows_per_band;
+                for (dy, dst_row) in band_out.chunks_exact_mut(dw).enumerate() {
+                    let y = y0 + dy;
+                    let s_row = y_row[y];
+                    acc_r.fill(0.0);
+                    acc_g.fill(0.0);
+                    acc_b.fill(0.0);
 
-        for i in 0..nc {
-            let c = ch_indices[i] as usize;
-            let plane = &raw[c * plane_bytes..(c + 1) * plane_bytes];
-            let mn = mins[i];
-            let sc = scales[i];
-            let rw = r_w[i];
-            let gw = g_w[i];
-            let bw = b_w[i];
-            match ptype {
-                crate::tiff::PIXEL_FLOAT32 => {
-                    let fp: &[f32] = bytemuck::cast_slice(plane);
-                    for x in 0..dw {
-                        let v = fp[s_row + x_map[x]];
-                        let norm = ((v - mn) * sc).clamp(0.0, 1.0);
-                        acc_r[x] += norm * rw;
-                        acc_g[x] += norm * gw;
-                        acc_b[x] += norm * bw;
+                    for i in 0..nc {
+                        let c = ch_indices[i] as usize;
+                        let plane = &raw[c * plane_bytes..(c + 1) * plane_bytes];
+                        let mn = mins[i];
+                        let sc = scales[i];
+                        let rw = r_w[i];
+                        let gw = g_w[i];
+                        let bw = b_w[i];
+                        match ptype {
+                            crate::tiff::PIXEL_FLOAT32 => {
+                                let fp: &[f32] = bytemuck::cast_slice(plane);
+                                for x in 0..dw {
+                                    let v = fp[s_row + x_map[x]];
+                                    let norm = ((v - mn) * sc).clamp(0.0, 1.0);
+                                    acc_r[x] += norm * rw;
+                                    acc_g[x] += norm * gw;
+                                    acc_b[x] += norm * bw;
+                                }
+                            }
+                            crate::tiff::PIXEL_UINT16 => {
+                                let up: &[u16] = bytemuck::cast_slice(plane);
+                                for x in 0..dw {
+                                    let v = up[s_row + x_map[x]] as f32;
+                                    let norm = ((v - mn) * sc).clamp(0.0, 1.0);
+                                    acc_r[x] += norm * rw;
+                                    acc_g[x] += norm * gw;
+                                    acc_b[x] += norm * bw;
+                                }
+                            }
+                            crate::tiff::PIXEL_UINT8 => {
+                                for x in 0..dw {
+                                    let v = plane[s_row + x_map[x]] as f32;
+                                    let norm = ((v - mn) * sc).clamp(0.0, 1.0);
+                                    acc_r[x] += norm * rw;
+                                    acc_g[x] += norm * gw;
+                                    acc_b[x] += norm * bw;
+                                }
+                            }
+                            crate::tiff::PIXEL_INT16 => {
+                                let ip: &[i16] = bytemuck::cast_slice(plane);
+                                for x in 0..dw {
+                                    let v = ip[s_row + x_map[x]] as f32;
+                                    let norm = ((v - mn) * sc).clamp(0.0, 1.0);
+                                    acc_r[x] += norm * rw;
+                                    acc_g[x] += norm * gw;
+                                    acc_b[x] += norm * bw;
+                                }
+                            }
+                            crate::tiff::PIXEL_INT32 => {
+                                let ip: &[i32] = bytemuck::cast_slice(plane);
+                                for x in 0..dw {
+                                    let v = ip[s_row + x_map[x]] as f32;
+                                    let norm = ((v - mn) * sc).clamp(0.0, 1.0);
+                                    acc_r[x] += norm * rw;
+                                    acc_g[x] += norm * gw;
+                                    acc_b[x] += norm * bw;
+                                }
+                            }
+                            crate::tiff::PIXEL_UINT32 => {
+                                let up: &[u32] = bytemuck::cast_slice(plane);
+                                for x in 0..dw {
+                                    let v = up[s_row + x_map[x]] as f32;
+                                    let norm = ((v - mn) * sc).clamp(0.0, 1.0);
+                                    acc_r[x] += norm * rw;
+                                    acc_g[x] += norm * gw;
+                                    acc_b[x] += norm * bw;
+                                }
+                            }
+                            crate::tiff::PIXEL_FLOAT64 => {
+                                let dp: &[f64] = bytemuck::cast_slice(plane);
+                                for x in 0..dw {
+                                    let v = dp[s_row + x_map[x]] as f32;
+                                    let norm = ((v - mn) * sc).clamp(0.0, 1.0);
+                                    acc_r[x] += norm * rw;
+                                    acc_g[x] += norm * gw;
+                                    acc_b[x] += norm * bw;
+                                }
+                            }
+                            _ => {}
+                        }
                     }
-                }
-                crate::tiff::PIXEL_UINT16 => {
-                    let up: &[u16] = bytemuck::cast_slice(plane);
-                    for x in 0..dw {
-                        let v = up[s_row + x_map[x]] as f32;
-                        let norm = ((v - mn) * sc).clamp(0.0, 1.0);
-                        acc_r[x] += norm * rw;
-                        acc_g[x] += norm * gw;
-                        acc_b[x] += norm * bw;
-                    }
-                }
-                crate::tiff::PIXEL_UINT8 => {
-                    for x in 0..dw {
-                        let v = plane[s_row + x_map[x]] as f32;
-                        let norm = ((v - mn) * sc).clamp(0.0, 1.0);
-                        acc_r[x] += norm * rw;
-                        acc_g[x] += norm * gw;
-                        acc_b[x] += norm * bw;
-                    }
-                }
-                crate::tiff::PIXEL_INT16 => {
-                    let ip: &[i16] = bytemuck::cast_slice(plane);
-                    for x in 0..dw {
-                        let v = ip[s_row + x_map[x]] as f32;
-                        let norm = ((v - mn) * sc).clamp(0.0, 1.0);
-                        acc_r[x] += norm * rw;
-                        acc_g[x] += norm * gw;
-                        acc_b[x] += norm * bw;
-                    }
-                }
-                crate::tiff::PIXEL_INT32 => {
-                    let ip: &[i32] = bytemuck::cast_slice(plane);
-                    for x in 0..dw {
-                        let v = ip[s_row + x_map[x]] as f32;
-                        let norm = ((v - mn) * sc).clamp(0.0, 1.0);
-                        acc_r[x] += norm * rw;
-                        acc_g[x] += norm * gw;
-                        acc_b[x] += norm * bw;
-                    }
-                }
-                crate::tiff::PIXEL_UINT32 => {
-                    let up: &[u32] = bytemuck::cast_slice(plane);
-                    for x in 0..dw {
-                        let v = up[s_row + x_map[x]] as f32;
-                        let norm = ((v - mn) * sc).clamp(0.0, 1.0);
-                        acc_r[x] += norm * rw;
-                        acc_g[x] += norm * gw;
-                        acc_b[x] += norm * bw;
-                    }
-                }
-                crate::tiff::PIXEL_FLOAT64 => {
-                    let dp: &[f64] = bytemuck::cast_slice(plane);
-                    for x in 0..dw {
-                        let v = dp[s_row + x_map[x]] as f32;
-                        let norm = ((v - mn) * sc).clamp(0.0, 1.0);
-                        acc_r[x] += norm * rw;
-                        acc_g[x] += norm * gw;
-                        acc_b[x] += norm * bw;
-                    }
-                }
-                _ => {}
-            }
-        }
 
-        if !invert && !use_gamma {
-            for x in 0..dw {
-                let r = (acc_r[x] + 0.5).min(255.0) as u32;
-                let g = (acc_g[x] + 0.5).min(255.0) as u32;
-                let b = (acc_b[x] + 0.5).min(255.0) as u32;
-                dst_row[x] = 0xFF000000 | (r << 16) | (g << 8) | b;
-            }
-        } else {
-            for x in 0..dw {
-                let mut r = (acc_r[x] + 0.5).min(255.0) as usize;
-                let mut g = (acc_g[x] + 0.5).min(255.0) as usize;
-                let mut b = (acc_b[x] + 0.5).min(255.0) as usize;
-                if invert {
-                    r = 255 - r;
-                    g = 255 - g;
-                    b = 255 - b;
+                    if !invert && !use_gamma {
+                        for x in 0..dw {
+                            let r = (acc_r[x] + 0.5).min(255.0) as u32;
+                            let g = (acc_g[x] + 0.5).min(255.0) as u32;
+                            let b = (acc_b[x] + 0.5).min(255.0) as u32;
+                            dst_row[x] = 0xFF000000 | (r << 16) | (g << 8) | b;
+                        }
+                    } else {
+                        for x in 0..dw {
+                            let mut r = (acc_r[x] + 0.5).min(255.0) as usize;
+                            let mut g = (acc_g[x] + 0.5).min(255.0) as usize;
+                            let mut b = (acc_b[x] + 0.5).min(255.0) as usize;
+                            if invert {
+                                r = 255 - r;
+                                g = 255 - g;
+                                b = 255 - b;
+                            }
+                            if use_gamma {
+                                r = gamma_lut[r] as usize;
+                                g = gamma_lut[g] as usize;
+                                b = gamma_lut[b] as usize;
+                            }
+                            dst_row[x] = 0xFF000000 | ((r as u32) << 16) | ((g as u32) << 8) | (b as u32);
+                        }
+                    }
                 }
-                if use_gamma {
-                    r = gamma_lut[r] as usize;
-                    g = gamma_lut[g] as usize;
-                    b = gamma_lut[b] as usize;
-                }
-                dst_row[x] = 0xFF000000 | ((r as u32) << 16) | ((g as u32) << 8) | (b as u32);
-            }
-        }
-    });
+            },
+        )
+        .for_each(|()| {});
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cache::OverviewData;
+
+    #[test]
+    fn composite_overview_1to1_and_resampled() {
+        // 2-channel 64x48 u8 overview: ch0 = 255 everywhere, ch1 = 0
+        let sw = 64u32;
+        let sh = 48u32;
+        let plane_bytes = (sw * sh) as usize;
+        let mut planes = vec![0u8; plane_bytes * 2];
+        planes[..plane_bytes].fill(255);
+        let ov = OverviewData {
+            level: 0,
+            width: sw,
+            height: sh,
+            size_c: 2,
+            pixel_type_code: crate::tiff::PIXEL_UINT8,
+            bytes_per_sample: 1,
+            is_rgb: false,
+            planes,
+            stats: Vec::new(),
+            stats_json: "[]".into(),
+        };
+
+        // 1:1 path (uses COMPOSITE_TILE_PIXELS = 4096)
+        let mut out_1to1 = vec![0u32; plane_bytes];
+        composite_overview_planes(
+            &ov,
+            &[0, 1],
+            &[0.0, 0.0],
+            &[255.0, 255.0],
+            &[0x00FF0000, 0x0000FF00],
+            false,
+            1.0,
+            sw,
+            sh,
+            &mut out_1to1,
+        )
+        .unwrap();
+        assert!(out_1to1.iter().all(|&px| px == 0xFFFF0000));
+
+        // Resampled path with non-band-multiple height (37 rows => 16 + 16 + 5)
+        let dw = 53u32;
+        let dh = 37u32;
+        let mut out_res = vec![0u32; (dw * dh) as usize];
+        composite_overview_planes(
+            &ov,
+            &[0, 1],
+            &[0.0, 0.0],
+            &[255.0, 255.0],
+            &[0x000000FF, 0x0000FF00],
+            false,
+            1.0,
+            dw,
+            dh,
+            &mut out_res,
+        )
+        .unwrap();
+        assert!(out_res.iter().all(|&px| px == 0xFF0000FF));
+    }
 }

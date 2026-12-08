@@ -811,8 +811,7 @@ public final class PathObjectHierarchy implements Serializable {
 				return fast;
 		}
 
-		Collection<PathObject> target = tileCache.hasRustTree() ? new ArrayList<>(1024) : new HashSet<>();
-		Collection<PathObject> pathObjects = tileCache.getObjectsForRegion(cls, ImageRegion.createInstance(roi), target, true);
+		Collection<PathObject> pathObjects = tileCache.getUniqueObjectsForRegion(cls, ImageRegion.createInstance(roi), true);
 		return filterObjectsForROI(roi, pathObjects);
 	}
 
@@ -915,7 +914,8 @@ public final class PathObjectHierarchy implements Serializable {
 			List<PathObject> detections = new ArrayList<>(pathObjects.size());
 			List<PathObject> nonDetections = new ArrayList<>();
 			for (PathObject child : pathObjects) {
-				if (!sameZT(roi, child.getROI()))
+				ROI cr = child.getROI();
+				if (cr == null || !sameZT(roi, cr))
 					continue;
 				if (child.isDetection())
 					detections.add(child);

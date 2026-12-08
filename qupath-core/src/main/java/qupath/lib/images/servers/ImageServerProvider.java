@@ -193,10 +193,12 @@ public class ImageServerProvider {
 		// Fast path: when no specific builder class was requested, let RustTiffServerBuilder claim
 		// supported local OME-TIFF / BigTIFF / QPTIFF files directly BEFORE touching ServiceLoader
 		// (avoids instantiating BioFormatsServerBuilder and initializing Bio-Formats ~400-600 ms).
+		boolean checkedRustTiff = false;
 		if (requestedClassnames.isEmpty()
 				&& cls.isAssignableFrom(java.awt.image.BufferedImage.class)
 				&& qupath.lib.rust.RustCore.isAvailable()
-				&& "file".equalsIgnoreCase(uri.getScheme())) {
+				&& uri != null && "file".equalsIgnoreCase(uri.getScheme())) {
+			checkedRustTiff = true;
 			try {
 				@SuppressWarnings("unchecked")
 				UriImageSupport<T> rustSupport = (UriImageSupport<T>) new qupath.lib.rust.RustTiffServerBuilder()
@@ -205,6 +207,9 @@ public class ImageServerProvider {
 					supports.add(rustSupport);
 					return supports;
 				}
+				if (rustSupport != null && rustSupport.getSupportLevel() > 0f) {
+					supports.add(rustSupport);
+				}
 			} catch (Exception e) {
 				logger.debug("RustTiffServerBuilder fast-path check failed: {}", e.getMessage());
 			}
@@ -212,6 +217,8 @@ public class ImageServerProvider {
 		synchronized(serviceLoader) {
 			for (ImageServerBuilder<?> provider : serviceLoader) {
 				try {
+					if (checkedRustTiff && provider instanceof qupath.lib.rust.RustTiffServerBuilder)
+						continue;
 					if (!cls.isAssignableFrom(provider.getImageType()))
 						continue;
 					// Check classnames

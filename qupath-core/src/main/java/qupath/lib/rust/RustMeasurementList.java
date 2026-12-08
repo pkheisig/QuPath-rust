@@ -16,6 +16,7 @@ import qupath.lib.measurements.MeasurementListFactory;
 
 import java.lang.foreign.MemorySegment;
 import java.lang.foreign.ValueLayout;
+import java.lang.ref.Reference;
 import java.util.AbstractMap;
 import java.util.AbstractSet;
 import java.util.ArrayList;
@@ -84,7 +85,11 @@ public final class RustMeasurementList implements MeasurementList {
     private float[] copyMmapFloats(int n) {
         float[] vals = new float[n];
         if (n > 0) {
-            MemorySegment.copy(measSeg, ValueLayout.JAVA_FLOAT, (long) floatOffset * 4L, vals, 0, n);
+            try {
+                MemorySegment.copy(measSeg, ValueLayout.JAVA_FLOAT, (long) floatOffset * 4L, vals, 0, n);
+            } finally {
+                Reference.reachabilityFence(keepAlive);
+            }
         }
         return vals;
     }
@@ -124,7 +129,11 @@ public final class RustMeasurementList implements MeasurementList {
     public double getDirectByIndex(int idx) {
         if (idx < 0 || idx >= count)
             return Double.NaN;
-        return measSeg.getAtIndex(ValueLayout.JAVA_FLOAT, (long) floatOffset + idx);
+        try {
+            return measSeg.getAtIndex(ValueLayout.JAVA_FLOAT, (long) floatOffset + idx);
+        } finally {
+            Reference.reachabilityFence(keepAlive);
+        }
     }
 
     @Override
@@ -157,7 +166,11 @@ public final class RustMeasurementList implements MeasurementList {
         int idx = schema.indexOf(name);
         if (idx < 0 || idx >= count)
             return Double.NaN;
-        return measSeg.getAtIndex(ValueLayout.JAVA_FLOAT, (long) floatOffset + idx);
+        try {
+            return measSeg.getAtIndex(ValueLayout.JAVA_FLOAT, (long) floatOffset + idx);
+        } finally {
+            Reference.reachabilityFence(keepAlive);
+        }
     }
 
     @Override
@@ -165,8 +178,12 @@ public final class RustMeasurementList implements MeasurementList {
         var del = mutableDelegate;
         if (del != null) return del.values();
         double[] out = new double[count];
-        for (int i = 0; i < count; i++) {
-            out[i] = measSeg.getAtIndex(ValueLayout.JAVA_FLOAT, (long) floatOffset + i);
+        try {
+            for (int i = 0; i < count; i++) {
+                out[i] = measSeg.getAtIndex(ValueLayout.JAVA_FLOAT, (long) floatOffset + i);
+            }
+        } finally {
+            Reference.reachabilityFence(keepAlive);
         }
         return out;
     }
@@ -177,9 +194,13 @@ public final class RustMeasurementList implements MeasurementList {
     public Measurement getByIndex(int ind) {
         var del = mutableDelegate;
         if (del != null) return del.getByIndex(ind);
-        return new SimpleMeasurement(
-                schema.getNames().get(ind),
-                measSeg.getAtIndex(ValueLayout.JAVA_FLOAT, (long) floatOffset + ind));
+        try {
+            return new SimpleMeasurement(
+                    schema.getNames().get(ind),
+                    measSeg.getAtIndex(ValueLayout.JAVA_FLOAT, (long) floatOffset + ind));
+        } finally {
+            Reference.reachabilityFence(keepAlive);
+        }
     }
 
     @Override
@@ -189,10 +210,14 @@ public final class RustMeasurementList implements MeasurementList {
         List<String> names = schema.getNames();
         int n = Math.min(count, names.size());
         List<Measurement> out = new ArrayList<>(n);
-        for (int i = 0; i < n; i++) {
-            out.add(new SimpleMeasurement(
-                    names.get(i),
-                    measSeg.getAtIndex(ValueLayout.JAVA_FLOAT, (long) floatOffset + i)));
+        try {
+            for (int i = 0; i < n; i++) {
+                out.add(new SimpleMeasurement(
+                        names.get(i),
+                        measSeg.getAtIndex(ValueLayout.JAVA_FLOAT, (long) floatOffset + i)));
+            }
+        } finally {
+            Reference.reachabilityFence(keepAlive);
         }
         return Collections.unmodifiableList(out);
     }

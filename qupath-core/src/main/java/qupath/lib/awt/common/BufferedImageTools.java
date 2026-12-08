@@ -231,8 +231,15 @@ public final class BufferedImageTools {
 		var sm = raster.getSampleModel();
 		var db = raster.getDataBuffer();
 		// Fast path: clone primitive bank arrays directly via SIMD arraycopy instead of AWT pixel-by-pixel copyData
+		boolean allOffsetsZero = true;
+		for (int off : db.getOffsets()) {
+			if (off != 0) {
+				allOffsetsZero = false;
+				break;
+			}
+		}
 		if (raster.getMinX() == 0 && raster.getMinY() == 0 && raster.getParent() == null
-				&& db.getOffset() == 0 && sm instanceof java.awt.image.BandedSampleModel) {
+				&& allOffsetsZero && sm instanceof java.awt.image.BandedSampleModel) {
 			java.awt.image.DataBuffer copyDb = null;
 			if (db instanceof java.awt.image.DataBufferFloat dbf) {
 				float[][] src = dbf.getBankData();

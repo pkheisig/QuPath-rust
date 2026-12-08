@@ -320,7 +320,7 @@ abstract class AbstractImageRegionStore<T> implements ImageRegionStore<T> {
 	 * @param ensureTileReturned 
 	 * @return
 	 */
-	protected synchronized Object requestImageTile(final ImageServer<T> server, final RegionRequest request, final Map<RegionRequest, T> cache, final boolean ensureTileReturned) {
+	protected Object requestImageTile(final ImageServer<T> server, final RegionRequest request, final Map<RegionRequest, T> cache, final boolean ensureTileReturned) {
 		T img = cache.get(request);
 		if (img != null)
 			return img;
@@ -328,35 +328,43 @@ abstract class AbstractImageRegionStore<T> implements ImageRegionStore<T> {
 		if (cache.containsKey(request))
 			return null;
 		// If the region request can be known to return null quickly, avoid making a full request
-		// (at the time of writing, this only makes a difference with PathHierarchyImageServers)
+		// (at the time of writing, this only makes a difference with PathHierarchyImageServers).
+		// Invoke outside synchronized(this) so slow hierarchy/server queries never freeze the FX thread holding regionStore.
 		if (server.isEmptyRegion(request)) {
 //			cache.put(request, null); // Guava cache does not support null
 			return null;
 		}
-		// Start a worker & add to the list
-		TileWorker<T> worker = null;
-		worker = (TileWorker<T>)waitingMap.get(request); // TODO: Consider if this is a bad idea...
-		if (worker != null && worker.isCancelled()) {
-			// Try to fix a bug with z-projection overlays where the projection was lost when the cache filled up
-			workers.remove(worker);
-			worker = null;
-		}
-		if (worker == null) {
-			worker = createTileWorker(server, request, cache, ensureTileReturned);
-			workers.add(worker);
-			if (server instanceof GeneratingImageServer) {
-				if (poolLocal.isShutdown())
-					return null;
-				poolLocal.execute(worker);
+		synchronized (this) {
+			img = cache.get(request);
+			if (img != null)
+				return img;
+			if (cache.containsKey(request))
+				return null;
+			// Start a worker & add to the list
+			TileWorker<T> worker = (TileWorker<T>)waitingMap.get(request); // TODO: Consider if this is a bad idea...
+			if (worker != null && worker.isCancelled()) {
+				// Try to fix a bug with z-projection overlays where the projection was lost when the cache filled up
+				workers.remove(worker);
+				worker = null;
 			}
-			else {
-				if (pool.isShutdown())
-					return null;
-				pool.execute(worker);
+			if (worker == null) {
+				worker = createTileWorker(server, request, cache, ensureTileReturned);
+				if (server instanceof GeneratingImageServer) {
+					if (poolLocal.isShutdown())
+						return null;
+					workers.add(worker);
+					waitingMap.put(request, worker);
+					poolLocal.execute(worker);
+				} else {
+					if (pool.isShutdown())
+						return null;
+					workers.add(worker);
+					waitingMap.put(request, worker);
+					pool.execute(worker);
+				}
 			}
-			waitingMap.put(request, worker);
+			return worker;
 		}
-		return worker;
 	}
 	
 	
@@ -374,12 +382,13 @@ abstract class AbstractImageRegionStore<T> implements ImageRegionStore<T> {
 	 */
 	@Override
 	@SuppressWarnings("unchecked")
-	public synchronized T getThumbnail(ImageServer<T> server, int zPosition, int tPosition, boolean addToCache) {
+	public T getThumbnail(ImageServer<T> server, int zPosition, int tPosition, boolean addToCache) {
 		RegionRequest request = getThumbnailRequest(server, zPosition, tPosition);
 		Object result = requestImageTile(server, request, cache, true);
 		if (!(result instanceof TileWorker<?>))
 			return (T)result;
 		
+		// Note: synchronized(this) is released before awaiting worker.get() so slow SMB/disk reads never block the FX thread on regionStore
 		logger.debug("Thumbnail request for {}, ({}, {})", server, zPosition, tPosition);
 		TileWorker<T> worker = (TileWorker<T>)result;
 		try {

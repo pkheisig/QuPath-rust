@@ -62,8 +62,8 @@ public class MeasurementMapper {
 	private boolean isClassProbability = false;
 	private boolean valid = false;
 	private boolean excludeOutsideRange;
-	private transient qupath.lib.rust.RustMeasurementList.Schema cachedRustSchema;
-	private transient int cachedRustIdx = -1;
+	private record SchemaSlot(qupath.lib.rust.RustMeasurementList.Schema schema, int idx) {}
+	private transient volatile SchemaSlot cachedRustSlot;
 
 	/**
 	 * Constructor.
@@ -226,14 +226,13 @@ public class MeasurementMapper {
 			if (ml instanceof qupath.lib.rust.RustMeasurementList rml) {
 				var sc = rml.getSharedSchemaIfUnmodified();
 				if (sc != null) {
-					var cached = cachedRustSchema;
+					SchemaSlot slot = cachedRustSlot;
 					int idx;
-					if (sc == cached) {
-						idx = cachedRustIdx;
+					if (slot != null && slot.schema() == sc) {
+						idx = slot.idx();
 					} else {
 						idx = sc.indexOf(measurement);
-						cachedRustSchema = sc;
-						cachedRustIdx = idx;
+						cachedRustSlot = new SchemaSlot(sc, idx);
 					}
 					value = idx >= 0 ? rml.getDirectByIndex(idx) : Double.NaN;
 				} else {

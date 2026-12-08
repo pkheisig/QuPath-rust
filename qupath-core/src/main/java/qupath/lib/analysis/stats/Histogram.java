@@ -332,12 +332,87 @@ public class Histogram { // implements Serializable {
 		}
 		h.countSum = sum;
 		h.maxCount = maxC;
-		h.stats = new RunningStatistics();
-		if (sum > 0 && n > 0) {
-			h.stats.addValue(minEdge);
-			h.stats.addValue(maxEdge);
-		}
+		h.stats = new PrecomputedRunningStatistics(h.edges, h.counts);
 		return h;
+	}
+
+	private static final class PrecomputedRunningStatistics extends RunningStatistics {
+		private final double sum;
+		private final double min;
+		private final double max;
+		private final double variance;
+
+		PrecomputedRunningStatistics(double[] edges, long[] counts) {
+			long totalCount = 0L;
+			double totalSum = 0.0;
+			double minVal = Double.POSITIVE_INFINITY;
+			double maxVal = Double.NEGATIVE_INFINITY;
+			int n = counts == null ? 0 : counts.length;
+			for (int i = 0; i < n; i++) {
+				long c = counts[i];
+				if (c <= 0)
+					continue;
+				double center = (edges[i] + edges[i + 1]) * 0.5;
+				totalCount += c;
+				totalSum += c * center;
+				if (center < minVal) minVal = center;
+				if (center > maxVal) maxVal = center;
+			}
+			this.size = totalCount;
+			this.sum = totalSum;
+			this.min = totalCount > 0 ? minVal : Double.NaN;
+			this.max = totalCount > 0 ? maxVal : Double.NaN;
+			if (totalCount > 1) {
+				double mean = totalSum / totalCount;
+				double s1 = 0.0;
+				for (int i = 0; i < n; i++) {
+					long c = counts[i];
+					if (c <= 0)
+						continue;
+					double center = (edges[i] + edges[i + 1]) * 0.5;
+					double d = center - mean;
+					s1 += c * d * d;
+				}
+				this.variance = s1 / (totalCount - 1);
+			} else {
+				this.variance = Double.NaN;
+			}
+		}
+
+		@Override
+		public double getSum() {
+			return sum;
+		}
+
+		@Override
+		public double getMean() {
+			return size == 0 ? Double.NaN : sum / size;
+		}
+
+		@Override
+		public double getVariance() {
+			return variance;
+		}
+
+		@Override
+		public double getStdDev() {
+			return Math.sqrt(variance);
+		}
+
+		@Override
+		public double getMin() {
+			return min;
+		}
+
+		@Override
+		public double getMax() {
+			return max;
+		}
+
+		@Override
+		public double getRange() {
+			return size == 0 ? Double.NaN : max - min;
+		}
 	}
 
 	private Histogram() {}

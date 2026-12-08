@@ -73,7 +73,7 @@ public abstract class PathObject implements Externalizable, MinimalMetadataStore
 	private boolean hasIdBits = false;
 	
 	private PathObject parent = null;
-	private Collection<PathObject> childList = null; // Collections.synchronizedList(new ArrayList<>(0));
+	private volatile Collection<PathObject> childList = null; // Collections.synchronizedList(new ArrayList<>(0));
 	private MeasurementList measurements = null;
 	
 	private volatile MetadataMap metadata = null;
@@ -81,7 +81,7 @@ public abstract class PathObject implements Externalizable, MinimalMetadataStore
 	private String name = null;
 	private Integer color;
 
-	private transient Collection<PathObject> cachedUnmodifiableChildren = null;
+	private transient volatile Collection<PathObject> cachedUnmodifiableChildren = null;
 	private transient volatile int lazyDetectionChildCount = 0;
 	private transient volatile Runnable lazyMaterializer = null;
 	
@@ -301,15 +301,15 @@ public abstract class PathObject implements Externalizable, MinimalMetadataStore
 	 * @param pathObject
 	 * @since v0.4.0
 	 */
-	public synchronized void addChildObject(PathObject pathObject) {
+	public void addChildObject(PathObject pathObject) {
 		if (pathObject instanceof PathRootObject) //J
 			throw new IllegalArgumentException("PathRootObject cannot be added as child to another PathObject"); //J 
+		ensureLazyMaterialized();
 		addChildObjectImpl(pathObject);
 	}
 
 	
 	private synchronized void addChildObjectImpl(PathObject pathObject) {
-		ensureLazyMaterialized();
 		ensureChildList(nChildObjects() + 1);
 		// Make sure the object is removed from any other parent
 		if (pathObject.parent != this) {
@@ -327,7 +327,6 @@ public abstract class PathObject implements Externalizable, MinimalMetadataStore
 	private synchronized void addChildObjectsImpl(Collection<? extends PathObject> pathObjects) {
 		if (pathObjects == null || pathObjects.isEmpty())
 			return;
-		ensureLazyMaterialized();
 		ensureChildList(nChildObjects() + pathObjects.size());
 		// Make sure the object is removed from any other parent
 		Iterator<? extends PathObject> iter = pathObjects.iterator();
@@ -345,7 +344,8 @@ public abstract class PathObject implements Externalizable, MinimalMetadataStore
 				// Warning! It's crucial to check both for the Collection returned from getChildObjects(), since this may be 
 				// an unmodifiable collection backed by something else.  It's troublesome to predict how equals/hashCode will deal with this
 				// (e.g. passing through or not... Collections.unmodifiableList behaves differently from Collections.unmodifiableCollection)
-				if (previousParent.getChildObjects().equals(pathObjects) || previousParent.childList.equals(pathObjects)) {
+				if (previousParent.lazyDetectionChildCount == 0
+						&& (previousParent.getMaterializedChildObjects().equals(pathObjects) || previousParent.childList.equals(pathObjects))) {
 					isChildList = true;
 					lastBatchRemoveParent = previousParent;
 					break;
@@ -411,7 +411,10 @@ public abstract class PathObject implements Externalizable, MinimalMetadataStore
 	 * @param pathObjects
 	 * @since v0.4.0
 	 */
-	public synchronized void addChildObjects(Collection<? extends PathObject> pathObjects) {
+	public void addChildObjects(Collection<? extends PathObject> pathObjects) {
+		if (pathObjects == null || pathObjects.isEmpty())
+			return;
+		ensureLazyMaterialized();
 		addChildObjectsImpl(pathObjects);
 	}
 
@@ -436,16 +439,18 @@ public abstract class PathObject implements Externalizable, MinimalMetadataStore
 	 * @param pathObjects
 	 * @since v0.4.0
 	 */
-	public synchronized void removeChildObjects(Collection<PathObject> pathObjects) {
+	public void removeChildObjects(Collection<PathObject> pathObjects) {
 		ensureLazyMaterialized();
-		if (!hasChildObjects())
-			return;
-		for (PathObject pathObject : pathObjects) {
-			if (pathObject.parent == this)
-				pathObject.parent = null;
-		}
-		synchronized (childList) {
-			removeAllQuickly(childList, pathObjects);
+		synchronized (this) {
+			if (childList == null || childList.isEmpty())
+				return;
+			for (PathObject pathObject : pathObjects) {
+				if (pathObject.parent == this)
+					pathObject.parent = null;
+			}
+			synchronized (childList) {
+				removeAllQuickly(childList, pathObjects);
+			}
 		}
 	}
 
@@ -499,7 +504,9 @@ public abstract class PathObject implements Externalizable, MinimalMetadataStore
 	 * Return currently materialized child objects without triggering lazy detection materialization.
 	 */
 	public Collection<PathObject> getMaterializedChildObjects() {
-		return (childList == null || childList.isEmpty()) ? Collections.emptyList() : cachedUnmodifiableChildren;
+		var children = childList;
+		var cached = cachedUnmodifiableChildren;
+		return (children == null || cached == null || children.isEmpty()) ? Collections.emptyList() : cached;
 	}
 
 	/**
@@ -648,9 +655,11 @@ public abstract class PathObject implements Externalizable, MinimalMetadataStore
 	 */
 	public Collection<PathObject> getChildObjects() {
 		ensureLazyMaterialized();
-		if (!hasChildObjects())
+		var children = childList;
+		var cached = cachedUnmodifiableChildren;
+		if (children == null || cached == null || children.isEmpty())
 			return Collections.emptyList();
-		return cachedUnmodifiableChildren;
+		return cached;
 	}
 	
 	/**
@@ -663,9 +672,10 @@ public abstract class PathObject implements Externalizable, MinimalMetadataStore
 		ensureLazyMaterialized();
 		if (children == null)
 			return getChildObjects();
-		if (!hasChildObjects())
+		var current = childList;
+		if (current == null || current.isEmpty())
 			return children;
-		children.addAll(childList);
+		children.addAll(current);
 		return children;
 	}
 	
@@ -677,17 +687,21 @@ public abstract class PathObject implements Externalizable, MinimalMetadataStore
 	 */
 	public Collection<PathObject> getDescendantObjects(Collection<PathObject> descendants) {
 		ensureLazyMaterialized();
-		if (!hasChildObjects())
-			return Collections.emptyList();
+		var current = childList;
+		if (current == null || current.isEmpty())
+			return descendants == null ? Collections.emptyList() : descendants;
 		if (descendants == null)
 			descendants = new ArrayList<>();
-//		descendants.addAll(childList);
-		synchronized (childList) {
-			for (var child : childList) {
-				descendants.add(child);
-				if (child.hasChildObjects())
-					child.getDescendantObjects(descendants);
-			}
+		// Snapshot under lock so recursive child.getDescendantObjects() / ensureLazyMaterialized()
+		// never runs while holding this object's childList monitor
+		PathObject[] snapshot;
+		synchronized (current) {
+			snapshot = current.toArray(PathObject[]::new);
+		}
+		for (var child : snapshot) {
+			descendants.add(child);
+			if (child.hasChildObjects())
+				child.getDescendantObjects(descendants);
 		}
 		return descendants;
 	}
@@ -1011,7 +1025,7 @@ public abstract class PathObject implements Externalizable, MinimalMetadataStore
 	/**
 	 * Store UUID bits without allocating a {@link UUID} object until {@link #getID()} is called.
 	 */
-	public void setIDBits(long mostSigBits, long leastSigBits) {
+	public synchronized void setIDBits(long mostSigBits, long leastSigBits) {
 		this.idMostSig = mostSigBits;
 		this.idLeastSig = leastSigBits;
 		this.hasIdBits = true;
@@ -1029,23 +1043,24 @@ public abstract class PathObject implements Externalizable, MinimalMetadataStore
 			child.parent = this;
 		}
 		synchronized (this) {
+			Collection<PathObject> next;
 			if (childList == null || childList.isEmpty()) {
-				childList = new FastChildSet(children);
-				cachedUnmodifiableChildren = Collections.unmodifiableCollection(childList);
-				return;
+				next = new FastChildSet(children);
+			} else {
+				// Merge existing children + new bulk array into one zero-hash FastChildSet
+				PathObject[] existing = childList.toArray(PathObject[]::new);
+				PathObject[] merged = new PathObject[existing.length + children.length];
+				System.arraycopy(existing, 0, merged, 0, existing.length);
+				System.arraycopy(children, 0, merged, existing.length, children.length);
+				next = new FastChildSet(merged);
 			}
-			// Merge existing children + new bulk array into one zero-hash FastChildSet
-			PathObject[] existing = childList.toArray(PathObject[]::new);
-			PathObject[] merged = new PathObject[existing.length + children.length];
-			System.arraycopy(existing, 0, merged, 0, existing.length);
-			System.arraycopy(children, 0, merged, existing.length, children.length);
-			childList = new FastChildSet(merged);
-			cachedUnmodifiableChildren = Collections.unmodifiableCollection(childList);
+			cachedUnmodifiableChildren = Collections.unmodifiableCollection(next);
+			childList = next;
 		}
 	}
 
 	private static final class FastChildSet extends java.util.AbstractSet<PathObject> {
-		private PathObject[] arr;
+		private volatile PathObject[] arr;
 		private volatile LinkedHashSet<PathObject> promoted;
 
 		FastChildSet(PathObject[] arr) {
@@ -1057,11 +1072,13 @@ public abstract class PathObject implements Externalizable, MinimalMetadataStore
 			if (p != null)
 				return p;
 			PathObject[] a = arr;
-			int cap = Math.max(16, (int) Math.ceil(a.length / 0.75f) + 1);
+			int cap = a == null ? 8 : Math.max(16, (int) Math.ceil(a.length / 0.75f) + 1);
 			LinkedHashSet<PathObject> set = new LinkedHashSet<>(cap, 0.75f);
-			Collections.addAll(set, a);
-			arr = null;
+			if (a != null)
+				Collections.addAll(set, a);
+			// Publish promoted BEFORE clearing arr so concurrent lock-free readers always see promoted if arr == null
 			promoted = set;
+			arr = null;
 			return set;
 		}
 
@@ -1072,7 +1089,13 @@ public abstract class PathObject implements Externalizable, MinimalMetadataStore
 				synchronized (this) { return p.size(); }
 			}
 			PathObject[] a = arr;
-			return a != null ? a.length : 0;
+			if (a != null)
+				return a.length;
+			p = promoted;
+			if (p != null) {
+				synchronized (this) { return p.size(); }
+			}
+			return 0;
 		}
 
 		@Override
@@ -1086,8 +1109,10 @@ public abstract class PathObject implements Externalizable, MinimalMetadataStore
 			if (p != null)
 				return p.iterator();
 			final PathObject[] a = arr;
-			if (a == null)
-				return promoted.iterator();
+			if (a == null) {
+				p = promoted;
+				return p != null ? p.iterator() : Collections.emptyIterator();
+			}
 			return new java.util.Iterator<>() {
 				int idx = 0;
 				@Override public boolean hasNext() { return idx < a.length; }
@@ -1108,7 +1133,13 @@ public abstract class PathObject implements Externalizable, MinimalMetadataStore
 				synchronized (this) { return p.toArray(); }
 			}
 			PathObject[] a = arr;
-			return a != null ? java.util.Arrays.copyOf(a, a.length, Object[].class) : new Object[0];
+			if (a != null)
+				return java.util.Arrays.copyOf(a, a.length, Object[].class);
+			p = promoted;
+			if (p != null) {
+				synchronized (this) { return p.toArray(); }
+			}
+			return new Object[0];
 		}
 
 		@Override
@@ -1119,7 +1150,15 @@ public abstract class PathObject implements Externalizable, MinimalMetadataStore
 				synchronized (this) { return p.toArray(dest); }
 			}
 			PathObject[] a = arr;
-			if (a == null) return dest;
+			if (a == null) {
+				p = promoted;
+				if (p != null) {
+					synchronized (this) { return p.toArray(dest); }
+				}
+				if (dest.length > 0)
+					dest[0] = null;
+				return dest;
+			}
 			if (dest.length < a.length)
 				return (T[]) java.util.Arrays.copyOf(a, a.length, dest.getClass());
 			System.arraycopy(a, 0, dest, 0, a.length);
@@ -1160,11 +1199,12 @@ public abstract class PathObject implements Externalizable, MinimalMetadataStore
 
 		@Override
 		public synchronized void clear() {
-			if (promoted != null) {
-				promoted.clear();
+			LinkedHashSet<PathObject> p = promoted;
+			if (p != null) {
+				p.clear();
 			} else {
-				arr = null;
 				promoted = new LinkedHashSet<>(8);
+				arr = null;
 			}
 		}
 	}
@@ -1216,8 +1256,9 @@ public abstract class PathObject implements Externalizable, MinimalMetadataStore
 				float loadFactor = 0.75f;
 				if (capacity > 0)
 					n = (int)Math.max(n, Math.ceil(capacity / loadFactor));
-				childList = Collections.synchronizedSet(new LinkedHashSet<>(n, loadFactor));
-				cachedUnmodifiableChildren = Collections.unmodifiableCollection(childList);
+				Collection<PathObject> list = Collections.synchronizedSet(new LinkedHashSet<>(n, loadFactor));
+				cachedUnmodifiableChildren = Collections.unmodifiableCollection(list);
+				childList = list;
 			}
 		}
 //			childList = new TreeSet<PathObject>(DefaultPathObjectComparator.getInstance());

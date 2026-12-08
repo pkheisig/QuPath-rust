@@ -90,26 +90,65 @@ public final class RustCore {
     private static final MethodHandle MH_STORE_RASTERIZE_TILE;
     private static final MethodHandle MH_STORE_CLOSE;
 
-    // Reusable per-thread native scratch arena to avoid OS mmap/munmap page faults on hot paths
+    // Reusable per-thread native scratch arena to avoid OS mmap/munmap page faults on hot paths.
+    // Capped at 32 MB per thread; oversized one-shot requests use a confined Arena that frees immediately.
+    private static final long MAX_RETAINED_SCRATCH_BYTES = 32L * 1024L * 1024L;
+    private static final java.lang.ref.Cleaner SCRATCH_CLEANER = java.lang.ref.Cleaner.create();
     private static final ThreadLocal<NativeScratch> SCRATCH = ThreadLocal.withInitial(NativeScratch::new);
 
+    private static final class ScratchLease implements AutoCloseable {
+        final MemorySegment seg;
+        private final Arena tempArena;
+
+        ScratchLease(MemorySegment seg, Arena tempArena) {
+            this.seg = seg;
+            this.tempArena = tempArena;
+        }
+
+        @Override
+        public void close() {
+            if (tempArena != null) {
+                tempArena.close();
+            }
+        }
+    }
+
     private static final class NativeScratch {
-        private Arena arena;
+        private final java.util.concurrent.atomic.AtomicReference<Arena> arenaRef =
+                new java.util.concurrent.atomic.AtomicReference<>();
         private MemorySegment seg;
+        private ScratchLease retainedLease;
         private long cap;
 
-        MemorySegment ensure(long bytes) {
-            long aligned = (bytes + 63L) & ~63L;
-            if (aligned > cap || seg == null) {
-                if (arena != null) {
-                    arena.close();
+        NativeScratch() {
+            var ref = this.arenaRef;
+            SCRATCH_CLEANER.register(this, () -> {
+                Arena a = ref.getAndSet(null);
+                if (a != null) {
+                    a.close();
                 }
-                long alloc = Math.max(aligned, 4L * 1024L * 1024L);
-                arena = Arena.ofShared();
-                seg = arena.allocate(alloc, 64);
+            });
+        }
+
+        ScratchLease acquire(long bytes) {
+            long aligned = (bytes + 63L) & ~63L;
+            if (aligned > MAX_RETAINED_SCRATCH_BYTES) {
+                Arena temp = Arena.ofConfined();
+                return new ScratchLease(temp.allocate(aligned, 64), temp);
+            }
+            if (aligned > cap || seg == null) {
+                Arena prev = arenaRef.getAndSet(null);
+                if (prev != null) {
+                    prev.close();
+                }
+                long alloc = Math.min(MAX_RETAINED_SCRATCH_BYTES, Math.max(aligned, 4L * 1024L * 1024L));
+                Arena next = Arena.ofShared();
+                arenaRef.set(next);
+                seg = next.allocate(alloc, 64);
+                retainedLease = new ScratchLease(seg, null);
                 cap = alloc;
             }
-            return seg;
+            return retainedLease;
         }
     }
 
@@ -442,13 +481,13 @@ public final class RustCore {
         int nPix = dstW * dstH;
         if (nPix <= 0 || outRgb.length < nPix) return false;
         int nSel = chIndices == null ? 0 : chIndices.length;
-        try {
-            long idxBytes = align16((long) Math.max(1, nSel) * 4L);
-            long minBytes = align16((long) Math.max(1, nSel) * 4L);
-            long maxBytes = align16((long) Math.max(1, nSel) * 4L);
-            long colBytes = align16((long) Math.max(1, nSel) * 4L);
-            long outBytes = align16((long) nPix * 4L);
-            MemorySegment base = SCRATCH.get().ensure(idxBytes + minBytes + maxBytes + colBytes + outBytes);
+        long idxBytes = align16((long) Math.max(1, nSel) * 4L);
+        long minBytes = align16((long) Math.max(1, nSel) * 4L);
+        long maxBytes = align16((long) Math.max(1, nSel) * 4L);
+        long colBytes = align16((long) Math.max(1, nSel) * 4L);
+        long outBytes = align16((long) nPix * 4L);
+        try (ScratchLease lease = SCRATCH.get().acquire(idxBytes + minBytes + maxBytes + colBytes + outBytes)) {
+            MemorySegment base = lease.seg;
             long off = 0;
             MemorySegment idxSeg = base.asSlice(off, idxBytes); off += idxBytes;
             MemorySegment minSeg = base.asSlice(off, minBytes); off += minBytes;
@@ -508,17 +547,17 @@ public final class RustCore {
             boolean invert, float gamma, int[] outRgb) {
         if (!AVAILABLE || planes == null || planes.length == 0 || nPixels <= 0) return false;
         int nc = planes.length;
-        try {
-            long ptrsBytes = align16((long) nc * 8L);
-            long minsBytes = align16((long) nc * 4L);
-            long maxsBytes = align16((long) nc * 4L);
-            long colsBytes = align16((long) nc * 4L);
-            long planeBytes = align16((long) nPixels * 4L);
-            long allPlanesBytes = planeBytes * nc;
-            long outBytes = align16((long) nPixels * 4L);
-            long total = ptrsBytes + minsBytes + maxsBytes + colsBytes + allPlanesBytes + outBytes;
+        long ptrsBytes = align16((long) nc * 8L);
+        long minsBytes = align16((long) nc * 4L);
+        long maxsBytes = align16((long) nc * 4L);
+        long colsBytes = align16((long) nc * 4L);
+        long planeBytes = align16((long) nPixels * 4L);
+        long allPlanesBytes = planeBytes * nc;
+        long outBytes = align16((long) nPixels * 4L);
+        long total = ptrsBytes + minsBytes + maxsBytes + colsBytes + allPlanesBytes + outBytes;
 
-            MemorySegment base = SCRATCH.get().ensure(total);
+        try (ScratchLease lease = SCRATCH.get().acquire(total)) {
+            MemorySegment base = lease.seg;
             long off = 0;
             MemorySegment ptrs = base.asSlice(off, ptrsBytes); off += ptrsBytes;
             MemorySegment minsSeg = base.asSlice(off, minsBytes); off += minsBytes;
@@ -551,17 +590,17 @@ public final class RustCore {
             boolean invert, float gamma, int[] outRgb) {
         if (!AVAILABLE || planes == null || planes.length == 0 || nPixels <= 0) return false;
         int nc = planes.length;
-        try {
-            long ptrsBytes = align16((long) nc * 8L);
-            long minsBytes = align16((long) nc * 4L);
-            long maxsBytes = align16((long) nc * 4L);
-            long colsBytes = align16((long) nc * 4L);
-            long planeBytes = align16((long) nPixels * 2L);
-            long allPlanesBytes = planeBytes * nc;
-            long outBytes = align16((long) nPixels * 4L);
-            long total = ptrsBytes + minsBytes + maxsBytes + colsBytes + allPlanesBytes + outBytes;
+        long ptrsBytes = align16((long) nc * 8L);
+        long minsBytes = align16((long) nc * 4L);
+        long maxsBytes = align16((long) nc * 4L);
+        long colsBytes = align16((long) nc * 4L);
+        long planeBytes = align16((long) nPixels * 2L);
+        long allPlanesBytes = planeBytes * nc;
+        long outBytes = align16((long) nPixels * 4L);
+        long total = ptrsBytes + minsBytes + maxsBytes + colsBytes + allPlanesBytes + outBytes;
 
-            MemorySegment base = SCRATCH.get().ensure(total);
+        try (ScratchLease lease = SCRATCH.get().acquire(total)) {
+            MemorySegment base = lease.seg;
             long off = 0;
             MemorySegment ptrs = base.asSlice(off, ptrsBytes); off += ptrsBytes;
             MemorySegment minsSeg = base.asSlice(off, minsBytes); off += minsBytes;
@@ -593,17 +632,17 @@ public final class RustCore {
             boolean invert, float gamma, int[] outRgb) {
         if (!AVAILABLE || planes == null || planes.length == 0 || nPixels <= 0) return false;
         int nc = planes.length;
-        try {
-            long ptrsBytes = align16((long) nc * 8L);
-            long minsBytes = align16((long) nc * 4L);
-            long maxsBytes = align16((long) nc * 4L);
-            long colsBytes = align16((long) nc * 4L);
-            long planeBytes = align16(nPixels);
-            long allPlanesBytes = planeBytes * nc;
-            long outBytes = align16((long) nPixels * 4L);
-            long total = ptrsBytes + minsBytes + maxsBytes + colsBytes + allPlanesBytes + outBytes;
+        long ptrsBytes = align16((long) nc * 8L);
+        long minsBytes = align16((long) nc * 4L);
+        long maxsBytes = align16((long) nc * 4L);
+        long colsBytes = align16((long) nc * 4L);
+        long planeBytes = align16(nPixels);
+        long allPlanesBytes = planeBytes * nc;
+        long outBytes = align16((long) nPixels * 4L);
+        long total = ptrsBytes + minsBytes + maxsBytes + colsBytes + allPlanesBytes + outBytes;
 
-            MemorySegment base = SCRATCH.get().ensure(total);
+        try (ScratchLease lease = SCRATCH.get().acquire(total)) {
+            MemorySegment base = lease.seg;
             long off = 0;
             MemorySegment ptrs = base.asSlice(off, ptrsBytes); off += ptrsBytes;
             MemorySegment minsSeg = base.asSlice(off, minsBytes); off += minsBytes;
@@ -656,20 +695,33 @@ public final class RustCore {
         if (!AVAILABLE || handle == 0L) return null;
         try {
             int cap = 65536;
-            MemorySegment outSeg = SCRATCH.get().ensure((long) cap * 4L);
-            long total = (long) MH_SPATIAL_QUERY.invokeExact(
-                    handle, minX, minY, maxX, maxY, z, t, kindMask, outSeg, (long) cap);
-            if (total > cap) {
-                outSeg = SCRATCH.get().ensure(total * 4L);
+            long total;
+            try (ScratchLease lease = SCRATCH.get().acquire((long) cap * 4L)) {
+                MemorySegment outSeg = lease.seg;
+                total = (long) MH_SPATIAL_QUERY.invokeExact(
+                        handle, minX, minY, maxX, maxY, z, t, kindMask, outSeg, (long) cap);
+                if (total < 0) return null;
+                if (total <= cap) {
+                    int count = (int) total;
+                    int[] res = new int[count];
+                    if (count > 0) {
+                        MemorySegment.copy(outSeg, ValueLayout.JAVA_INT, 0, res, 0, count);
+                    }
+                    return res;
+                }
+            }
+            try (ScratchLease bigLease = SCRATCH.get().acquire(total * 4L)) {
+                MemorySegment outSeg = bigLease.seg;
                 total = (long) MH_SPATIAL_QUERY.invokeExact(
                         handle, minX, minY, maxX, maxY, z, t, kindMask, outSeg, total);
+                if (total < 0) return null;
+                int count = (int) total;
+                int[] res = new int[count];
+                if (count > 0) {
+                    MemorySegment.copy(outSeg, ValueLayout.JAVA_INT, 0, res, 0, count);
+                }
+                return res;
             }
-            int count = (int) total;
-            int[] res = new int[count];
-            if (count > 0) {
-                MemorySegment.copy(outSeg, ValueLayout.JAVA_INT, 0, res, 0, count);
-            }
-            return res;
         } catch (Throwable e) {
             return null;
         }
@@ -711,15 +763,15 @@ public final class RustCore {
             int[] polyOffsets, int[] polyLens, int[] polyColors, float[] verts,
             int mode, int fillAlpha, int[] outArgb) {
         if (!AVAILABLE || polyOffsets.length == 0) return false;
-        try {
-            int nPolys = polyOffsets.length;
-            int nPix = tileW * tileH;
-            long oBytes = align16((long) nPolys * 4L);
-            long lBytes = align16((long) nPolys * 4L);
-            long cBytes = align16((long) nPolys * 4L);
-            long vBytes = align16((long) verts.length * 4L);
-            long outBytes = align16((long) nPix * 4L);
-            MemorySegment base = SCRATCH.get().ensure(oBytes + lBytes + cBytes + vBytes + outBytes);
+        int nPolys = polyOffsets.length;
+        int nPix = tileW * tileH;
+        long oBytes = align16((long) nPolys * 4L);
+        long lBytes = align16((long) nPolys * 4L);
+        long cBytes = align16((long) nPolys * 4L);
+        long vBytes = align16((long) verts.length * 4L);
+        long outBytes = align16((long) nPix * 4L);
+        try (ScratchLease lease = SCRATCH.get().acquire(oBytes + lBytes + cBytes + vBytes + outBytes)) {
+            MemorySegment base = lease.seg;
             long off = 0;
             MemorySegment oSeg = base.asSlice(off, oBytes); off += oBytes;
             MemorySegment lSeg = base.asSlice(off, lBytes); off += lBytes;
@@ -830,20 +882,33 @@ public final class RustCore {
         if (!AVAILABLE || handle == 0L) return null;
         try {
             int cap = 65536;
-            MemorySegment outSeg = SCRATCH.get().ensure((long) cap * 4L);
-            long total = (long) MH_STORE_QUERY.invokeExact(
-                    handle, minX, minY, maxX, maxY, z, t, kindMask, outSeg, (long) cap);
-            if (total > cap) {
-                outSeg = SCRATCH.get().ensure(total * 4L);
+            long total;
+            try (ScratchLease lease = SCRATCH.get().acquire((long) cap * 4L)) {
+                MemorySegment outSeg = lease.seg;
+                total = (long) MH_STORE_QUERY.invokeExact(
+                        handle, minX, minY, maxX, maxY, z, t, kindMask, outSeg, (long) cap);
+                if (total < 0) return null;
+                if (total <= cap) {
+                    int count = (int) total;
+                    int[] res = new int[count];
+                    if (count > 0) {
+                        MemorySegment.copy(outSeg, ValueLayout.JAVA_INT, 0, res, 0, count);
+                    }
+                    return res;
+                }
+            }
+            try (ScratchLease bigLease = SCRATCH.get().acquire(total * 4L)) {
+                MemorySegment outSeg = bigLease.seg;
                 total = (long) MH_STORE_QUERY.invokeExact(
                         handle, minX, minY, maxX, maxY, z, t, kindMask, outSeg, total);
+                if (total < 0) return null;
+                int count = (int) total;
+                int[] res = new int[count];
+                if (count > 0) {
+                    MemorySegment.copy(outSeg, ValueLayout.JAVA_INT, 0, res, 0, count);
+                }
+                return res;
             }
-            int count = (int) total;
-            int[] res = new int[count];
-            if (count > 0) {
-                MemorySegment.copy(outSeg, ValueLayout.JAVA_INT, 0, res, 0, count);
-            }
-            return res;
         } catch (Throwable e) {
             return null;
         }
@@ -856,26 +921,39 @@ public final class RustCore {
             long polyBytes = align16((long) polyVerts.length * 4L);
             int cap = 131072;
             long outBytes = (long) cap * 4L;
-            MemorySegment base = SCRATCH.get().ensure(polyBytes + outBytes);
-            MemorySegment polySeg = base.asSlice(0, polyBytes);
-            MemorySegment outSeg = base.asSlice(polyBytes, outBytes);
-            MemorySegment.copy(polyVerts, 0, polySeg, ValueLayout.JAVA_FLOAT, 0, polyVerts.length);
-            long total = (long) MH_STORE_FILTER_POLYGON.invokeExact(
-                    handle, z, t, kindMask, polySeg, (long) polyVerts.length, outSeg, (long) cap);
-            if (total > cap) {
-                base = SCRATCH.get().ensure(polyBytes + total * 4L);
-                polySeg = base.asSlice(0, polyBytes);
-                outSeg = base.asSlice(polyBytes, total * 4L);
+            long total;
+            try (ScratchLease lease = SCRATCH.get().acquire(polyBytes + outBytes)) {
+                MemorySegment base = lease.seg;
+                MemorySegment polySeg = base.asSlice(0, polyBytes);
+                MemorySegment outSeg = base.asSlice(polyBytes, outBytes);
+                MemorySegment.copy(polyVerts, 0, polySeg, ValueLayout.JAVA_FLOAT, 0, polyVerts.length);
+                total = (long) MH_STORE_FILTER_POLYGON.invokeExact(
+                        handle, z, t, kindMask, polySeg, (long) polyVerts.length, outSeg, (long) cap);
+                if (total < 0) return null;
+                if (total <= cap) {
+                    int count = (int) total;
+                    int[] res = new int[count];
+                    if (count > 0) {
+                        MemorySegment.copy(outSeg, ValueLayout.JAVA_INT, 0, res, 0, count);
+                    }
+                    return res;
+                }
+            }
+            try (ScratchLease bigLease = SCRATCH.get().acquire(polyBytes + total * 4L)) {
+                MemorySegment base = bigLease.seg;
+                MemorySegment polySeg = base.asSlice(0, polyBytes);
+                MemorySegment outSeg = base.asSlice(polyBytes, total * 4L);
                 MemorySegment.copy(polyVerts, 0, polySeg, ValueLayout.JAVA_FLOAT, 0, polyVerts.length);
                 total = (long) MH_STORE_FILTER_POLYGON.invokeExact(
                         handle, z, t, kindMask, polySeg, (long) polyVerts.length, outSeg, total);
+                if (total < 0) return null;
+                int count = (int) total;
+                int[] res = new int[count];
+                if (count > 0) {
+                    MemorySegment.copy(outSeg, ValueLayout.JAVA_INT, 0, res, 0, count);
+                }
+                return res;
             }
-            int count = (int) total;
-            int[] res = new int[count];
-            if (count > 0) {
-                MemorySegment.copy(outSeg, ValueLayout.JAVA_INT, 0, res, 0, count);
-            }
-            return res;
         } catch (Throwable e) {
             return null;
         }
@@ -902,11 +980,11 @@ public final class RustCore {
         int nPix = tileW * tileH;
         if (nPix <= 0 || outArgb.length < nPix) return -1;
         int nc = classColors == null ? 0 : classColors.length;
-        try {
-            long ccBytes = align16((long) Math.max(1, nc) * 4L);
-            long chBytes = align16((long) Math.max(1, nc));
-            long outBytes = align16((long) nPix * 4L);
-            MemorySegment base = SCRATCH.get().ensure(ccBytes + chBytes + outBytes);
+        long ccBytes = align16((long) Math.max(1, nc) * 4L);
+        long chBytes = align16((long) Math.max(1, nc));
+        long outBytes = align16((long) nPix * 4L);
+        try (ScratchLease lease = SCRATCH.get().acquire(ccBytes + chBytes + outBytes)) {
+            MemorySegment base = lease.seg;
             long off = 0;
             MemorySegment ccSeg = base.asSlice(off, ccBytes); off += ccBytes;
             MemorySegment chSeg = base.asSlice(off, chBytes); off += chBytes;
@@ -946,10 +1024,10 @@ public final class RustCore {
 
     public static boolean morphReconstructF32(float[] marker, float[] mask, int w, int h, boolean conn8) {
         if (!AVAILABLE || marker.length < w * h || mask.length < w * h) return false;
-        try {
-            int n = w * h;
-            long planeBytes = align16((long) n * 4L);
-            MemorySegment base = SCRATCH.get().ensure(planeBytes * 2L);
+        int n = w * h;
+        long planeBytes = align16((long) n * 4L);
+        try (ScratchLease lease = SCRATCH.get().acquire(planeBytes * 2L)) {
+            MemorySegment base = lease.seg;
             MemorySegment mkSeg = base.asSlice(0, planeBytes);
             MemorySegment msSeg = base.asSlice(planeBytes, planeBytes);
             MemorySegment.copy(marker, 0, mkSeg, ValueLayout.JAVA_FLOAT, 0, n);
@@ -966,11 +1044,11 @@ public final class RustCore {
     public static boolean planarToInterleavedF32(float[][] planes, int nPixels, MemorySegment outNativeF32) {
         if (!AVAILABLE || planes.length == 0 || nPixels <= 0) return false;
         int nc = planes.length;
-        try {
-            long ptrsBytes = align16((long) nc * 8L);
-            long planeBytes = align16((long) nPixels * 4L);
-            long total = ptrsBytes + planeBytes * nc;
-            MemorySegment base = SCRATCH.get().ensure(total);
+        long ptrsBytes = align16((long) nc * 8L);
+        long planeBytes = align16((long) nPixels * 4L);
+        long total = ptrsBytes + planeBytes * nc;
+        try (ScratchLease lease = SCRATCH.get().acquire(total)) {
+            MemorySegment base = lease.seg;
             MemorySegment ptrs = base.asSlice(0, ptrsBytes);
             MemorySegment all = base.asSlice(ptrsBytes, planeBytes * nc);
             for (int c = 0; c < nc; c++) {
