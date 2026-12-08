@@ -679,6 +679,10 @@ pub fn load_project_classifiers(project_dir: &Path) -> Vec<ClassifierEntry> {
     enumerate_classifiers_parallel(project_dir)
 }
 
+pub fn load_project_classes_public(project_dir: &Path) -> Vec<ProjectClass> {
+    load_project_classes(project_dir)
+}
+
 fn enumerate_classifiers_parallel(project_dir: &Path) -> Vec<ClassifierEntry> {
     use rayon::prelude::*;
     let dir = project_dir.join("classifiers").join("object_classifiers");

@@ -51,6 +51,7 @@ export async function loadStatus(): Promise<void> {
 }
 
 let postPaintTimer = 0;
+let refreshedMetaRev = -1;
 
 function schedulePostPaintWork(slideIndex: number): void {
   window.clearTimeout(postPaintTimer);
@@ -68,6 +69,10 @@ export function notifyFirstViewportPainted(slideIndex: number): void {
   setState({ viewportLoading: false });
   void loadHistograms();
   void loadAnnotations();
+  if (s.project && refreshedMetaRev !== s.projectRev) {
+    refreshedMetaRev = s.projectRev;
+    void loadProjectClassifiers();
+  }
 }
 
 function applyProject(project: Project): void {
@@ -504,11 +509,21 @@ export function closeWindow(key: keyof Windows): void {
 
 export async function loadProjectClassifiers(): Promise<void> {
   const cur = getState().project;
-  if (!cur || cur.classifiers.length > 0) return;
+  if (!cur) return;
   try {
     const res = await api.projectClassifiers();
-    if (getState().project?.path === cur.path && res.classifiers.length > 0) {
-      setState((s) => (s.project ? { project: { ...s.project, classifiers: res.classifiers } } : {}));
+    if (getState().project?.path === cur.path) {
+      setState((s) =>
+        s.project
+          ? {
+              project: {
+                ...s.project,
+                classifiers: res.classifiers,
+                classes: res.classes && res.classes.length > 0 ? res.classes : s.project.classes,
+              },
+            }
+          : {},
+      );
     }
   } catch {
     // Non-fatal: ClassifierWindow remains empty if project has no classifiers.

@@ -394,7 +394,7 @@ pub fn preview_cache_path(
 ) -> Option<PathBuf> {
     let root = cache_root()?;
     let key = hash128_hex(&[
-        b"prev1600-f16|",
+        b"prev1600-f16-v2|",
         file_path.as_bytes(),
         &file_len.to_le_bytes(),
         &mtime_nanos.to_le_bytes(),

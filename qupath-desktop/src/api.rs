@@ -18,8 +18,9 @@ use std::path::{Path, PathBuf};
 use crate::classifier::{deterministic_class_color, load_classifier_file};
 use crate::geometry::{point_in_rings, simplify_ring_rdp, Ring};
 use crate::project::{
-    find_classic_qupath, launch_classic_qupath, load_project_classifiers, load_recent_projects,
-    open_project_or_slide_fast, percent_decode, record_recent_project,
+    find_classic_qupath, launch_classic_qupath, load_project_classes_public,
+    load_project_classifiers, load_recent_projects, open_project_or_slide_fast, percent_decode,
+    record_recent_project,
 };
 use crate::slides::{
     compute_class_counts, compute_object_counts, extract_nucleus_ring, extract_object_measurements,
@@ -203,14 +204,10 @@ fn handle_update_check() -> ApiResponse {
 }
 
 fn handle_update_apply(state: &AppState) -> ApiResponse {
-    if state.slides.has_dirty_slides() {
-        return ApiResponse::err_json(
-            "409 Conflict",
-            "Save unsaved slide changes before updating.",
-        );
-    }
     let open_project = state.slides.current_project().map(|p| p.path);
-    match crate::updater::apply_update(open_project.as_deref()) {
+    match crate::updater::apply_update_with_dirty_check(open_project.as_deref(), || {
+        state.slides.has_dirty_slides()
+    }) {
         Ok(res) => ApiResponse::ok_json(&json!({
             "ok": true,
             "restarting": true,
@@ -218,19 +215,25 @@ fn handle_update_apply(state: &AppState) -> ApiResponse {
             "remote_version": res.remote_version,
         }))
         .with_shutdown_after_reply(),
-        Err(e) => ApiResponse::err_json("400 Bad Request", e),
+        Err(crate::updater::UpdateApplyError::Dirty) => ApiResponse::err_json(
+            "409 Conflict",
+            "Save unsaved slide changes before updating.",
+        ),
+        Err(crate::updater::UpdateApplyError::Failed(e)) => ApiResponse::err_json("400 Bad Request", e),
     }
 }
 
 fn handle_project_classifiers(state: &AppState) -> ApiResponse {
     let Some(proj) = state.slides.current_project() else {
-        return ApiResponse::ok_json(&json!({ "classifiers": [] }));
+        return ApiResponse::ok_json(&json!({ "classifiers": [], "classes": [] }));
     };
     if proj.is_standalone {
-        return ApiResponse::ok_json(&json!({ "classifiers": [] }));
+        return ApiResponse::ok_json(&json!({ "classifiers": [], "classes": proj.classes }));
     }
-    let loaded = load_project_classifiers(Path::new(&proj.dir));
-    ApiResponse::ok_json(&json!({ "classifiers": loaded }))
+    let dir = Path::new(&proj.dir);
+    let loaded = load_project_classifiers(dir);
+    let classes = load_project_classes_public(dir);
+    ApiResponse::ok_json(&json!({ "classifiers": loaded, "classes": classes }))
 }
 
 fn handle_project_pick(state: &AppState, body: &[u8]) -> ApiResponse {

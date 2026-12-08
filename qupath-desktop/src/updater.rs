@@ -370,9 +370,23 @@ pub fn parse_manifest(
     }
 }
 
-/// Download, SHA-256-verify, extract, and launch the detached swap-and-relaunch script.
-/// Caller should trigger graceful app shutdown immediately after sending the HTTP reply.
-pub fn apply_update(open_project_path: Option<&str>) -> Result<UpdateCheckResult, String> {
+#[derive(Debug)]
+pub struct StagedUpdate {
+    pub check: UpdateCheckResult,
+    pub target: InstallTarget,
+    pub staging_dir: PathBuf,
+    pub extracted_root: PathBuf,
+}
+
+#[derive(Debug)]
+pub enum UpdateApplyError {
+    Dirty,
+    Failed(String),
+}
+
+/// Download, SHA-256-verify, and pre-extract the update archive into a sibling staging folder
+/// without spawning the swap script yet (allowing the caller to re-check dirty state before commit).
+pub fn stage_update() -> Result<StagedUpdate, String> {
     let check = check_for_update();
     if let Some(ref err) = check.error {
         return Err(err.clone());
@@ -432,21 +446,79 @@ pub fn apply_update(open_project_path: Option<&str>) -> Result<UpdateCheckResult
         Ok(extracted_root)
     })();
 
-    let extracted_root = match stage_result {
-        Ok(r) => r,
+    match stage_result {
+        Ok(extracted_root) => Ok(StagedUpdate {
+            check,
+            target,
+            staging_dir,
+            extracted_root,
+        }),
         Err(e) => {
             let _ = fs::remove_dir_all(&staging_dir);
-            return Err(e);
+            Err(e)
         }
-    };
+    }
+}
 
-    if let Err(e) = spawn_swap_and_relaunch(&target, &extracted_root, &staging_dir, open_project_path)
-    {
-        let _ = fs::remove_dir_all(&staging_dir);
+pub fn cleanup_staged_update(staged: StagedUpdate) {
+    let _ = fs::remove_dir_all(&staged.staging_dir);
+}
+
+pub fn commit_staged_update(
+    staged: StagedUpdate,
+    open_project_path: Option<&str>,
+) -> Result<UpdateCheckResult, String> {
+    if let Err(e) = spawn_swap_and_relaunch(
+        &staged.target,
+        &staged.extracted_root,
+        &staged.staging_dir,
+        open_project_path,
+    ) {
+        let _ = fs::remove_dir_all(&staged.staging_dir);
         return Err(e);
     }
+    Ok(staged.check)
+}
 
-    Ok(check)
+fn apply_update_with_stage_fn<S, C, F>(
+    stage: S,
+    commit: C,
+    is_dirty: F,
+) -> Result<UpdateCheckResult, UpdateApplyError>
+where
+    S: FnOnce() -> Result<StagedUpdate, String>,
+    C: FnOnce(StagedUpdate) -> Result<UpdateCheckResult, String>,
+    F: Fn() -> bool,
+{
+    if is_dirty() {
+        return Err(UpdateApplyError::Dirty);
+    }
+    let staged = stage().map_err(UpdateApplyError::Failed)?;
+    if is_dirty() {
+        cleanup_staged_update(staged);
+        return Err(UpdateApplyError::Dirty);
+    }
+    commit(staged).map_err(UpdateApplyError::Failed)
+}
+
+/// Two-phase update helper: checks `is_dirty()` BEFORE staging and AGAIN AFTER staging right
+/// before committing the swap script, cleaning up the staging directory if edits occurred mid-download.
+pub fn apply_update_with_dirty_check<F: Fn() -> bool>(
+    open_project_path: Option<&str>,
+    is_dirty: F,
+) -> Result<UpdateCheckResult, UpdateApplyError> {
+    apply_update_with_stage_fn(
+        stage_update,
+        |staged| commit_staged_update(staged, open_project_path),
+        is_dirty,
+    )
+}
+
+/// Download, SHA-256-verify, extract, and launch the detached swap-and-relaunch script.
+/// Caller should trigger graceful app shutdown immediately after sending the HTTP reply.
+pub fn apply_update(open_project_path: Option<&str>) -> Result<UpdateCheckResult, String> {
+    let staged = stage_update()?;
+    commit_staged_update(staged, open_project_path)
 }
 
 fn file_url_to_path(url: &str) -> Option<PathBuf> {
@@ -1142,5 +1214,63 @@ mod tests {
         assert!(!is_dedicated_windows_install_dir(Path::new(
             r"C:\Users\me\Desktop"
         )));
+    }
+
+    #[test]
+    fn post_stage_dirty_recheck_aborts_and_cleans_staging() {
+        let base = std::env::temp_dir().join(format!(
+            "qupath_updater_dirty_recheck_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let staging_dir = base.join(".qupath-rust-dev-update-test");
+        fs::create_dir_all(&staging_dir).unwrap();
+        fs::write(staging_dir.join("marker.txt"), b"staged").unwrap();
+
+        let staged = StagedUpdate {
+            check: UpdateCheckResult {
+                update_available: true,
+                installed_commit: "0000000000".into(),
+                remote_commit: "1111111111".into(),
+                remote_version: "0.1.0-dev".into(),
+                built_at: String::new(),
+                artifact_name: Some("test.tar.gz".into()),
+                download_url: Some("file:///tmp/test.tar.gz".into()),
+                sha256: Some("a".repeat(64)),
+                size_bytes: 10,
+                can_self_update: true,
+                error: None,
+            },
+            target: InstallTarget {
+                install_root: base.join("QuPath-Rust-Dev.app"),
+                relaunch_exe: base.join("QuPath-Rust-Dev.app"),
+                is_mac_app: true,
+                writable: true,
+            },
+            staging_dir: staging_dir.clone(),
+            extracted_root: staging_dir.join("extracted"),
+        };
+
+        // Simulate slide becoming dirty AFTER pre-check (during staging): commit must NOT run,
+        // Dirty must be returned, and staging_dir must be deleted cleanly!
+        let dirty_flag = std::sync::atomic::AtomicBool::new(false);
+        let committed = std::sync::atomic::AtomicBool::new(false);
+        let staging_dir_clone = staging_dir.clone();
+        let res = apply_update_with_stage_fn(
+            || {
+                // Slide gets edited while update is downloading/extracting
+                dirty_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(staged)
+            },
+            |s| {
+                committed.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(s.check)
+            },
+            || dirty_flag.load(std::sync::atomic::Ordering::SeqCst),
+        );
+        assert!(matches!(res, Err(UpdateApplyError::Dirty)));
+        assert!(!committed.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!staging_dir_clone.exists(), "staging_dir must be deleted on post-stage dirty abort");
+        let _ = fs::remove_dir_all(&base);
     }
 }

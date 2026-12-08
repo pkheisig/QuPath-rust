@@ -10,6 +10,7 @@ import type {
   Hit,
   Histograms,
   MeasurementTable,
+  PathClass,
   Project,
   SaveResult,
   SlideInfo,
@@ -139,7 +140,11 @@ export const api = {
   status: () => getJson<Status>('/api/status'),
   updateCheck: () => getJson<UpdateCheckResult>('/api/update/check'),
   updateApply: () => postJson<UpdateApplyResult>('/api/update/apply', {}),
-  projectClassifiers: () => getJson<{ classifiers: ClassifierRef[] }>('/api/project/classifiers'),
+  projectClassifiers: () =>
+    getJson<{ classifiers: ClassifierRef[]; classes?: PathClass[] }>('/api/project/classifiers').then((r) => ({
+      classifiers: r.classifiers ?? [],
+      classes: r.classes ? r.classes.map(withColor) : undefined,
+    })),
 
   pickProject: (clientId?: string, seq?: number) =>
     postJson<Project | { cancelled: true }>(

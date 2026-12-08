@@ -236,8 +236,13 @@ export function ClassifierWindow() {
   const [running, setRunning] = useState(false);
 
   useEffect(() => {
-    if (classifiers.length === 0) void loadProjectClassifiers();
-    else if (!sel) setSel(classifiers[0].name);
+    void loadProjectClassifiers();
+  }, []);
+
+  useEffect(() => {
+    if (classifiers.length > 0 && (!sel || !classifiers.some((c) => c.name === sel))) {
+      setSel(classifiers[0].name);
+    }
   }, [classifiers, sel]);
   const mf = result?.missing_features;
   const missing: string[] = !mf ? [] : Array.isArray(mf) ? mf : Object.entries(mf).map(([k, v]) => `${k}: ${formatInt(v)}`);

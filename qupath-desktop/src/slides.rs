@@ -987,9 +987,10 @@ impl SlideManager {
                     let scale_y = (pv.height as f64) / (lvl_meta.height.max(1) as f64);
                     let sw_f = (w as f64) * scale_x;
                     let sh_f = (h as f64) * scale_y;
-                    let full_view = x == 0 && y == 0 && w >= lvl_meta.width && h >= lvl_meta.height;
-                    let sharp_enough =
-                        full_view || (sw_f >= (dst_w as f64) * 0.90 && sh_f >= (dst_h as f64) * 0.90);
+                    let pv_is_full_level =
+                        pv.width >= lvl_meta.width && pv.height >= lvl_meta.height;
+                    let sharp_enough = pv_is_full_level
+                        || (sw_f >= (dst_w as f64) * 0.90 && sh_f >= (dst_h as f64) * 0.90);
                     if sharp_enough && pv.width > 0 && pv.height > 0 {
                         let sx = ((x as f64) * scale_x).floor().max(0.0) as u32;
                         let sy = ((y as f64) * scale_y).floor().max(0.0) as u32;
