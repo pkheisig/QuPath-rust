@@ -4,7 +4,7 @@ import { MenuBar } from './components/MenuBar';
 import { Toolbar } from './components/Toolbar';
 import { BrightnessContrastWindow, ClassifierWindow, ConfirmDialog, MeasurementsWindow, TissueWindow } from './components/Windows';
 import { installShortcuts } from './shortcuts';
-import { loadStatus, openProjectPath } from './state/actions';
+import { checkForUpdates, loadStatus, openProjectPath } from './state/actions';
 import { useStore } from './state/store';
 import { SlideViewer } from './viewer/SlideViewer';
 
@@ -47,16 +47,49 @@ export function App() {
     } else {
       void loadStatus();
     }
-    const preventNav = (e: DragEvent) => {
+    const onDragOver = (e: DragEvent) => {
       e.preventDefault();
+      if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
     };
-    window.addEventListener('dragover', preventNav);
-    window.addEventListener('drop', preventNav);
+    const onDrop = (e: DragEvent) => {
+      e.preventDefault();
+      const wv = (
+        window as unknown as {
+          chrome?: { webview?: { postMessageWithAdditionalObjects?: (msg: unknown, objs: unknown) => void } };
+        }
+      ).chrome?.webview;
+      if (!wv?.postMessageWithAdditionalObjects || !e.dataTransfer) return;
+      const files = Array.from(e.dataTransfer.files ?? []);
+      const items = Array.from(e.dataTransfer.items ?? []);
+      const handlePromises: Promise<unknown>[] = [];
+      for (const it of items) {
+        const getHandle = (it as unknown as { getAsFileSystemHandle?: () => Promise<unknown> })
+          .getAsFileSystemHandle;
+        if (typeof getHandle === 'function') {
+          handlePromises.push(getHandle.call(it).catch(() => null));
+        }
+      }
+      if (handlePromises.length > 0) {
+        void Promise.all(handlePromises).then((handles) => {
+          const valid = handles.filter(Boolean);
+          const objs = valid.length > 0 ? [...files, ...valid] : files;
+          if (objs.length > 0) wv.postMessageWithAdditionalObjects!('qupath-drop', objs);
+        });
+      } else if (files.length > 0) {
+        wv.postMessageWithAdditionalObjects('qupath-drop', files);
+      }
+    };
+    window.addEventListener('dragenter', onDragOver);
+    window.addEventListener('dragover', onDragOver);
+    window.addEventListener('drop', onDrop);
+    const updateTimer = window.setTimeout(() => void checkForUpdates(true), 2500);
     const uninstallShortcuts = installShortcuts();
     return () => {
       delete window.__qupathOpenPath;
-      window.removeEventListener('dragover', preventNav);
-      window.removeEventListener('drop', preventNav);
+      window.clearTimeout(updateTimer);
+      window.removeEventListener('dragenter', onDragOver);
+      window.removeEventListener('dragover', onDragOver);
+      window.removeEventListener('drop', onDrop);
       uninstallShortcuts();
     };
   }, []);

@@ -5,6 +5,7 @@ import {
   autoContrast,
   closeWindow,
   detectTissue,
+  loadProjectClassifiers,
   reportError,
   resetDisplay,
   runClassifier,
@@ -233,6 +234,16 @@ export function ClassifierWindow() {
   const counts = useStore((s) => s.classCounts);
   const [sel, setSel] = useState<string | null>(classifiers[0]?.name ?? null);
   const [running, setRunning] = useState(false);
+
+  useEffect(() => {
+    void loadProjectClassifiers();
+  }, []);
+
+  useEffect(() => {
+    if (classifiers.length > 0 && (!sel || !classifiers.some((c) => c.name === sel))) {
+      setSel(classifiers[0].name);
+    }
+  }, [classifiers, sel]);
   const mf = result?.missing_features;
   const missing: string[] = !mf ? [] : Array.isArray(mf) ? mf : Object.entries(mf).map(([k, v]) => `${k}: ${formatInt(v)}`);
 

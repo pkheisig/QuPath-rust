@@ -120,7 +120,7 @@ fn normalize_windows_path_str(s: &str) -> Option<String> {
 /// Normalize long paths on Windows (`>= 240` chars) to extended-length `\\?\` / `\\?\UNC\` syntax
 /// to bypass legacy 260-char `MAX_PATH` limits on deep SMB shares and project trees.
 #[cfg(target_os = "windows")]
-pub(crate) fn normalize_os_path(p: &Path) -> PathBuf {
+pub fn normalize_os_path(p: &Path) -> PathBuf {
     if let Some(s) = p.to_str() {
         if let Some(ext) = normalize_windows_path_str(s) {
             return PathBuf::from(ext);
@@ -130,7 +130,7 @@ pub(crate) fn normalize_os_path(p: &Path) -> PathBuf {
 }
 
 #[cfg(not(target_os = "windows"))]
-pub(crate) fn normalize_os_path(p: &Path) -> PathBuf {
+pub fn normalize_os_path(p: &Path) -> PathBuf {
     p.to_path_buf()
 }
 
@@ -176,6 +176,8 @@ pub fn cache_root() -> Option<&'static Path> {
                 default_cache_dir()?
             };
             let _ = fs::create_dir_all(normalize_os_path(&dir.join("overview")));
+            let _ = fs::create_dir_all(normalize_os_path(&dir.join("preview")));
+            let _ = fs::create_dir_all(normalize_os_path(&dir.join("meta")));
             let _ = fs::create_dir_all(normalize_os_path(&dir.join("qpdata")));
             let _ = fs::create_dir_all(normalize_os_path(&dir.join("tiles")));
             Some(dir)
@@ -381,6 +383,228 @@ pub fn overview_cache_path(
     Some(root.join("overview").join(format!("ov_{key}.qpov")))
 }
 
+/// Compact F16/<=1600px fast-stepping preview cache path on local NVMe (`pv_<hash>.qpprev`).
+pub fn preview_cache_path(
+    file_path: &str,
+    file_len: u64,
+    mtime_nanos: u128,
+    series: usize,
+    z: u32,
+    t: u32,
+) -> Option<PathBuf> {
+    let root = cache_root()?;
+    let key = hash128_hex(&[
+        b"prev1600-f16-v2|",
+        file_path.as_bytes(),
+        &file_len.to_le_bytes(),
+        &mtime_nanos.to_le_bytes(),
+        &(series as u64).to_le_bytes(),
+        &z.to_le_bytes(),
+        &t.to_le_bytes(),
+    ]);
+    Some(root.join("preview").join(format!("pv_{key}.qpprev")))
+}
+
+/// Compact slide metadata + default display stats cache path on local NVMe (`meta_<hash>.json`).
+pub fn meta_cache_path(
+    file_path: &str,
+    file_len: u64,
+    mtime_nanos: u128,
+    series: usize,
+) -> Option<PathBuf> {
+    let root = cache_root()?;
+    let key = hash128_hex(&[
+        b"meta-v1|",
+        file_path.as_bytes(),
+        &file_len.to_le_bytes(),
+        &mtime_nanos.to_le_bytes(),
+        &(series as u64).to_le_bytes(),
+    ]);
+    Some(root.join("meta").join(format!("meta_{key}.json")))
+}
+
+/// Build a compact preview `OverviewData` (`max(w, h) <= max_dim` and `FLOAT32`/`FLOAT64` packed to
+/// `FLOAT16`) while preserving exact channel stats/histograms from the full overview.
+pub fn build_compact_preview(ov: &OverviewData, max_dim: u32) -> OverviewData {
+    use crate::tiff::{
+        f16_bits_to_f32, f32_to_f16_bits, PIXEL_FLOAT16, PIXEL_FLOAT32, PIXEL_FLOAT64,
+        PIXEL_INT16, PIXEL_INT32, PIXEL_INT8, PIXEL_UINT16, PIXEL_UINT32, PIXEL_UINT8,
+    };
+    let sw = ov.width.max(1);
+    let sh = ov.height.max(1);
+    let nc = ov.size_c as usize;
+    let max_d = max_dim.max(64);
+    let need_scale = sw > max_d || sh > max_d;
+    // Match `qupath-rust-core`'s F16 range guard: only pack FLOAT32/FLOAT64 -> FLOAT16 when every
+    // channel stays cleanly inside IEEE-754 half-precision normal range (|v| <= 60_000 and either
+    // 0 or >= 2e-4). Otherwise preserve the source float format to avoid Inf saturation / underflow.
+    let safe_for_f16 = ov.stats.len() >= nc
+        && ov.stats.iter().take(nc).all(|st| {
+            let max_abs = st.min.abs().max(st.max.abs());
+            st.min.is_finite()
+                && st.max.is_finite()
+                && max_abs <= 60_000.0
+                && (max_abs == 0.0 || max_abs >= 2e-4)
+        });
+    let pack_f16 = matches!(ov.pixel_type_code, PIXEL_FLOAT32 | PIXEL_FLOAT64) && safe_for_f16;
+    if !need_scale && !pack_f16 {
+        return OverviewData {
+            level: ov.level,
+            width: ov.width,
+            height: ov.height,
+            size_c: ov.size_c,
+            pixel_type_code: ov.pixel_type_code,
+            bytes_per_sample: ov.bytes_per_sample,
+            is_rgb: ov.is_rgb,
+            planes: ov.planes.clone(),
+            stats: ov.stats.clone(),
+            stats_json: ov.stats_json.clone(),
+        };
+    }
+
+    let (dw, dh) = if need_scale {
+        let scale = (max_d as f64) / (sw.max(sh) as f64);
+        (
+            ((sw as f64) * scale).round().max(1.0) as u32,
+            ((sh as f64) * scale).round().max(1.0) as u32,
+        )
+    } else {
+        (sw, sh)
+    };
+    let (out_ptype, out_bps) = if pack_f16 {
+        (PIXEL_FLOAT16, 2u32)
+    } else {
+        (ov.pixel_type_code, ov.bytes_per_sample)
+    };
+    let src_bps = ov.bytes_per_sample as usize;
+    let src_plane_bytes = (sw as usize) * (sh as usize) * src_bps;
+    let dst_plane_bytes = (dw as usize) * (dh as usize) * (out_bps as usize);
+    let mut planes = vec![0u8; dst_plane_bytes * nc];
+    let src_ptype = ov.pixel_type_code;
+
+    planes
+        .par_chunks_exact_mut(dst_plane_bytes)
+        .enumerate()
+        .for_each(|(c, dst)| {
+            let src = &ov.planes[c * src_plane_bytes..(c + 1) * src_plane_bytes];
+            if !need_scale && src_ptype == PIXEL_FLOAT32 && out_ptype == PIXEL_FLOAT16 {
+                for (d2, s4) in dst.chunks_exact_mut(2).zip(src.chunks_exact(4)) {
+                    let v = f32::from_ne_bytes([s4[0], s4[1], s4[2], s4[3]]);
+                    d2.copy_from_slice(&f32_to_f16_bits(v).to_ne_bytes());
+                }
+                return;
+            }
+            let sw_u = sw as usize;
+            let sh_u = sh as usize;
+            let dw_u = dw as usize;
+            let dh_u = dh as usize;
+            let obps = out_bps as usize;
+            for dy in 0..dh_u {
+                let sy0 = (dy * sh_u) / dh_u;
+                let sy1 = (((dy + 1) * sh_u) / dh_u).max(sy0 + 1).min(sh_u);
+                for dx in 0..dw_u {
+                    let sx0 = (dx * sw_u) / dw_u;
+                    let sx1 = (((dx + 1) * sw_u) / dw_u).max(sx0 + 1).min(sw_u);
+                    let mut sum = 0.0f64;
+                    let mut cnt = 0u32;
+                    for sy in sy0..sy1 {
+                        let row = sy * sw_u;
+                        for sx in sx0..sx1 {
+                            let idx = row + sx;
+                            let v = match src_ptype {
+                                PIXEL_UINT8 => src[idx] as f64,
+                                PIXEL_INT8 => (src[idx] as i8) as f64,
+                                PIXEL_UINT16 => {
+                                    let o = idx * 2;
+                                    u16::from_ne_bytes([src[o], src[o + 1]]) as f64
+                                }
+                                PIXEL_INT16 => {
+                                    let o = idx * 2;
+                                    i16::from_ne_bytes([src[o], src[o + 1]]) as f64
+                                }
+                                PIXEL_FLOAT16 => {
+                                    let o = idx * 2;
+                                    f16_bits_to_f32(u16::from_ne_bytes([src[o], src[o + 1]])) as f64
+                                }
+                                PIXEL_FLOAT32 => {
+                                    let o = idx * 4;
+                                    f32::from_ne_bytes([src[o], src[o + 1], src[o + 2], src[o + 3]]) as f64
+                                }
+                                PIXEL_UINT32 => {
+                                    let o = idx * 4;
+                                    u32::from_ne_bytes([src[o], src[o + 1], src[o + 2], src[o + 3]]) as f64
+                                }
+                                PIXEL_INT32 => {
+                                    let o = idx * 4;
+                                    i32::from_ne_bytes([src[o], src[o + 1], src[o + 2], src[o + 3]]) as f64
+                                }
+                                PIXEL_FLOAT64 => {
+                                    let o = idx * 8;
+                                    f64::from_ne_bytes([
+                                        src[o], src[o + 1], src[o + 2], src[o + 3],
+                                        src[o + 4], src[o + 5], src[o + 6], src[o + 7],
+                                    ])
+                                }
+                                _ => 0.0,
+                            };
+                            if v.is_finite() {
+                                sum += v;
+                                cnt += 1;
+                            }
+                        }
+                    }
+                    let avg = if cnt > 0 { sum / (cnt as f64) } else { 0.0 };
+                    let out_off = (dy * dw_u + dx) * obps;
+                    match out_ptype {
+                        PIXEL_UINT8 => dst[out_off] = avg.round().clamp(0.0, 255.0) as u8,
+                        PIXEL_INT8 => dst[out_off] = (avg.round().clamp(-128.0, 127.0) as i8) as u8,
+                        PIXEL_UINT16 => {
+                            let v = avg.round().clamp(0.0, 65535.0) as u16;
+                            dst[out_off..out_off + 2].copy_from_slice(&v.to_ne_bytes());
+                        }
+                        PIXEL_INT16 => {
+                            let v = avg.round().clamp(-32768.0, 32767.0) as i16;
+                            dst[out_off..out_off + 2].copy_from_slice(&v.to_ne_bytes());
+                        }
+                        PIXEL_FLOAT16 => {
+                            let bits = f32_to_f16_bits(avg as f32);
+                            dst[out_off..out_off + 2].copy_from_slice(&bits.to_ne_bytes());
+                        }
+                        PIXEL_FLOAT32 => {
+                            let v = avg as f32;
+                            dst[out_off..out_off + 4].copy_from_slice(&v.to_ne_bytes());
+                        }
+                        PIXEL_FLOAT64 => {
+                            dst[out_off..out_off + 8].copy_from_slice(&avg.to_ne_bytes());
+                        }
+                        PIXEL_UINT32 => {
+                            let v = avg.round().clamp(0.0, u32::MAX as f64) as u32;
+                            dst[out_off..out_off + 4].copy_from_slice(&v.to_ne_bytes());
+                        }
+                        PIXEL_INT32 => {
+                            let v = avg.round().clamp(i32::MIN as f64, i32::MAX as f64) as i32;
+                            dst[out_off..out_off + 4].copy_from_slice(&v.to_ne_bytes());
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        });
+
+    OverviewData {
+        level: ov.level,
+        width: dw,
+        height: dh,
+        size_c: ov.size_c,
+        pixel_type_code: out_ptype,
+        bytes_per_sample: out_bps,
+        is_rgb: ov.is_rgb,
+        planes,
+        stats: ov.stats.clone(),
+        stats_json: ov.stats_json.clone(),
+    }
+}
+
 /// Read a cached overview + channel stats from local NVMe (`ov_<hash>.qpov`).
 /// Decompresses all channels in parallel with Rayon.
 pub fn load_overview_disk(path: &Path) -> Option<OverviewData> {
@@ -570,7 +794,7 @@ fn prune_disk_cache_in_dir(root: &Path, cap: u64) {
     let mut entries: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
     let mut total: u64 = 0;
 
-    for sub in ["overview", "qpdata"] {
+    for sub in ["overview", "preview", "qpdata"] {
         let dir = normalize_os_path(&root.join(sub));
         let Ok(rd) = fs::read_dir(&dir) else { continue };
         for ent in rd.flatten() {
@@ -707,7 +931,85 @@ pub fn evict_handle_ram(handle_id: u64) {
     drop(evicted);
 }
 
-/// Return the local NVMe cache path for a `.qpdata` file's `.qprust` sidecar (keyed by path + size + mtime).
+// ============================================================================
+// Compact F16 Preview RAM Cache (fits entire 20-30 slide projects in RAM!)
+// ============================================================================
+
+struct PreviewRamCache {
+    map: HashMap<(String, u32, u32), (u64, Arc<OverviewData>)>,
+    total_bytes: usize,
+    max_bytes: usize,
+    tick: u64,
+}
+
+static PREVIEW_RAM: OnceLock<Mutex<PreviewRamCache>> = OnceLock::new();
+
+fn preview_ram_cap_bytes() -> usize {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    const MIB: usize = 1024 * 1024;
+    match detect_system_ram_bytes() {
+        Some(t) if t >= 24 * GIB => 640 * MIB,
+        Some(t) if t >= 16 * GIB => 384 * MIB,
+        Some(t) if t >= 8 * GIB => 192 * MIB,
+        Some(_) => 96 * MIB,
+        None => 256 * MIB,
+    }
+}
+
+fn preview_ram() -> &'static Mutex<PreviewRamCache> {
+    PREVIEW_RAM.get_or_init(|| {
+        Mutex::new(PreviewRamCache {
+            map: HashMap::new(),
+            total_bytes: 0,
+            max_bytes: preview_ram_cap_bytes(),
+            tick: 0,
+        })
+    })
+}
+
+pub fn get_preview_ram(identity_hash: &str, z: u32, t: u32) -> Option<Arc<OverviewData>> {
+    let mut guard = preview_ram().lock();
+    guard.tick += 1;
+    let tk = guard.tick;
+    if let Some((last_tick, arc)) = guard.map.get_mut(&(identity_hash.to_string(), z, t)) {
+        *last_tick = tk;
+        return Some(Arc::clone(arc));
+    }
+    None
+}
+
+pub fn put_preview_ram(identity_hash: &str, z: u32, t: u32, pv: Arc<OverviewData>) {
+    let mut evicted: Vec<Arc<OverviewData>> = Vec::new();
+    {
+        let mut guard = preview_ram().lock();
+        let key = (identity_hash.to_string(), z, t);
+        let new_sz = pv.byte_size();
+        if let Some((_, old)) = guard.map.remove(&key) {
+            guard.total_bytes = guard.total_bytes.saturating_sub(old.byte_size());
+            evicted.push(old);
+        }
+        while guard.total_bytes + new_sz > guard.max_bytes && !guard.map.is_empty() {
+            let eldest = guard
+                .map
+                .iter()
+                .min_by_key(|(_, (tk, _))| *tk)
+                .map(|(k, _)| k.clone());
+            if let Some(ek) = eldest {
+                if let Some((_, old)) = guard.map.remove(&ek) {
+                    guard.total_bytes = guard.total_bytes.saturating_sub(old.byte_size());
+                    evicted.push(old);
+                }
+            } else {
+                break;
+            }
+        }
+        guard.tick += 1;
+        let tk = guard.tick;
+        guard.total_bytes += new_sz;
+        guard.map.insert(key, (tk, pv));
+    }
+    drop(evicted);
+}
 pub fn qprust_cache_path(qpdata_path: &str, file_size: u64, mtime_ms: i64) -> Option<PathBuf> {
     let root = cache_root()?;
     let key = hash128_hex(&[
@@ -1248,5 +1550,59 @@ mod tests {
         prune_tile_disk_cache_in_dir(&root, 1);
         assert!(!p.exists(), "tile file should be pruned when over cap");
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn build_compact_preview_preserves_f32_outside_f16_range() {
+        use crate::tiff::{PIXEL_FLOAT16, PIXEL_FLOAT32};
+
+        let make_ov = |vals: &[f32], min: f64, max: f64| -> OverviewData {
+            let mut planes = Vec::with_capacity(vals.len() * 4);
+            for &v in vals {
+                planes.extend_from_slice(&v.to_ne_bytes());
+            }
+            let st = ChannelStatsJson {
+                min,
+                max,
+                display_min: min,
+                display_max: max,
+                n_bins: 4,
+                counts: vec![1, 1, 1, 1],
+            };
+            OverviewData {
+                level: 0,
+                width: 4,
+                height: 4,
+                size_c: 1,
+                pixel_type_code: PIXEL_FLOAT32,
+                bytes_per_sample: 4,
+                is_rgb: false,
+                planes,
+                stats: vec![st],
+                stats_json: "[]".into(),
+            }
+        };
+
+        // Normal range [0, 500] -> packs cleanly to FLOAT16
+        let normal = make_ov(&[100.0f32; 16], 0.0, 500.0);
+        let pv_norm = build_compact_preview(&normal, 1600);
+        assert_eq!(pv_norm.pixel_type_code, PIXEL_FLOAT16);
+        assert_eq!(pv_norm.bytes_per_sample, 2);
+
+        // Values > 65_504 would overflow F16 to Inf -> must stay FLOAT32
+        let high = make_ov(&[100_000.0f32; 16], 0.0, 100_000.0);
+        let pv_high = build_compact_preview(&high, 1600);
+        assert_eq!(pv_high.pixel_type_code, PIXEL_FLOAT32);
+        assert_eq!(pv_high.bytes_per_sample, 4);
+        let sample = f32::from_ne_bytes(pv_high.planes[0..4].try_into().unwrap());
+        assert!((sample - 100_000.0).abs() < 1e-2);
+
+        // Tiny subnormal values (1e-5) would lose precision in F16 -> must stay FLOAT32
+        let tiny = make_ov(&[1e-5f32; 16], 0.0, 1e-5);
+        let pv_tiny = build_compact_preview(&tiny, 1600);
+        assert_eq!(pv_tiny.pixel_type_code, PIXEL_FLOAT32);
+        assert_eq!(pv_tiny.bytes_per_sample, 4);
+        let sample_t = f32::from_ne_bytes(pv_tiny.planes[0..4].try_into().unwrap());
+        assert!((sample_t - 1e-5).abs() < 1e-7);
     }
 }

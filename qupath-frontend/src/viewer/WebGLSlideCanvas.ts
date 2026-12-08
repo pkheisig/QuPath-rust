@@ -78,6 +78,7 @@ export interface SlideCanvasOptions {
   onPending?: (pending: number) => void;
   onError?: (err: Error) => void;
   onContextRestored?: () => void;
+  onFirstViewport?: (sourceKey: string) => void;
   /** Estimated GPU bytes kept for tiles (overview excluded). */
   budgetBytes?: number;
   maxInflight?: number;
@@ -161,6 +162,7 @@ export class WebGLSlideCanvas {
   private vpInflight = false;
   private vpQueued = false;
   private vpLastSig = '';
+  private vpPaintedKey = '';
 
   private camera: Camera = { cx: 0, cy: 0, ds: 1 };
   private viewport: Viewport = { width: 1, height: 1 };
@@ -223,6 +225,15 @@ export class WebGLSlideCanvas {
     this.requestFrame();
   }
 
+  /** Synchronously start the initial viewport-rgba fetch without waiting 16 ms for rAF. */
+  flushViewportNow(): void {
+    if (this.destroyed || this.lost || !this.source?.viewportUrl) return;
+    if (this.display.channels.length === 0 || this.viewport.width <= 1) return;
+    if (this.tilesDirty) {
+      this.updateWanted();
+    }
+  }
+
   resize(width: number, height: number): void {
     const dpr = Math.min(window.devicePixelRatio || 1, 3);
     this.dpr = dpr;
@@ -281,6 +292,9 @@ export class WebGLSlideCanvas {
     this.vao = vao;
     gl.disable(gl.DEPTH_TEST);
     gl.disable(gl.BLEND);
+    // Pre-compile the RGBA viewport shader during startup so the first slide draw pays 0 ms
+    // of ANGLE/D3D11 shader compile latency instead of ~150-200 ms on first project drop.
+    this.program('rgba');
   }
 
   private program(kind: ShaderKind): ProgramInfo {
@@ -745,6 +759,7 @@ export class WebGLSlideCanvas {
     const ctrl = new AbortController();
     this.vpCtrl = ctrl;
     const gen = this.generation;
+    const srcKey = src.key;
     const imgRect: ImageRect = {
       minX: x0 * ds,
       minY: y0 * ds,
@@ -762,7 +777,16 @@ export class WebGLSlideCanvas {
         if (w <= 0 || h <= 0 || 16 + w * h * 4 > buffer.byteLength) return;
         const pixels = new Uint8Array(buffer, 16, w * h * 4);
         this.uploadViewport(pixels, w, h, imgRect, lvl);
-        this.requestFrame();
+        // Paint immediately (synchronously) instead of waiting up to 16.7 ms for next rAF!
+        if (this.rafId) {
+          cancelAnimationFrame(this.rafId);
+          this.rafId = 0;
+        }
+        this.render();
+        if (this.vpPaintedKey !== srcKey) {
+          this.vpPaintedKey = srcKey;
+          this.opts.onFirstViewport?.(srcKey);
+        }
       })
       .catch((err: unknown) => {
         if (ctrl.signal.aborted) return;

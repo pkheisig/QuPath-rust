@@ -38,6 +38,8 @@ objc2-app-kit = { version = "0.3", features = ["NSApplication", "NSMenu", "NSMen
 
 [target.'cfg(target_os = "windows")'.dependencies]
 raw-window-handle = "0.6"
+webview2-com = "0.39.1"
+windows-core = "0.62"
 
 [build-dependencies]
 miniz_oxide = { version = "0.9", default-features = false, features = ["with-alloc"] }

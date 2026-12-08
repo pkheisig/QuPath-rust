@@ -40,9 +40,124 @@ use crate::project::{LoadedProject, ProjectEntry};
 fn max_open_slides_lru() -> usize {
     const GIB: u64 = 1024 * 1024 * 1024;
     if cache::detect_system_ram_bytes().is_some_and(|b| b >= 16 * GIB) {
+        32
+    } else {
+        2
+    }
+}
+
+/// Cap heavy in-RAM object stores (`.qprust` mmaps, sharded R*-trees, parsed annotations)
+/// independently of lightweight `OpenedSlide` metadata handles so stepping through 20+ mIHC
+/// slides stays `< 30 ms` while keeping PrivateBytes bounded (~4 slides' R*-trees on >=16 GiB).
+fn max_loaded_stores_lru() -> usize {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    if cache::detect_system_ram_bytes().is_some_and(|b| b >= 16 * GIB) {
         4
     } else {
         2
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FastLevelMeta {
+    pub level: usize,
+    pub downsample: f64,
+    pub width: u32,
+    pub height: u32,
+    pub tiles_x: u32,
+    pub tiles_y: u32,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SlideFastMeta {
+    pub width: u32,
+    pub height: u32,
+    pub tile_width: u32,
+    pub tile_height: u32,
+    pub pixel_width_microns: Option<f64>,
+    pub pixel_height_microns: Option<f64>,
+    pub size_c: u32,
+    pub size_z: u32,
+    pub size_t: u32,
+    pub pixel_type: String,
+    pub is_rgb: bool,
+    pub levels: Vec<FastLevelMeta>,
+    pub overview_level: usize,
+    pub file_len: u64,
+    pub mtime_nanos: u128,
+    pub file_identity_hash: String,
+    pub default_channels: Vec<ChannelDisplay>,
+}
+
+impl SlideFastMeta {
+    fn from_tiff(tiff: &TiffHandle, default_channels: Vec<ChannelDisplay>) -> Self {
+        let m = tiff.meta();
+        let levels = m
+            .levels
+            .iter()
+            .enumerate()
+            .map(|(level, l)| {
+                let (tiles_x, tiles_y) = tiff.tiles_grid(level).unwrap_or((1, 1));
+                FastLevelMeta {
+                    level,
+                    downsample: l.downsample,
+                    width: l.width,
+                    height: l.height,
+                    tiles_x,
+                    tiles_y,
+                }
+            })
+            .collect();
+        Self {
+            width: m.width,
+            height: m.height,
+            tile_width: m.tile_width,
+            tile_height: m.tile_height,
+            pixel_width_microns: m.pixel_width_microns,
+            pixel_height_microns: m.pixel_height_microns,
+            size_c: m.size_c,
+            size_z: m.size_z,
+            size_t: m.size_t,
+            pixel_type: m.pixel_type.clone(),
+            is_rgb: m.is_rgb,
+            levels,
+            overview_level: tiff.preferred_overview_level(),
+            file_len: tiff.file_len(),
+            mtime_nanos: tiff.mtime_nanos(),
+            file_identity_hash: tiff.file_identity_hash(),
+            default_channels,
+        }
+    }
+
+    pub fn tiles_grid(&self, level: usize) -> Option<(u32, u32)> {
+        self.levels.get(level).map(|l| (l.tiles_x, l.tiles_y))
+    }
+}
+
+fn load_fast_meta_disk(
+    image_path: &str,
+    file_len: u64,
+    mtime_nanos: u128,
+    series: usize,
+) -> Option<SlideFastMeta> {
+    let p = cache::meta_cache_path(image_path, file_len, mtime_nanos, series)?;
+    let bytes = fs::read(cache::normalize_os_path(&p)).ok()?;
+    serde_json::from_slice::<SlideFastMeta>(&bytes).ok()
+}
+
+fn save_fast_meta_disk(image_path: &str, series: usize, meta: &SlideFastMeta) {
+    let Some(p) = cache::meta_cache_path(image_path, meta.file_len, meta.mtime_nanos, series) else {
+        return;
+    };
+    let os_p = cache::normalize_os_path(&p);
+    if let Some(parent) = os_p.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let tmp = os_p.with_extension(format!("json.{}.tmp", std::process::id()));
+    if let Ok(bytes) = serde_json::to_vec(meta) {
+        if fs::write(&tmp, bytes).is_ok() {
+            let _ = fs::rename(&tmp, &os_p);
+        }
     }
 }
 
@@ -129,13 +244,169 @@ pub struct OpenedSlide {
     pub index: usize,
     pub entry: ProjectEntry,
     pub handle_id: u64,
-    pub tiff: Arc<TiffHandle>,
+    pub fast_meta: SlideFastMeta,
+    tiff_slot: RwLock<Option<Arc<TiffHandle>>>,
+    tiff_load_lock: Mutex<()>,
     pub store: RwLock<Option<Arc<QpRustStore>>>,
     pub store_meta: RwLock<StoreMetaParsed>,
     pub qprust_path: RwLock<Option<PathBuf>>,
+    store_loaded: AtomicBool,
+    store_load_lock: Mutex<()>,
+    store_pins: AtomicU64,
     pub live: RwLock<LiveSlideState>,
     pub stats_applied: AtomicBool,
     last_used: AtomicU64,
+}
+
+/// RAII guard preventing `unload_store_if_clean` from unloading an active slide's object store
+/// and annotations during an in-flight edit, classification, tissue detection, or save.
+pub struct StorePinGuard<'a>(&'a OpenedSlide);
+
+impl Drop for StorePinGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store_pins.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl OpenedSlide {
+    #[inline]
+    pub fn meta(&self) -> &SlideFastMeta {
+        &self.fast_meta
+    }
+
+    #[inline]
+    pub fn file_identity_hash(&self) -> &str {
+        &self.fast_meta.file_identity_hash
+    }
+
+    #[inline]
+    pub fn is_store_loaded(&self) -> bool {
+        self.store_loaded.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn is_store_pinned(&self) -> bool {
+        self.store_pins.load(Ordering::Acquire) > 0
+    }
+
+    /// Pin this slide's object store against LRU unloading and ensure `.qpdata`/`.qprust` +
+    /// annotations are loaded before returning. Incrementing `store_pins` BEFORE calling
+    /// `ensure_store_loaded()` guarantees `unload_store_if_clean` (which re-checks `store_pins`
+    /// under `store_load_lock`) can never wipe live state during an in-flight edit/classify/save.
+    pub fn pin_store(&self) -> StorePinGuard<'_> {
+        self.store_pins.fetch_add(1, Ordering::SeqCst);
+        let guard = StorePinGuard(self);
+        self.ensure_store_loaded();
+        guard
+    }
+
+    /// Lazily open and cache the underlying `TiffHandle` (only needed for full-res tile reads or
+    /// when a slide has no cached compact preview yet).
+    pub fn tiff(&self) -> Result<Arc<TiffHandle>, String> {
+        if let Some(t) = self.tiff_slot.read().as_ref() {
+            return Ok(Arc::clone(t));
+        }
+        let _guard = self.tiff_load_lock.lock();
+        if let Some(t) = self.tiff_slot.read().as_ref() {
+            return Ok(Arc::clone(t));
+        }
+        let opened = Arc::new(TiffHandle::open(&self.entry.image_path, self.entry.series)?);
+        *self.tiff_slot.write() = Some(Arc::clone(&opened));
+        Ok(opened)
+    }
+
+    /// Ensure `.qpdata` / `.qprust` object store, classes, and annotations are loaded once.
+    /// Private so every caller must go through `pin_store()`, preventing concurrent LRU unloading
+    /// while a handler reads or mutates `store`/`live`.
+    fn ensure_store_loaded(&self) {
+        if self.store_loaded.load(Ordering::SeqCst) {
+            return;
+        }
+        let _guard = self.store_load_lock.lock();
+        if self.store_loaded.load(Ordering::SeqCst) {
+            return;
+        }
+        let (store_opt, qprust_path_opt) = load_or_transcode_store(&self.entry);
+        let store_meta = store_opt
+            .as_ref()
+            .and_then(|s| serde_json::from_slice::<StoreMetaParsed>(s.meta_json()).ok())
+            .unwrap_or_default();
+        let classes: Vec<ClassSpec> = store_meta
+            .classes
+            .iter()
+            .map(|c| ClassSpec {
+                name: c.name.clone(),
+                color: c.color.unwrap_or_else(|| deterministic_class_color(&c.name)),
+            })
+            .collect();
+        let annotations = if let Some(ref store) = store_opt {
+            extract_annotations_from_store(store, &store_meta, &classes)
+        } else {
+            Vec::new()
+        };
+        let bg_rtree = store_opt.clone();
+        *self.store.write() = store_opt;
+        *self.store_meta.write() = store_meta;
+        *self.qprust_path.write() = qprust_path_opt;
+        {
+            let mut live = self.live.write();
+            if !live.dirty {
+                live.classes = classes;
+                live.annotations = annotations;
+            }
+        }
+        self.store_loaded.store(true, Ordering::SeqCst);
+        if let Some(store_arc) = bg_rtree {
+            let idx = self.index;
+            std::thread::Builder::new()
+                .name(format!("qupath-rtree-{idx}"))
+                .spawn(move || {
+                    store_arc.warm_rtree();
+                })
+                .ok();
+        }
+    }
+
+    /// Drop heavy object-store state (`.qprust` Arc, R*-tree, parsed annotations) for an inactive
+    /// non-dirty, unpinned slide while keeping its lightweight `SlideFastMeta` and `PREVIEW_RAM` hot.
+    ///
+    /// Uses a SeqCst Dekker handshake with `pin_store()` (`store_loaded = false` BEFORE checking
+    /// `store_pins`, paired with `store_pins += 1` BEFORE reading `store_loaded`) under
+    /// `store_load_lock`, so no concurrent pinned edit/classify/save can ever race with an unload.
+    pub fn unload_store_if_clean(&self) -> bool {
+        if !self.store_loaded.load(Ordering::SeqCst) || self.store_pins.load(Ordering::SeqCst) > 0 {
+            return false;
+        }
+        let _guard = self.store_load_lock.lock();
+        if !self.store_loaded.load(Ordering::SeqCst) {
+            return false;
+        }
+        // Step 1 (Dekker): advertise unloaded BEFORE checking pins/dirty.
+        self.store_loaded.store(false, Ordering::SeqCst);
+        // Step 2: check pins and dirty; abort and restore `store_loaded = true` if busy or dirty.
+        if self.store_pins.load(Ordering::SeqCst) > 0 {
+            self.store_loaded.store(true, Ordering::SeqCst);
+            return false;
+        }
+        {
+            let mut live = self.live.write();
+            if live.dirty || self.store_pins.load(Ordering::SeqCst) > 0 {
+                self.store_loaded.store(true, Ordering::SeqCst);
+                return false;
+            }
+            live.annotations.clear();
+            live.annotations.shrink_to_fit();
+            live.classes.clear();
+            live.classes.shrink_to_fit();
+            live.object_class_overrides.clear();
+            live.object_class_overrides.shrink_to_fit();
+        }
+        let old_store = self.store.write().take();
+        *self.store_meta.write() = StoreMetaParsed::default();
+        *self.qprust_path.write() = None;
+        drop(old_store);
+        true
+    }
 }
 
 impl Drop for OpenedSlide {
@@ -207,17 +478,19 @@ impl SlideManager {
                 if cache::is_foreground_busy() {
                     continue;
                 }
-                let _ = job.slide.tiff.warm_tiles_region(
-                    job.slide.handle_id,
-                    job.level,
-                    job.tx0,
-                    job.ty0,
-                    job.tx1,
-                    job.ty1,
-                    job.z,
-                    job.t,
-                    &job.channels,
-                );
+                if let Ok(tiff) = job.slide.tiff() {
+                    let _ = tiff.warm_tiles_region(
+                        job.slide.handle_id,
+                        job.level,
+                        job.tx0,
+                        job.ty0,
+                        job.tx1,
+                        job.ty1,
+                        job.z,
+                        job.t,
+                        &job.channels,
+                    );
+                }
             });
         Self {
             data_dir,
@@ -236,6 +509,46 @@ impl SlideManager {
 
     pub fn current_project(&self) -> Option<LoadedProject> {
         self.project.read().clone()
+    }
+
+    /// Returns `true` if any currently open slide has unsaved annotation or classification edits.
+    pub fn has_dirty_slides(&self) -> bool {
+        self.slides.lock().values().any(|s| s.live.read().dirty)
+    }
+
+    /// Ensure at most `max_loaded_stores_lru()` non-dirty slides retain heavy `.qprust` stores,
+    /// R*-trees, and annotation vectors in RAM while preserving all lightweight `OpenedSlide`
+    /// handles (`SlideFastMeta` + `PREVIEW_RAM`) for sub-30 ms stepping.
+    pub fn trim_loaded_stores(&self, keep_idx: usize) {
+        let cap = max_loaded_stores_lru();
+        let to_unload: Vec<Arc<OpenedSlide>> = {
+            let map = self.slides.lock();
+            let mut loaded: Vec<(u64, usize, Arc<OpenedSlide>)> = map
+                .iter()
+                .filter(|(_, s)| s.is_store_loaded())
+                .map(|(&k, s)| (s.last_used.load(Ordering::Relaxed), k, Arc::clone(s)))
+                .collect();
+            if loaded.len() <= cap {
+                return;
+            }
+            loaded.sort_by_key(|(tick, _, _)| *tick);
+            let mut excess = loaded.len().saturating_sub(cap);
+            let mut out = Vec::new();
+            for (_, k, s) in loaded {
+                if excess == 0 {
+                    break;
+                }
+                if k == keep_idx || s.is_store_pinned() || s.live.read().dirty {
+                    continue;
+                }
+                out.push(s);
+                excess -= 1;
+            }
+            out
+        };
+        for s in to_unload {
+            s.unload_store_if_clean();
+        }
     }
 
     /// Claim a server-allocated generation token for a project open/pick operation.
@@ -279,29 +592,125 @@ impl SlideManager {
         true
     }
 
+    /// Update enriched metadata (`classifiers`, `classes`, `has_qpdata`) on the active project
+    /// only if `open_gen` still matches (never clobbering a newer project).
+    pub fn update_enriched_project(&self, open_gen: u64, enriched: LoadedProject) {
+        let mut p = self.project.write();
+        if self.project_open_gen.load(Ordering::Acquire) != open_gen {
+            return;
+        }
+        if let Some(cur) = p.as_mut() {
+            if cur.path == enriched.path {
+                cur.classifiers = enriched.classifiers;
+                cur.classes = enriched.classes;
+                for (dst, src) in cur.entries.iter_mut().zip(enriched.entries.iter()) {
+                    dst.has_qpdata = src.has_qpdata;
+                }
+            }
+        }
+    }
+
+    /// Spawn a single low-priority background project warmer for `open_gen` that:
+    /// 1. Enriches and NVMe-caches project metadata (classifiers/classes/has_qpdata) if needed.
+    /// 2. Pre-warms lightweight `OpenedSlide` handles + compact F16 previews into `PREVIEW_RAM`
+    ///    and NVMe (`meta` + `.qpprev`) for Slides `1..min(N, lru_cap)` while yielding whenever
+    ///    foreground interaction is active.
+    pub fn spawn_project_warmer(self: &Arc<Self>, open_gen: u64, enrich_needed: bool) {
+        let mgr = Arc::clone(self);
+        let _ = std::thread::Builder::new()
+            .name(format!("qupath-proj-warm-{open_gen}"))
+            .spawn(move || {
+                // Brief grace period so Slide 0 renders first with 100% CPU & disk priority.
+                std::thread::sleep(std::time::Duration::from_millis(180));
+                if mgr.project_open_gen.load(Ordering::Acquire) != open_gen {
+                    return;
+                }
+                let Some(proj) = mgr.current_project() else {
+                    return;
+                };
+                if enrich_needed {
+                    if let Some(enriched) =
+                        crate::project::enrich_and_cache_project(&proj, &mgr.data_dir)
+                    {
+                        mgr.update_enriched_project(open_gen, enriched);
+                    }
+                }
+                const GIB: u64 = 1024 * 1024 * 1024;
+                if !cache::detect_system_ram_bytes().is_some_and(|b| b >= 16 * GIB) {
+                    return;
+                }
+                let cap = max_open_slides_lru();
+                let total = proj.entries.len().min(cap);
+                for idx in 1..total {
+                    if mgr.project_open_gen.load(Ordering::Acquire) != open_gen {
+                        return;
+                    }
+                    let mut waited = 0u64;
+                    while cache::is_foreground_busy() && waited < 3000 {
+                        std::thread::sleep(std::time::Duration::from_millis(25));
+                        waited += 25;
+                        if mgr.project_open_gen.load(Ordering::Acquire) != open_gen {
+                            return;
+                        }
+                    }
+                    let slide = if let Some(existing) = mgr.slides.lock().get(&idx).cloned() {
+                        existing
+                    } else {
+                        let tick = mgr.lru_tick.fetch_add(1, Ordering::Relaxed);
+                        let Ok(opened) =
+                            mgr.open_slide_entry(idx, proj.entries[idx].clone(), tick, true)
+                        else {
+                            continue;
+                        };
+                        if mgr.project_open_gen.load(Ordering::Acquire) != open_gen {
+                            return;
+                        }
+                        let mut map = mgr.slides.lock();
+                        if mgr.project_open_gen.load(Ordering::Acquire) != open_gen {
+                            return;
+                        }
+                        if !map.contains_key(&idx) && map.len() < cap {
+                            map.insert(idx, Arc::clone(&opened));
+                        }
+                        opened
+                    };
+                    if let Ok(pv) = mgr.load_preview(&slide, 0, 0) {
+                        if !slide.stats_applied.load(Ordering::Acquire) {
+                            if !mgr.has_persisted_display(slide.file_identity_hash()) {
+                                let mut live = slide.live.write();
+                                apply_overview_stats_to_channels(&mut live.channels, &pv);
+                            }
+                            slide.stats_applied.store(true, Ordering::Release);
+                        }
+                    }
+                    mgr.preloaded_done.lock().insert(idx);
+                }
+            });
+    }
+
     pub fn set_project(&self, proj: LoadedProject) {
         let open_gen = self.project_open_gen.fetch_add(1, Ordering::AcqRel) + 1;
         let _ = self.commit_project_if_latest(open_gen, proj);
     }
 
-    /// Lazily open slide `idx`, reusing an already-opened handle or loading from disk/SMB +
-    /// local NVMe `.qprust` cache. Also kicks off non-blocking R*-tree warmup and background
-    /// neighbor preloading.
+    /// Lazily open slide `idx`, reusing an already-opened handle or loading from NVMe fast-meta
+    /// cache (~2 ms) / TIFF. Never blocks on `.qpdata` transcoding or loading.
     pub fn get_or_open_slide(self: &Arc<Self>, idx: usize) -> Result<Arc<OpenedSlide>, String> {
         let tick = self.lru_tick.fetch_add(1, Ordering::Relaxed);
         let existing = self.slides.lock().get(&idx).cloned();
         if let Some(existing) = existing {
             existing.last_used.store(tick, Ordering::Relaxed);
             if !existing.stats_applied.load(Ordering::Acquire) {
-                if !self.has_persisted_display(&existing.tiff.file_identity_hash()) {
-                    if let Ok(ov) = existing.tiff.get_or_load_overview(existing.handle_id, 0, 0) {
+                if !self.has_persisted_display(existing.file_identity_hash()) {
+                    if let Ok(pv) = self.load_preview(&existing, 0, 0) {
                         let mut live = existing.live.write();
-                        apply_overview_stats_to_channels(&mut live.channels, &ov);
+                        apply_overview_stats_to_channels(&mut live.channels, &pv);
                     }
                 }
                 existing.stats_applied.store(true, Ordering::Release);
             }
             if self.last_fg_slide.swap(idx as u64, Ordering::AcqRel) != idx as u64 {
+                self.trim_loaded_stores(idx);
                 self.spawn_neighbor_preload(idx);
             }
             return Ok(existing);
@@ -347,18 +756,9 @@ impl SlideManager {
         }
         drop(evicted);
 
-        // Background R*-tree warmup for the opened slide
-        if let Some(store_arc) = opened.store.read().clone() {
-            std::thread::Builder::new()
-                .name(format!("qupath-rtree-{idx}"))
-                .spawn(move || {
-                    store_arc.warm_rtree();
-                })
-                .ok();
-        }
-
-        // Background neighbor preloading (next slide only, >= 16 GiB RAM) that yields during foreground fetches
+        // Background neighbor preloading (next + previous slide, >= 16 GiB RAM) that yields during foreground fetches
         self.last_fg_slide.store(idx as u64, Ordering::Release);
+        self.trim_loaded_stores(idx);
         self.spawn_neighbor_preload(idx);
 
         Ok(opened)
@@ -371,14 +771,15 @@ impl SlideManager {
         }
         let proj = self.current_project();
         let Some(proj) = proj else { return };
+        let open_gen = self.project_open_gen.load(Ordering::Acquire);
         let mut neighbors = Vec::new();
         if current_idx + 1 < proj.entries.len() {
             neighbors.push(current_idx + 1);
         }
+        if current_idx + 2 < proj.entries.len() {
+            neighbors.push(current_idx + 2);
+        }
         for n_idx in neighbors {
-            if self.slides.lock().contains_key(&n_idx) {
-                continue;
-            }
             if self.preloaded_done.lock().contains(&n_idx) {
                 continue;
             }
@@ -393,40 +794,45 @@ impl SlideManager {
             let _ = std::thread::Builder::new()
                 .name(format!("qupath-preload-{n_idx}"))
                 .spawn(move || {
-                    // Brief idle grace so opening/rendering the active slide never contends with neighbor preloading
-                    std::thread::sleep(std::time::Duration::from_millis(500));
-                    let mut waited = 0u64;
-                    while cache::is_foreground_busy() && waited < 4000 {
-                        std::thread::sleep(std::time::Duration::from_millis(50));
-                        waited += 50;
-                    }
-                    if cache::is_foreground_busy() {
+                    std::thread::sleep(std::time::Duration::from_millis(80));
+                    if mgr.project_open_gen.load(Ordering::Acquire) != open_gen {
                         mgr.preloading_set.lock().remove(&n_idx);
                         return;
                     }
-                    // Never eagerly transcode a multi-hundred-MB `.qpdata` for an unopened neighbor slide
-                    // (that spikes PrivateBytes by 500+ MB and saturates SMB), and never open & discard
-                    // an `OpenedSlide` when the slide LRU is already full. Warm its `.qpov` disk overview
-                    // without evicting the active slide's OVERVIEW_RAM; only retain an in-RAM OpenedSlide
-                    // when its `.qprust` is already cached/absent AND a slide LRU slot is free.
-                    let lru_has_room = mgr.slides.lock().len() < max_open_slides_lru();
-                    if has_uncached_qpdata(&entry) || !lru_has_room {
-                        if let Ok(tiff) = TiffHandle::open(&entry.image_path, entry.series) {
-                            let _ = tiff.load_overview_uncached_bg(0, 0);
-                        }
+                    let mut waited = 0u64;
+                    while cache::is_foreground_busy() && waited < 2500 {
+                        std::thread::sleep(std::time::Duration::from_millis(25));
+                        waited += 25;
+                    }
+                    if cache::is_foreground_busy()
+                        || mgr.project_open_gen.load(Ordering::Acquire) != open_gen
+                    {
+                        mgr.preloading_set.lock().remove(&n_idx);
+                        return;
+                    }
+                    let slide_opt = if let Some(existing) = mgr.slides.lock().get(&n_idx).cloned() {
+                        Some(existing)
                     } else {
                         let tick = mgr.lru_tick.fetch_add(1, Ordering::Relaxed);
-                        if let Ok(slide) = mgr.open_slide_entry(n_idx, entry, tick, true) {
-                            if let Ok(ov) = slide.tiff.get_or_load_overview_bg(slide.handle_id, 0, 0) {
-                                if !mgr.has_persisted_display(&slide.tiff.file_identity_hash()) {
+                        mgr.open_slide_entry(n_idx, entry, tick, true).ok().map(|s| {
+                            let mut map = mgr.slides.lock();
+                            if mgr.project_open_gen.load(Ordering::Acquire) == open_gen
+                                && !map.contains_key(&n_idx)
+                                && map.len() < max_open_slides_lru()
+                            {
+                                map.insert(n_idx, Arc::clone(&s));
+                            }
+                            s
+                        })
+                    };
+                    if let Some(slide) = slide_opt {
+                        if let Ok(pv) = mgr.load_preview(&slide, 0, 0) {
+                            if !slide.stats_applied.load(Ordering::Acquire) {
+                                if !mgr.has_persisted_display(slide.file_identity_hash()) {
                                     let mut live = slide.live.write();
-                                    apply_overview_stats_to_channels(&mut live.channels, &ov);
+                                    apply_overview_stats_to_channels(&mut live.channels, &pv);
                                 }
                                 slide.stats_applied.store(true, Ordering::Release);
-                            }
-                            let mut map = mgr.slides.lock();
-                            if !map.contains_key(&n_idx) && map.len() < max_open_slides_lru() {
-                                map.insert(n_idx, slide);
                             }
                         }
                     }
@@ -446,69 +852,191 @@ impl SlideManager {
         if entry.image_path.is_empty() {
             return Err(format!("Slide '{}' has no image path", entry.name));
         }
+
+        // Fast path (~2 ms even on 50 GB SMB OME-TIFFs): validate `(len, mtime)` with a single stat
+        // and load `SlideFastMeta` from local NVMe cache without walking TIFF IFDs or `.qpdata`.
+        let os_path = cache::normalize_os_path(Path::new(&entry.image_path));
+        let file_meta = fs::metadata(&os_path)
+            .map_err(|e| format!("open failed ({}): {e}", os_path.display()))?;
+        let file_len = file_meta.len();
+        let mtime_nanos = cache::file_mtime_nanos(&file_meta);
+
+        if let Some(fast_meta) =
+            load_fast_meta_disk(&entry.image_path, file_len, mtime_nanos, entry.series)
+        {
+            let channels = self
+                .load_persisted_display(&fast_meta.file_identity_hash)
+                .filter(|chs| chs.len() == fast_meta.size_c as usize)
+                .unwrap_or_else(|| fast_meta.default_channels.clone());
+            let handle_id = next_tiff_handle_id();
+            return Ok(Arc::new(OpenedSlide {
+                index: idx,
+                entry,
+                handle_id,
+                fast_meta,
+                tiff_slot: RwLock::new(None),
+                tiff_load_lock: Mutex::new(()),
+                store: RwLock::new(None),
+                store_meta: RwLock::new(StoreMetaParsed::default()),
+                qprust_path: RwLock::new(None),
+                store_loaded: AtomicBool::new(false),
+                store_load_lock: Mutex::new(()),
+                store_pins: AtomicU64::new(0),
+                live: RwLock::new(LiveSlideState {
+                    classes: Vec::new(),
+                    object_class_overrides: Vec::new(),
+                    annotations: Vec::new(),
+                    channels,
+                    dirty: false,
+                }),
+                stats_applied: AtomicBool::new(true),
+                last_used: AtomicU64::new(tick),
+            }));
+        }
+
+        // Cold miss (first time ever opening this TIFF at this version): open TIFF, compute
+        // default channel stats from compact preview/overview, and persist `SlideFastMeta` to NVMe.
         let tiff = Arc::new(TiffHandle::open(&entry.image_path, entry.series)?);
         let handle_id = next_tiff_handle_id();
+        let id_hash = tiff.file_identity_hash();
 
-        // Load or transcode `.qpdata` -> `.qprust` (or direct `.qprust` sibling if present)
-        let (store_opt, qprust_path_opt) = load_or_transcode_store(&entry);
-
-        let store_meta = store_opt
-            .as_ref()
-            .and_then(|s| serde_json::from_slice::<StoreMetaParsed>(s.meta_json()).ok())
-            .unwrap_or_default();
-
-        // Build initial class list from store metadata
-        let classes: Vec<ClassSpec> = store_meta
-            .classes
-            .iter()
-            .map(|c| ClassSpec {
-                name: c.name.clone(),
-                color: c.color.unwrap_or_else(|| deterministic_class_color(&c.name)),
-            })
-            .collect();
-
-        // Keep `object_class_overrides` empty until a classifier modifies classes (readers fall back to store.objects()[i].class_idx).
-        let annotations = if let Some(ref store) = store_opt {
-            extract_annotations_from_store(store, &store_meta, &classes)
-        } else {
-            Vec::new()
-        };
-        let object_class_overrides: Vec<i32> = Vec::new();
-
-        // Load saved channel display settings or initialize from TIFF metadata + overview auto-range
-        let has_persisted = self.has_persisted_display(&tiff.file_identity_hash());
-        let mut channels = self
-            .load_persisted_display(&tiff.file_identity_hash())
-            .filter(|chs| chs.len() == tiff.meta().size_c as usize)
-            .unwrap_or_else(|| default_channels_from_tiff(&tiff));
-
-        // If overview is available (or in foreground), refine default min/max from overview stats
-        let mut stats_applied = has_persisted;
-        if !background && !has_persisted {
-            if let Ok(ov) = tiff.get_or_load_overview(handle_id, 0, 0) {
-                apply_overview_stats_to_channels(&mut channels, &ov);
-                stats_applied = true;
-            }
+        let mut default_channels = default_channels_from_tiff(&tiff);
+        let mut stats_applied = false;
+        if let Some(pv) = self.load_preview_for_tiff(&entry, &tiff, handle_id, 0, 0, background) {
+            apply_overview_stats_to_channels(&mut default_channels, &pv);
+            stats_applied = true;
         }
+        let fast_meta = SlideFastMeta::from_tiff(&tiff, default_channels.clone());
+        if stats_applied {
+            save_fast_meta_disk(&entry.image_path, entry.series, &fast_meta);
+        }
+
+        let has_persisted = self.has_persisted_display(&id_hash);
+        let channels = self
+            .load_persisted_display(&id_hash)
+            .filter(|chs| chs.len() == fast_meta.size_c as usize)
+            .unwrap_or(default_channels);
 
         Ok(Arc::new(OpenedSlide {
             index: idx,
             entry,
             handle_id,
-            tiff,
-            store: RwLock::new(store_opt),
-            store_meta: RwLock::new(store_meta),
-            qprust_path: RwLock::new(qprust_path_opt),
+            fast_meta,
+            tiff_slot: RwLock::new(Some(tiff)),
+            tiff_load_lock: Mutex::new(()),
+            store: RwLock::new(None),
+            store_meta: RwLock::new(StoreMetaParsed::default()),
+            qprust_path: RwLock::new(None),
+            store_loaded: AtomicBool::new(false),
+            store_load_lock: Mutex::new(()),
+            store_pins: AtomicU64::new(0),
             live: RwLock::new(LiveSlideState {
-                classes,
-                object_class_overrides,
-                annotations,
+                classes: Vec::new(),
+                object_class_overrides: Vec::new(),
+                annotations: Vec::new(),
                 channels,
                 dirty: false,
             }),
-            stats_applied: AtomicBool::new(stats_applied),
+            stats_applied: AtomicBool::new(stats_applied || has_persisted),
             last_used: AtomicU64::new(tick),
         }))
+    }
+
+    fn load_preview_for_tiff(
+        &self,
+        entry: &ProjectEntry,
+        tiff: &TiffHandle,
+        handle_id: u64,
+        z: u32,
+        t: u32,
+        background: bool,
+    ) -> Option<Arc<OverviewData>> {
+        let id_hash = tiff.file_identity_hash();
+        if let Some(hit) = cache::get_preview_ram(&id_hash, z, t) {
+            return Some(hit);
+        }
+        let pv_path = cache::preview_cache_path(
+            &entry.image_path,
+            tiff.file_len(),
+            tiff.mtime_nanos(),
+            entry.series,
+            z,
+            t,
+        );
+        if let Some(ref p) = pv_path {
+            if let Some(pv) = cache::load_overview_disk(p) {
+                let arc = Arc::new(pv);
+                cache::put_preview_ram(&id_hash, z, t, Arc::clone(&arc));
+                return Some(arc);
+            }
+        }
+        let ov = if background {
+            tiff.get_or_load_overview_bg(handle_id, z, t).ok()?
+        } else {
+            tiff.get_or_load_overview(handle_id, z, t).ok()?
+        };
+        let compact = Arc::new(cache::build_compact_preview(&ov, 1600));
+        cache::put_preview_ram(&id_hash, z, t, Arc::clone(&compact));
+        if let Some(p) = pv_path {
+            cache::save_overview_disk_async(p, Arc::clone(&compact));
+        }
+        Some(compact)
+    }
+
+    /// Load a compact F16/<=1600px preview for `slide` without opening `TiffHandle` whenever
+    /// `PREVIEW_RAM`, `.qpprev`, or `.qpov` is already cached locally on NVMe (~0.001–10 ms).
+    pub fn load_preview(
+        &self,
+        slide: &OpenedSlide,
+        z: u32,
+        t: u32,
+    ) -> Result<Arc<OverviewData>, String> {
+        let id_hash = slide.file_identity_hash();
+        if let Some(hit) = cache::get_preview_ram(id_hash, z, t) {
+            return Ok(hit);
+        }
+        let pv_path = cache::preview_cache_path(
+            &slide.entry.image_path,
+            slide.fast_meta.file_len,
+            slide.fast_meta.mtime_nanos,
+            slide.entry.series,
+            z,
+            t,
+        );
+        if let Some(ref p) = pv_path {
+            if let Some(pv) = cache::load_overview_disk(p) {
+                let arc = Arc::new(pv);
+                cache::put_preview_ram(id_hash, z, t, Arc::clone(&arc));
+                return Ok(arc);
+            }
+        }
+        // Check existing full `.qpov` on local NVMe directly before touching SMB TIFF!
+        if let Some(ov_path) = cache::overview_cache_path(
+            &slide.entry.image_path,
+            slide.fast_meta.file_len,
+            slide.fast_meta.mtime_nanos,
+            slide.entry.series,
+            z,
+            t,
+        ) {
+            if let Some(ov) = cache::load_overview_disk(&ov_path) {
+                let compact = Arc::new(cache::build_compact_preview(&ov, 1600));
+                cache::put_preview_ram(id_hash, z, t, Arc::clone(&compact));
+                if let Some(p) = pv_path {
+                    cache::save_overview_disk_async(p, Arc::clone(&compact));
+                }
+                return Ok(compact);
+            }
+        }
+        // Cold fallback: open TIFF and decode overview
+        let tiff = slide.tiff()?;
+        let ov = tiff.get_or_load_overview(slide.handle_id, z, t)?;
+        let compact = Arc::new(cache::build_compact_preview(&ov, 1600));
+        cache::put_preview_ram(id_hash, z, t, Arc::clone(&compact));
+        if let Some(p) = pv_path {
+            cache::save_overview_disk_async(p, Arc::clone(&compact));
+        }
+        Ok(compact)
     }
 
     /// Zero-copy foreground tile read returning `Arc<Vec<u8>>` planes directly from `TILE_RAM`.
@@ -536,7 +1064,7 @@ impl SlideManager {
         }
         let _guard = FgGuard(&self.fg_active_tiles);
         slide
-            .tiff
+            .tiff()?
             .read_raw_tile_arcs(slide.handle_id, level, tx, ty, z, t, channels, false)
     }
 
@@ -564,8 +1092,57 @@ impl SlideManager {
         cache_only: bool,
         out: &mut [u32],
     ) -> Result<bool, String> {
+        // Fast path for overview-level viewports: composite directly from compact F16/<=1600px
+        // preview (`PREVIEW_RAM` or NVMe `.qpprev`) without opening `TiffHandle` or touching
+        // 89–125 MB F32 `.qpov` buffers whenever preview resolution covers the screen demand!
+        if level == slide.fast_meta.overview_level {
+            if let Some(lvl_meta) = slide.fast_meta.levels.get(level) {
+                let pv_opt = if cache_only {
+                    cache::get_preview_ram(slide.file_identity_hash(), z, t)
+                } else {
+                    self.load_preview(slide, z, t).ok()
+                };
+                if let Some(pv) = pv_opt {
+                    let scale_x = (pv.width as f64) / (lvl_meta.width.max(1) as f64);
+                    let scale_y = (pv.height as f64) / (lvl_meta.height.max(1) as f64);
+                    let sw_f = (w as f64) * scale_x;
+                    let sh_f = (h as f64) * scale_y;
+                    let pv_is_full_level =
+                        pv.width >= lvl_meta.width && pv.height >= lvl_meta.height;
+                    let sharp_enough = pv_is_full_level
+                        || (sw_f >= (dst_w as f64) * 0.90 && sh_f >= (dst_h as f64) * 0.90);
+                    if sharp_enough && pv.width > 0 && pv.height > 0 {
+                        let sx = ((x as f64) * scale_x).floor().max(0.0) as u32;
+                        let sy = ((y as f64) * scale_y).floor().max(0.0) as u32;
+                        let sw = (sw_f.round().max(1.0) as u32).min(pv.width.saturating_sub(sx).max(1));
+                        let sh = (sh_f.round().max(1.0) as u32).min(pv.height.saturating_sub(sy).max(1));
+                        if composite_overview_subregion(
+                            &pv,
+                            sx,
+                            sy,
+                            sw,
+                            sh,
+                            ch_indices,
+                            mins,
+                            maxs,
+                            colors,
+                            invert,
+                            gamma,
+                            dst_w,
+                            dst_h,
+                            out,
+                        )
+                        .is_ok()
+                        {
+                            return Ok(true);
+                        }
+                    }
+                }
+            }
+        }
+
         if cache_only {
-            return slide.tiff.composite_tile_region_cached(
+            return slide.tiff()?.composite_tile_region_cached(
                 slide.handle_id,
                 level,
                 x,
@@ -598,7 +1175,7 @@ impl SlideManager {
             }
         }
         let _guard = FgGuard(&self.fg_active_tiles);
-        slide.tiff.composite_tile_region(
+        slide.tiff()?.composite_tile_region(
             slide.handle_id,
             level,
             x,
@@ -680,12 +1257,12 @@ impl SlideManager {
         }
         let _guard = FgGuard(&self.fg_active_tiles);
         slide
-            .tiff
+            .tiff()?
             .read_raw_tile(slide.handle_id, level, tx, ty, z, t, channels, false)
     }
 
     pub fn load_overview(&self, slide: &OpenedSlide, z: u32, t: u32) -> Result<Arc<OverviewData>, String> {
-        slide.tiff.get_or_load_overview(slide.handle_id, z, t)
+        slide.tiff()?.get_or_load_overview(slide.handle_id, z, t)
     }
 
     /// Return a 256px thumbnail for slide `idx` WITHOUT opening `.qpdata`, spawning preloads,
@@ -701,9 +1278,9 @@ impl SlideManager {
     ) -> Result<(&'static str, Vec<u8>), String> {
         if live {
             let slide = self.get_or_open_slide(idx)?;
-            let ov = slide.tiff.get_or_load_overview(slide.handle_id, z, t)?;
+            let pv = self.load_preview(&slide, z, t)?;
             let channels = slide.live.read().channels.clone();
-            let png = render_thumbnail_png(&ov, &channels)?;
+            let png = render_thumbnail_png(&pv, &channels)?;
             return Ok(("image/png", png));
         }
 
@@ -735,12 +1312,12 @@ impl SlideManager {
             }
         }
 
-        // 2. If slide is already open in RAM, render from its overview directly (no LRU eviction).
+        // 2. If slide is already open in RAM, render from its compact preview directly (no LRU eviction).
         let open = self.slides.lock().get(&idx).cloned();
         if let Some(open) = open {
-            let ov = open.tiff.get_or_load_overview(open.handle_id, z, t)?;
+            let pv = self.load_preview(&open, z, t)?;
             let channels = open.live.read().channels.clone();
-            let png = render_thumbnail_png(&ov, &channels)?;
+            let png = render_thumbnail_png(&pv, &channels)?;
             return Ok(("image/png", png));
         }
 
@@ -829,7 +1406,7 @@ impl SlideManager {
     ) -> Result<Vec<ChannelDisplay>, String> {
         let mut live = slide.live.write();
         live.channels = channels.clone();
-        let path = self.display_prefs_path(&slide.tiff.file_identity_hash());
+        let path = self.display_prefs_path(slide.file_identity_hash());
         if let Some(parent) = path.parent() {
             let _ = fs::create_dir_all(parent);
         }
@@ -846,6 +1423,7 @@ impl SlideManager {
         classifier: &ParsedClassifier,
     ) -> Result<(usize, u64, Vec<Value>, Vec<String>), String> {
         let started = Instant::now();
+        let _pin = slide.pin_store();
         let store_arc = slide
             .store
             .read()
@@ -892,10 +1470,10 @@ impl SlideManager {
         min_area_px: f64,
         class_name: Option<String>,
     ) -> Result<(LiveAnnotation, usize, f64), String> {
-        let ov = slide.tiff.get_or_load_overview(slide.handle_id, 0, 0)?;
+        let _pin = slide.pin_store();
+        let ov = self.load_overview(slide, 0, 0)?;
         let downsample = slide
-            .tiff
-            .meta()
+            .fast_meta
             .levels
             .get(ov.level)
             .map(|l| l.downsample)
@@ -943,6 +1521,7 @@ impl SlideManager {
     /// Save live annotations & cell classifications losslessly back to `data/<id>/data.qpdata`
     /// via `qpdata_write.rs` and refresh the `.qprust` cache + mmap handle.
     pub fn save_slide(&self, slide: &OpenedSlide) -> Result<(String, String, usize), String> {
+        let _pin = slide.pin_store();
         let qpdata_path = slide
             .entry
             .qpdata_path
@@ -1045,38 +1624,6 @@ impl SlideManager {
 // ============================================================================
 // Helpers: store loading, annotation extraction, class counts, UUIDs, payload rebuild
 // ============================================================================
-
-/// Returns `true` if `entry` has a `.qpdata` file whose `.qprust` cache does not yet exist
-/// (so background neighbor preloading avoids running an unsolicited heavy `.qpdata` transcode).
-fn has_uncached_qpdata(entry: &ProjectEntry) -> bool {
-    let Some(qpdata_str) = entry.qpdata_path.as_deref() else {
-        return false;
-    };
-    let qpdata_path = Path::new(qpdata_str);
-    if !qpdata_path.is_file() {
-        return false;
-    }
-    let Ok(meta) = fs::metadata(qpdata_path) else {
-        return false;
-    };
-    let src_size = meta.len();
-    let src_mtime_ms = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0);
-    let direct_qprust = qpdata_path.with_extension("qprust");
-    if direct_qprust.is_file() {
-        return false;
-    }
-    if let Some(cached) = cache::qprust_cache_path(qpdata_str, src_size, src_mtime_ms as i64) {
-        if cached.is_file() {
-            return false;
-        }
-    }
-    true
-}
 
 fn load_or_transcode_store(entry: &ProjectEntry) -> (Option<Arc<QpRustStore>>, Option<PathBuf>) {
     let Some(qpdata_str) = entry.qpdata_path.as_deref() else {

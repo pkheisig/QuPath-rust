@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { api, fetchBinary } from '../api/client';
 import type { BBox, Point, SlideInfo } from '../api/types';
-import { hitTest, loadAnnotations, mutateAnnotations, registerViewer, reportError } from '../state/actions';
+import { hitTest, loadAnnotations, mutateAnnotations, notifyFirstViewportPainted, registerViewer, reportError } from '../state/actions';
 import { activeTool, getState, setView, useStore } from '../state/store';
 import { OverlayLayer, type Draft } from './OverlayLayer';
 import { WebGLSlideCanvas } from './WebGLSlideCanvas';
@@ -66,6 +66,8 @@ export function SlideViewer() {
   const showOverview = useStore((s) => s.viewerOptions.overview);
   const overlayOpacity = useStore((s) => s.overlayOpacity);
   const infoLoading = useStore((s) => s.infoLoading);
+  const viewportLoading = useStore((s) => s.viewportLoading);
+  const slideKey = info ? `${projectPath}:${info.index}:${info.id}:${z}:${t}` : '';
 
   // ------------------------------------------------------------ camera plumbing
 
@@ -139,6 +141,10 @@ export function SlideViewer() {
       glCanvas.current = new WebGLSlideCanvas(glEl, {
         onPending: setPending,
         onError: reportError,
+        onFirstViewport: () => {
+          const cur = getState();
+          if (cur.slideIndex >= 0) notifyFirstViewportPainted(cur.slideIndex);
+        },
         onContextRestored: () => {
           const cur = getState();
           if (!cur.info) return;
@@ -182,30 +188,32 @@ export function SlideViewer() {
 
   useEffect(() => setView({ pending }), [pending]);
 
-  // Slide / plane source.
-  useEffect(() => {
+  // Slide / plane source: run in useLayoutEffect and flush viewport-rgba synchronously so
+  // the first slide pixels request launches < 1 ms after `info` arrives (zero rAF wait).
+  useLayoutEffect(() => {
     const gl = glCanvas.current;
-    if (!info) {
+    const curInfo = getState().info;
+    if (!slideKey || !curInfo) {
       fittedFor.current = '';
       gl?.setSource(null);
       return;
     }
-    const chans = channelList(info);
-    const key = `${projectPath}:${info.index}:${z}:${t}`;
+    const chans = channelList(curInfo);
+    const key = `${projectPath}:${curInfo.index}:${z}:${t}`;
     gl?.setSource({
       key,
       geometry: {
-        width: info.width,
-        height: info.height,
-        tileWidth: info.tile_width,
-        tileHeight: info.tile_height,
-        levels: info.levels,
+        width: curInfo.width,
+        height: curInfo.height,
+        tileWidth: curInfo.tile_width,
+        tileHeight: curInfo.tile_height,
+        levels: curInfo.levels,
       },
-      overviewLevel: info.overview_level,
-      tileUrl: (level, tx, ty) => api.tileUrl(info.index, level, tx, ty, z, t, chans),
-      batchUrl: (tiles) => api.tileBatchUrl(info.index, tiles, z, t, chans),
+      overviewLevel: curInfo.overview_level,
+      tileUrl: (level, tx, ty) => api.tileUrl(curInfo.index, level, tx, ty, z, t, chans),
+      batchUrl: (tiles) => api.tileBatchUrl(curInfo.index, tiles, z, t, chans),
       viewportUrl: (p) =>
-        api.viewportRgbaUrl(info.index, {
+        api.viewportRgbaUrl(curInfo.index, {
           level: p.level,
           x: p.x,
           y: p.y,
@@ -221,53 +229,60 @@ export function SlideViewer() {
           grayscale: p.display.grayscale,
         }),
     });
-    const fitKey = `${projectPath}:${info.id}:${info.index}`;
+    const fitKey = `${projectPath}:${curInfo.id}:${curInfo.index}`;
     if (fittedFor.current !== fitKey && vp.current.width > 1) {
       fittedFor.current = fitKey;
       annBucket.current = 1;
-      applyCamera(fitCamera(info.width, info.height, vp.current));
+      applyCamera(fitCamera(curInfo.width, curInfo.height, vp.current));
     }
-    // Let the fast ~1 MB viewport-rgba request paint immediately (~4-12 ms) and defer the
-    // multi-channel GPU overview upload briefly so rapid file stepping never wastes bandwidth
-    // or blocks the 6-socket HTTP/1.1 pool on intermediate slides.
+    const st = getState();
+    gl?.setDisplay({ channels: st.channels, gamma: st.gamma, invert: st.invert, grayscale: st.grayscale });
+    gl?.flushViewportNow();
+
+    // Let the fast viewport-rgba request paint immediately (~4-15 ms) and defer the multi-channel
+    // GPU overview upload briefly so rapid file stepping never wastes bandwidth or blocks sockets.
     const ctrl = new AbortController();
     const timer = window.setTimeout(() => {
-      fetchBinary(api.overviewUrl(info.index, z, t, chans, { maxDim: 1600, f16: true }), ctrl.signal)
+      fetchBinary(api.overviewUrl(curInfo.index, z, t, chans, { maxDim: 1600, f16: true }), ctrl.signal)
         .then(({ buffer }) => glCanvas.current?.setOverview(decodeRaw(buffer), key))
         .catch((e: unknown) => {
           if (!ctrl.signal.aborted) reportError(e);
         });
-    }, 180);
+    }, 200);
     return () => {
       window.clearTimeout(timer);
       ctrl.abort();
     };
-  }, [projectPath, info, z, t, applyCamera]);
+  }, [slideKey, projectPath, z, t, applyCamera]);
 
   // Display uniforms — GPU only, no network, no re-upload.
   useEffect(() => {
     glCanvas.current?.setDisplay({ channels, gamma, invert, grayscale });
   }, [channels, gamma, invert, grayscale]);
 
+  // Gate overlay-tile fetches behind the first painted viewport frame so they never compete with
+  // viewport-rgba on Chrome/WebView2's 6-socket HTTP/1.1 connection pool.
   useEffect(() => {
-    if (!info) {
+    const curInfo = getState().info;
+    if (!slideKey || !curInfo) {
       overlay.current?.clear();
       return;
     }
+    if (viewportLoading) return;
     overlay.current?.setOptions({
       projectKey: projectPath,
-      slideIndex: info.index,
-      imageWidth: info.width,
-      imageHeight: info.height,
-      pixelWidthUm: info.pixel_width_um,
-      pixelHeightUm: info.pixel_height_um,
+      slideIndex: curInfo.index,
+      imageWidth: curInfo.width,
+      imageHeight: curInfo.height,
+      pixelWidthUm: curInfo.pixel_width_um,
+      pixelHeightUm: curInfo.pixel_height_um,
       z,
       t,
       ...overlays,
       fillAlpha,
       hiddenClasses,
     });
-  }, [projectPath, info, z, t, overlays, fillAlpha, hiddenClasses]);
+  }, [slideKey, viewportLoading, projectPath, z, t, overlays, fillAlpha, hiddenClasses]);
 
   useEffect(() => {
     if (classifyResult) overlay.current?.refreshObjects();
