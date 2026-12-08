@@ -2167,4 +2167,157 @@ mod tests {
         let _ = server_thread.join();
         let _ = fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn concurrent_classify_during_save_keeps_cell_classes_aligned() {
+        let base = std::env::temp_dir().join(format!(
+            "qp_save_classify_race_{}_{}",
+            std::process::id(),
+            &random_token_hex()[..8]
+        ));
+        let proj_dir = base.join("proj");
+        let data_dir = base.join("appdata");
+        fs::create_dir_all(proj_dir.join("data").join("1")).unwrap();
+        fs::create_dir_all(&data_dir).unwrap();
+
+        let tiff_path = proj_dir.join("slide.ome.tif");
+        write_synthetic_10ch_f32_bigtiff(&tiff_path);
+        let qprust_path = proj_dir.join("data").join("1").join("data.qprust");
+        write_synthetic_qprust(&qprust_path);
+        let qpdata_path = proj_dir.join("data").join("1").join("data.qpdata");
+        // Seed initial data.qpdata from synthetic .qprust
+        {
+            let st = qupath_rust_core::qpdata::QpRustStore::open(&qprust_path, 0, 0).unwrap();
+            qupath_rust_core::qpdata_write::write_store_to_qpdata(&st, &qpdata_path, None, false)
+                .unwrap();
+        }
+        let _ = fs::remove_file(&qprust_path);
+
+        let qpproj = json!({
+            "version": "0.7.0",
+            "images": [{
+                "entryID": 1,
+                "imageName": "slide.ome.tif",
+                "serverBuilder": { "builderType": "uri", "uri": "slide.ome.tif" }
+            }]
+        });
+        fs::write(
+            proj_dir.join("project.qpproj"),
+            serde_json::to_vec_pretty(&qpproj).unwrap(),
+        )
+        .unwrap();
+
+        let (port, state, server_thread) =
+            start_headless_server(0, data_dir.clone(), None, Some(&proj_dir)).unwrap();
+        let slide = state.slides.get_or_open_slide(0).unwrap();
+        let _ = slide.pin_store();
+
+        let cls_json = json!({
+            "object_classifier_type": "SimpleThresholdClassifier",
+            "function": {
+                "measurement": "CD3: Cell: Mean",
+                "threshold": 100.0,
+                "pathClassAbove": { "name": "CD3+", "color": [0, 255, 0] },
+                "pathClassBelow": { "name": "CD3-", "color": [128, 128, 128] }
+            },
+            "filter": "CELLS"
+        });
+        let cls_path = base.join("cd3.json");
+        fs::write(&cls_path, serde_json::to_vec(&cls_json).unwrap()).unwrap();
+        let parsed_cls = classifier::load_classifier_file(&cls_path).unwrap();
+
+        // Run 4 rounds toggling annotation count (0 vs 2) so every save shifts cell indices in
+        // `store.objects()`, while racing `save_slide` and `classify_slide` across two threads.
+        for round in 0..4usize {
+            {
+                let mut live = slide.live.write();
+                if round % 2 == 0 {
+                    live.annotations.clear();
+                } else {
+                    live.annotations.push(slides::LiveAnnotation {
+                        id: format!("ann-extra-{round}"),
+                        uuid_hi: 0xdead_0000 + round as u64,
+                        uuid_lo: 0xbeef_0000 + round as u64,
+                        name: Some(format!("Extra {round}")),
+                        class_name: Some("Tumor".to_string()),
+                        color: 0xFFC8_0000u32 as i32,
+                        locked: false,
+                        z: 0,
+                        t: 0,
+                        rings: vec![vec![[10.0, 10.0], [20.0, 10.0], [20.0, 20.0], [10.0, 20.0]]],
+                        hole_flags: vec![false],
+                        area_px: 100.0,
+                        bbox: [10.0, 10.0, 20.0, 20.0],
+                        centroid: [15.0, 15.0],
+                        measurements: Vec::new(),
+                    });
+                }
+                live.dirty = true;
+                live.edit_gen = live.edit_gen.wrapping_add(1);
+            }
+
+            let barrier = Arc::new(std::sync::Barrier::new(2));
+            let b1 = Arc::clone(&barrier);
+            let st1 = Arc::clone(&state);
+            let sl1 = Arc::clone(&slide);
+            let t_save = std::thread::spawn(move || {
+                b1.wait();
+                st1.slides.save_slide(&sl1).unwrap()
+            });
+
+            let b2 = Arc::clone(&barrier);
+            let st2 = Arc::clone(&state);
+            let sl2 = Arc::clone(&slide);
+            let cls2 = parsed_cls.clone();
+            let t_cls = std::thread::spawn(move || {
+                b2.wait();
+                st2.slides.classify_slide(&sl2, &cls2).unwrap()
+            });
+
+            t_save.join().unwrap();
+            t_cls.join().unwrap();
+
+            // Persist any post-save classification so disk reflects the latest live state.
+            state.slides.save_slide(&slide).unwrap();
+
+            // Verify every single cell in the persisted store has exact class alignment by UUID.
+            let verify_qprust = base.join(format!("verify_{round}.qprust"));
+            let _ = fs::remove_file(&verify_qprust);
+            qupath_rust_core::qpdata_transcode::transcode_qpdata_to_qprust(
+                &qpdata_path,
+                &verify_qprust,
+                0,
+                0,
+            )
+            .unwrap();
+            let disk_store =
+                qupath_rust_core::qpdata::QpRustStore::open(&verify_qprust, 0, 0).unwrap();
+            let disk_meta: slides::StoreMetaParsed =
+                serde_json::from_slice(disk_store.meta_json()).unwrap();
+            let mut seen = 0usize;
+            for o in disk_store.objects() {
+                if o.kind != KIND_CELL {
+                    continue;
+                }
+                let cell_idx = (o.uuid_hi - 0x5555_0000) as u32;
+                let cname = disk_meta
+                    .classes
+                    .get(o.class_idx as usize)
+                    .map(|c| c.name.as_str())
+                    .unwrap_or("<none>");
+                let expected = if cell_idx < 10 { "CD3-" } else { "CD3+" };
+                assert_eq!(
+                    cname, expected,
+                    "round {round}: cell {cell_idx} class misaligned (got {cname}, expected {expected})"
+                );
+                seen += 1;
+            }
+            assert_eq!(seen, 20, "all 20 cells must be preserved");
+        }
+
+        let _ = port;
+        request_shutdown(&state);
+        let _ = server_thread.join();
+        let _ = fs::remove_dir_all(&base);
+    }
 }

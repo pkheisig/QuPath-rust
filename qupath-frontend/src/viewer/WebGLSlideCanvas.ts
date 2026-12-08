@@ -134,6 +134,7 @@ interface ProgramInfo {
   uCam: WebGLUniformLocation | null;
   uView: WebGLUniformLocation | null;
   uUvRect: WebGLUniformLocation | null;
+  uUvMax: WebGLUniformLocation | null;
   uTex: WebGLUniformLocation | null;
   uSize: WebGLUniformLocation | null;
   uN: WebGLUniformLocation | null;
@@ -449,6 +450,7 @@ export class WebGLSlideCanvas {
       uCam: u('uCam'),
       uView: u('uView'),
       uUvRect: u('uUvRect'),
+      uUvMax: u('uUvMax'),
       uTex: u('uTex'),
       uSize: u('uSize'),
       uN: u('uN'),
@@ -1199,9 +1201,12 @@ export class WebGLSlideCanvas {
         for (const l of drawable) {
           gl.bindTexture(gl.TEXTURE_2D, l.tex);
           gl.uniform4f(p.uRect, l.rect.minX, l.rect.minY, l.rect.maxX, l.rect.maxY);
-          const u1 = l.w < l.texW ? (l.w > 1 ? (l.w - 0.5) / l.texW : 0.5 / l.texW) : 1;
-          const v1 = l.h < l.texH ? (l.h > 1 ? (l.h - 0.5) / l.texH : 0.5 / l.texH) : 1;
-          gl.uniform4f(p.uUvRect, 0, 0, u1, v1);
+          // Exact full-texel UV span `w/texW`, with fragment-shader clamp at `(w-0.5)/texW` so
+          // bucketed padding texels never bleed while eliminating any half-texel alignment shift.
+          gl.uniform4f(p.uUvRect, 0, 0, l.w / l.texW, l.h / l.texH);
+          if (p.uUvMax) {
+            gl.uniform2f(p.uUvMax, (Math.max(1, l.w) - 0.5) / l.texW, (Math.max(1, l.h) - 0.5) / l.texH);
+          }
           gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
         }
       }

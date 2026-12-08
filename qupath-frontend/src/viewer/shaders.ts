@@ -65,11 +65,12 @@ precision highp float;
 in vec2 vUv;
 out vec4 outColor;
 uniform highp sampler2D uTex;
+uniform vec2 uUvMax;
 uniform float uGamma;
 uniform int uInvert;
 uniform float uOpacity;
 void main() {
-  vec3 c = texture(uTex, vUv).rgb;
+  vec3 c = texture(uTex, min(vUv, uUvMax)).rgb;
   if (uInvert == 1) c = 1.0 - c;
   if (abs(uGamma - 1.0) > 1e-4) c = pow(max(c, vec3(0.0)), vec3(uGamma));
   outColor = vec4(c, uOpacity);

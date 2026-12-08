@@ -622,7 +622,7 @@ pub fn threshold_overview_contours(
                 let signed = ring_signed_area(&corners);
                 // Only keep exterior loops (positive signed area in image coords y-down) above min_area
                 if signed > 0.0 && signed >= min_area {
-                    let smoothed = simplify_ring_rdp(&corners, ds * 0.75);
+                    let smoothed = simplify_ring_rdp(&corners, ds * 0.5);
                     if smoothed.len() >= 3 {
                         exteriors.push((smoothed, signed));
                     }
@@ -636,4 +636,89 @@ pub fn threshold_overview_contours(
     let rings: Vec<Ring> = exteriors.into_iter().map(|(r, _)| r).collect();
     let holes = vec![false; rings.len()];
     Ok((rings, holes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use qupath_rust_core::tiff::PIXEL_UINT8;
+
+    fn make_u8_overview(w: usize, h: usize, data: Vec<u8>) -> OverviewData {
+        OverviewData {
+            level: 0,
+            width: w as u32,
+            height: h as u32,
+            size_c: 1,
+            pixel_type_code: PIXEL_UINT8,
+            bytes_per_sample: 1,
+            is_rgb: false,
+            planes: data,
+            stats: Vec::new(),
+            stats_json: String::new(),
+        }
+    }
+
+    #[test]
+    fn threshold_overview_contours_preserves_staircase_and_excludes_holes() {
+        // 16x16 synthetic mask with TWO disjoint components:
+        // 1. 6x6 hollow square at x in [1..7), y in [1..7) with a 2x2 interior hole at [3..5), [3..5)
+        //    -> exterior area = 36 * ds^2; interior hole must be excluded (negative signed area).
+        // 2. 45-degree pixel staircase at x in [9..14), y in [9..14) where (x-9) + (y-9) <= 4
+        //    -> 15 filled pixels (area = 15 * ds^2). At RDP tolerance ds * 0.5, the inner 45°
+        //       staircase corners (0.707 * ds from the diagonal chord) MUST be preserved!
+        let w = 16usize;
+        let h = 16usize;
+        let ds = 4.0f64;
+        let mut mask = vec![0u8; w * h];
+        for y in 1..7 {
+            for x in 1..7 {
+                if !(3..5).contains(&x) || !(3..5).contains(&y) {
+                    mask[y * w + x] = 200;
+                }
+            }
+        }
+        for dy in 0..5 {
+            for dx in 0..(5 - dy) {
+                mask[(9 + dy) * w + (9 + dx)] = 200;
+            }
+        }
+
+        let ov = make_u8_overview(w, h, mask);
+        let (rings, holes) = threshold_overview_contours(&ov, 0, 100.0, 0.0, ds).unwrap();
+
+        assert_eq!(rings.len(), 2, "expected 2 exterior rings (hole excluded)");
+        assert_eq!(holes, vec![false, false]);
+
+        // Ring 0 (largest): 6x6 square scaled by ds=4 -> [4,4]..[28,28], 4 vertices, area = 36*16 = 576
+        assert_eq!(rings[0].len(), 4);
+        assert!((ring_signed_area(&rings[0]) - 36.0 * ds * ds).abs() < 1e-3);
+        let mut r0 = rings[0].clone();
+        r0.sort_by(|a, b| a[0].total_cmp(&b[0]).then(a[1].total_cmp(&b[1])));
+        assert_eq!(r0, vec![[4.0, 4.0], [4.0, 28.0], [28.0, 4.0], [28.0, 28.0]]);
+
+        // Ring 1 (staircase): 15 filled pixels (exact area = 15 * ds^2 = 240).
+        // With tol = ds * 0.5 (base parity), 45° staircase steps at distance 0.707*ds survive
+        // (10 vertices, exact area 240.0); only the final 2x1 step (dist 1/sqrt(5) = 0.447*ds)
+        // simplifies symmetrically, preserving exact area (at ds * 0.75 the entire diagonal
+        // would collapse to 3 vertices and lose 2.5 * ds^2 of area).
+        let expected_staircase: Vec<[f32; 2]> = vec![
+            [56.0, 36.0],
+            [56.0, 40.0],
+            [52.0, 40.0],
+            [52.0, 44.0],
+            [48.0, 44.0],
+            [48.0, 48.0],
+            [44.0, 48.0],
+            [40.0, 56.0],
+            [36.0, 56.0],
+            [36.0, 36.0],
+        ];
+        assert_eq!(rings[1], expected_staircase, "staircase vertices must match base ds * 0.5 output");
+        assert!(
+            (ring_signed_area(&rings[1]) - 15.0 * ds * ds).abs() < 1e-3,
+            "staircase area must stay exact (got {}, expected {})",
+            ring_signed_area(&rings[1]),
+            15.0 * ds * ds
+        );
+    }
 }

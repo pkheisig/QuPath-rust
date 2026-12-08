@@ -55,6 +55,8 @@ export function SlideViewer() {
   const settleTimer = useRef(0);
   const lastDsReport = useRef(0);
   const lastCursorReport = useRef(0);
+  const cursorTimer = useRef(0);
+  const pendingCursor = useRef<Point | null>(null);
   const camListeners = useRef(new Set<(c: Camera, v: Viewport) => void>());
   const fittedFor = useRef<string>('');
   const [glError, setGlError] = useState<string | null>(null);
@@ -172,38 +174,33 @@ export function SlideViewer() {
     directCam.current = null;
   }, []);
 
+  const resetIdle = useCallback(() => {
+    stopAnim();
+    window.clearTimeout(settleTimer.current);
+    settleTimer.current = 0;
+    glCanvas.current?.setInteraction('idle');
+    overlay.current?.setInteracting(false);
+  }, [stopAnim]);
+
   const fit = useCallback(() => {
     const i = getState().info;
     if (!i) return;
-    stopAnim();
-    window.clearTimeout(settleTimer.current);
-    glCanvas.current?.setInteraction('idle');
-    overlay.current?.setInteracting(false);
+    resetIdle();
     applyCamera(fitCamera(i.width, i.height, vp.current), { immediateAnn: true });
-  }, [applyCamera, stopAnim]);
+  }, [applyCamera, resetIdle]);
 
   const showBBox = useCallback(
     (b: BBox) => {
-      stopAnim();
-      window.clearTimeout(settleTimer.current);
-      glCanvas.current?.setInteraction('idle');
-      overlay.current?.setInteracting(false);
+      resetIdle();
       const w = Math.max(b[2] - b[0], 1);
       const h = Math.max(b[3] - b[1], 1);
       const ds = Math.max(w / (vp.current.width * 0.7), h / (vp.current.height * 0.7), 0.25);
       applyCamera({ cx: (b[0] + b[2]) / 2, cy: (b[1] + b[3]) / 2, ds }, { immediateAnn: true });
     },
-    [applyCamera, stopAnim],
+    [applyCamera, resetIdle],
   );
 
   useEffect(() => {
-    const resetIdle = () => {
-      stopAnim();
-      window.clearTimeout(settleTimer.current);
-      settleTimer.current = 0;
-      glCanvas.current?.setInteraction('idle');
-      overlay.current?.setInteracting(false);
-    };
     registerViewer({
       fit,
       oneToOne: () => {
@@ -221,7 +218,7 @@ export function SlideViewer() {
       },
     });
     return () => registerViewer(null);
-  }, [fit, showBBox, applyCamera, stopAnim]);
+  }, [fit, showBBox, applyCamera, resetIdle]);
 
   // ------------------------------------------------------------ lifecycle
 
@@ -274,6 +271,9 @@ export function SlideViewer() {
       stopAnim();
       window.clearTimeout(settleTimer.current);
       window.clearTimeout(annTimer.current);
+      window.clearTimeout(cursorTimer.current);
+      cursorTimer.current = 0;
+      pendingCursor.current = null;
       glCanvas.current?.destroy();
       overlay.current?.destroy();
       glCanvas.current = null;
@@ -487,7 +487,11 @@ export function SlideViewer() {
   const onPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (!getState().info) return;
     if (e.button !== 0 && e.button !== 1) return;
+    const wasInteracting = !!anim.current || !!panRaf.current || !!settleTimer.current;
     stopAnim();
+    window.clearTimeout(cursorTimer.current);
+    cursorTimer.current = 0;
+    pendingCursor.current = null;
     const [sx, sy] = local(e);
     const img = screenToImage(cam.current, vp.current, sx, sy);
     const s = getState();
@@ -519,8 +523,11 @@ export function SlideViewer() {
     e.currentTarget.setPointerCapture(e.pointerId);
     if (mode === 'pan') {
       window.clearTimeout(settleTimer.current);
+      settleTimer.current = 0;
       glCanvas.current?.setInteraction('pan');
       overlay.current?.setInteracting(true);
+    } else if (wasInteracting) {
+      endInteraction();
     }
     drag.current = { pointerId: e.pointerId, button: e.button, startX: sx, startY: sy, lastX: sx, lastY: sy, moved: false, mode, startImg: img };
   };
@@ -541,6 +548,20 @@ export function SlideViewer() {
       { interactive: true, sync: true },
     );
   }, [applyCamera]);
+
+  const reportCursor = useCallback((img: Point) => {
+    lastCursorReport.current = performance.now();
+    const s = getState();
+    const i = s.info;
+    if (i) {
+      setView({ cursor: img[0] >= 0 && img[1] >= 0 && img[0] <= i.width && img[1] <= i.height ? img : null });
+    }
+    if (activeTool(s) === 'move' || activeTool(s) === 'select') {
+      const tol = 5 * cam.current.ds;
+      const a = s.overlays.annotations ? annotationAt(s.annotations, new Set(s.hiddenAnnotations), img[0], img[1], tol) : null;
+      overlay.current?.setHover(a ? String(a.id) : null);
+    }
+  }, []);
 
   const onPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
     const [sx, sy] = local(e);
@@ -571,19 +592,22 @@ export function SlideViewer() {
     }
     if (anim.current) return;
     const img = screenToImage(cam.current, vp.current, sx, sy);
-    const s = getState();
     if (draft.current?.kind === 'polygon') setDraft({ ...draft.current, cursor: img });
-    const now = performance.now();
-    if (now - lastCursorReport.current >= 50) {
-      lastCursorReport.current = now;
-      const i = s.info;
-      if (i) {
-        setView({ cursor: img[0] >= 0 && img[1] >= 0 && img[0] <= i.width && img[1] <= i.height ? img : null });
-      }
-      if (activeTool(s) === 'move' || activeTool(s) === 'select') {
-        const tol = 5 * cam.current.ds;
-        const a = s.overlays.annotations ? annotationAt(s.annotations, new Set(s.hiddenAnnotations), img[0], img[1], tol) : null;
-        overlay.current?.setHover(a ? String(a.id) : null);
+    const elapsed = performance.now() - lastCursorReport.current;
+    if (elapsed >= 50) {
+      window.clearTimeout(cursorTimer.current);
+      cursorTimer.current = 0;
+      pendingCursor.current = null;
+      reportCursor(img);
+    } else {
+      pendingCursor.current = img;
+      if (!cursorTimer.current) {
+        cursorTimer.current = window.setTimeout(() => {
+          cursorTimer.current = 0;
+          const p = pendingCursor.current;
+          pendingCursor.current = null;
+          if (p && !anim.current && !drag.current) reportCursor(p);
+        }, Math.max(1, 50 - elapsed));
       }
     }
   };
@@ -649,6 +673,9 @@ export function SlideViewer() {
   };
 
   const onPointerLeave = () => {
+    window.clearTimeout(cursorTimer.current);
+    cursorTimer.current = 0;
+    pendingCursor.current = null;
     setView({ cursor: null });
     overlay.current?.setHover(null);
   };
@@ -792,7 +819,7 @@ export function SlideViewer() {
           viewport={vp.current}
           subscribeCamera={subscribeCamera}
           onCenter={(x, y) => {
-            stopAnim();
+            resetIdle();
             applyCamera({ ...cam.current, cx: x, cy: y });
           }}
         />

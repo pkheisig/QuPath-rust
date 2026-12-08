@@ -256,6 +256,9 @@ pub struct OpenedSlide {
     pub qprust_path: RwLock<Option<PathBuf>>,
     store_loaded: AtomicBool,
     store_load_lock: Mutex<()>,
+    /// Serializes `save_slide` and `classify_slide` so `object_class_overrides` can never
+    /// become misaligned with `store.objects()` across a store rebuild/swap.
+    store_mutate_lock: Mutex<()>,
     store_pins: AtomicU64,
     pub live: RwLock<LiveSlideState>,
     counts_cache: RwLock<Option<(u64, usize, Value, Vec<Value>)>>,
@@ -938,6 +941,7 @@ impl SlideManager {
                 qprust_path: RwLock::new(None),
                 store_loaded: AtomicBool::new(false),
                 store_load_lock: Mutex::new(()),
+                store_mutate_lock: Mutex::new(()),
                 store_pins: AtomicU64::new(0),
                 live: RwLock::new(LiveSlideState {
                     classes: Vec::new(),
@@ -988,6 +992,7 @@ impl SlideManager {
             qprust_path: RwLock::new(None),
             store_loaded: AtomicBool::new(false),
             store_load_lock: Mutex::new(()),
+            store_mutate_lock: Mutex::new(()),
             store_pins: AtomicU64::new(0),
             live: RwLock::new(LiveSlideState {
                 classes: Vec::new(),
@@ -1504,6 +1509,7 @@ impl SlideManager {
     ) -> Result<(usize, u64, Vec<Value>, Vec<String>), String> {
         let started = Instant::now();
         let _pin = slide.pin_store();
+        let _mutate = slide.store_mutate_lock.lock();
         let store_arc = slide
             .store
             .read()
@@ -1604,6 +1610,7 @@ impl SlideManager {
     /// via `qpdata_write.rs` and refresh the `.qprust` cache + mmap handle.
     pub fn save_slide(&self, slide: &OpenedSlide) -> Result<(String, String, usize), String> {
         let _pin = slide.pin_store();
+        let _mutate = slide.store_mutate_lock.lock();
         let qpdata_path = slide
             .entry
             .qpdata_path
@@ -1690,29 +1697,27 @@ impl SlideManager {
         let new_meta: StoreMetaParsed =
             serde_json::from_slice(&meta_bytes).unwrap_or_default();
 
-        // Swap live store & clear dirty flag ONLY if no newer edit landed mid-save.
+        // Atomically swap live store + metadata + overrides under canonical lock order
+        // (`store` -> `store_meta` -> `qprust_path` -> `live` -> `counts_cache`).
+        // `store_mutate_lock` guarantees no `classify_slide` overlapped this save, so `new_store`
+        // already bakes in every `object_class_overrides` entry and clearing them stays aligned
+        // with `new_store`. Clear `dirty` ONLY if no annotation edit landed mid-save.
         {
             let mut s_lock = slide.store.write();
-            *s_lock = Some(Arc::clone(&new_store));
-        }
-        {
             let mut m_lock = slide.store_meta.write();
-            *m_lock = new_meta;
-        }
-        {
             let mut p_lock = slide.qprust_path.write();
-            *p_lock = Some(refreshed_qprust.clone());
-        }
-        {
             let mut live = slide.live.write();
+            *s_lock = Some(Arc::clone(&new_store));
+            *m_lock = new_meta;
+            *p_lock = Some(refreshed_qprust.clone());
+            live.object_class_overrides.clear();
+            live.object_class_overrides.shrink_to_fit();
             if live.edit_gen == snap_gen {
-                live.object_class_overrides.clear();
-                live.object_class_overrides.shrink_to_fit();
                 live.dirty = false;
             }
             live.edit_gen = live.edit_gen.wrapping_add(1);
+            *slide.counts_cache.write() = None;
         }
-        *slide.counts_cache.write() = None;
 
         // Warm R*-tree on refreshed store in background
         let bg_store = Arc::clone(&new_store);
@@ -2359,6 +2364,11 @@ fn build_updated_qprust_payload(
         let old_verts = s.verts();
         let old_wkb = s.wkb();
         let old_meas = s.meas();
+        let overrides = if live.object_class_overrides.len() == s.objects().len() {
+            Some(live.object_class_overrides.as_slice())
+        } else {
+            None
+        };
 
         for (i, o) in s.objects().iter().enumerate() {
             if o.kind == KIND_ROOT || o.kind == KIND_ANNOTATION {
@@ -2366,10 +2376,8 @@ fn build_updated_qprust_payload(
             }
             let mut copy = *o;
             copy.parent_idx = 0;
-            copy.class_idx = live
-                .object_class_overrides
-                .get(i)
-                .copied()
+            copy.class_idx = overrides
+                .and_then(|ov| ov.get(i).copied())
                 .unwrap_or(o.class_idx);
 
             // Remap ROI vertices/WKB
