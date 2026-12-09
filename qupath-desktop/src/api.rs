@@ -448,6 +448,7 @@ fn handle_slide_route(
         ("GET", "export-csv") => handle_slide_export_csv(&slide, query),
         ("POST", "classify") => handle_slide_classify(state, &slide, body),
         ("POST", "threshold-tissue") => handle_slide_threshold_tissue(state, &slide, body),
+        ("POST", "detect-cells") => handle_slide_detect_cells(state, &slide, body),
         ("POST", "save") => handle_slide_save(state, &slide),
         ("POST", "display") => handle_slide_display(state, &slide, body),
         _ => ApiResponse::err_json(
@@ -2520,6 +2521,112 @@ fn handle_slide_threshold_tissue(
                 body,
                 shutdown_after_reply: false,
             }
+        }
+        Err(e) => ApiResponse::err_json("400 Bad Request", e),
+    }
+}
+
+fn handle_slide_detect_cells(state: &AppState, slide: &OpenedSlide, body: &[u8]) -> ApiResponse {
+    use crate::cell_detect_runner::CellDetectRequest;
+    use qupath_rust_core::cell_detect::MeasurementSchemaMode;
+
+    let val: Value = if body.is_empty() {
+        json!({})
+    } else {
+        match serde_json::from_slice(body) {
+            Ok(v) => v,
+            Err(_) => return ApiResponse::err_json("400 Bad Request", "Invalid JSON body"),
+        }
+    };
+    let mut req = CellDetectRequest::default();
+    if let Some(c) = val.get("channel").and_then(|v| v.as_u64()) {
+        req.channel = c as usize;
+    }
+    if let Some(v) = val.get("requested_pixel_size_um").and_then(|v| v.as_f64()) {
+        if v.is_finite() { req.requested_pixel_size_um = v; }
+    }
+    if let Some(v) = val.get("background_radius_um").and_then(|v| v.as_f64()) {
+        if v.is_finite() { req.background_radius_um = v; }
+    }
+    if let Some(v) = val.get("background_by_reconstruction").and_then(|v| v.as_bool()) {
+        req.background_by_reconstruction = v;
+    }
+    if let Some(v) = val.get("median_radius_um").and_then(|v| v.as_f64()) {
+        if v.is_finite() { req.median_radius_um = v; }
+    }
+    if let Some(v) = val.get("sigma_um").and_then(|v| v.as_f64()) {
+        if v.is_finite() { req.sigma_um = v; }
+    }
+    if let Some(v) = val.get("min_area_um2").and_then(|v| v.as_f64()) {
+        if v.is_finite() { req.min_area_um2 = v; }
+    }
+    if let Some(v) = val.get("max_area_um2").and_then(|v| v.as_f64()) {
+        if v.is_finite() { req.max_area_um2 = v; }
+    }
+    if let Some(v) = val.get("threshold").and_then(|v| v.as_f64()) {
+        if v.is_finite() { req.threshold = v; }
+    }
+    if let Some(v) = val.get("watershed_post_process").and_then(|v| v.as_bool()) {
+        req.watershed_post_process = v;
+    }
+    if let Some(v) = val.get("cell_expansion_um").and_then(|v| v.as_f64()) {
+        if v.is_finite() { req.cell_expansion_um = v; }
+    }
+    if let Some(v) = val.get("include_nuclei").and_then(|v| v.as_bool()) {
+        req.include_nuclei = v;
+    }
+    if let Some(v) = val.get("smooth_boundaries").and_then(|v| v.as_bool()) {
+        req.smooth_boundaries = v;
+    }
+    if let Some(v) = val.get("make_measurements").and_then(|v| v.as_bool()) {
+        req.make_measurements = v;
+    }
+    if let Some(s) = val.get("measurement_schema").and_then(|v| v.as_str()) {
+        req.schema_mode = if s.eq_ignore_ascii_case("extended") || s == "213" {
+            MeasurementSchemaMode::Extended
+        } else {
+            MeasurementSchemaMode::Classic
+        };
+    }
+    if let Some(arr) = val.get("annotation_ids").and_then(|v| v.as_array()) {
+        let ids: Vec<String> = arr
+            .iter()
+            .filter_map(|v| v.as_str().map(ToString::to_string))
+            .collect();
+        if !ids.is_empty() {
+            req.annotation_ids = Some(ids);
+        }
+    }
+    if let Some(arr) = val.get("region").and_then(|v| v.as_array()) {
+        if arr.len() == 4 {
+            let nums: Vec<f64> = arr.iter().filter_map(|v| v.as_f64()).collect();
+            if nums.len() == 4 && nums.iter().all(|n| n.is_finite()) {
+                req.region = Some([nums[0], nums[1], nums[2], nums[3]]);
+            }
+        }
+    }
+    if let Some(v) = val.get("replace_existing").and_then(|v| v.as_bool()) {
+        req.replace_existing = v;
+    }
+
+    match state.slides.detect_cells(slide, &req) {
+        Ok(outcome) => {
+            let store_opt = slide.store.read().clone();
+            let live = slide.live.read();
+            let (object_counts, class_counts) = slide.cached_counts(store_opt.as_ref(), &live);
+            ApiResponse::ok_json(&json!({
+                "ok": true,
+                "detected_count": outcome.detected_count,
+                "elapsed_ms": outcome.elapsed_ms,
+                "t_fetch_ms": outcome.t_fetch_ms,
+                "t_detect_ms": outcome.t_detect_ms,
+                "t_store_ms": outcome.t_store_ms,
+                "tiles_processed": outcome.tiles_processed,
+                "downsample": outcome.downsample,
+                "object_counts": object_counts,
+                "class_counts": class_counts,
+                "dirty": live.dirty,
+            }))
         }
         Err(e) => ApiResponse::err_json("400 Bad Request", e),
     }

@@ -20,6 +20,7 @@ export interface Windows {
   classify: boolean;
   measurements: 'cells' | 'annotations' | null;
   tissue: boolean;
+  cells: boolean;
 }
 
 export interface ChannelState {
@@ -92,6 +93,8 @@ export interface AppState {
   hiddenClasses: string[];
   classCounts: ClassCount[];
   classifyResult: ClassifyResult | null;
+  /** Monotonic revision incremented when detections/cells are replaced so overlays re-fetch. */
+  objectsRev: number;
 
   annotations: Annotation[];
   hiddenAnnotations: string[];
@@ -164,6 +167,7 @@ const initial: AppState = {
   hiddenClasses: [],
   classCounts: [],
   classifyResult: null,
+  objectsRev: 0,
   annotations: [],
   hiddenAnnotations: [],
   selectedAnnotation: null,
@@ -175,7 +179,7 @@ const initial: AppState = {
   leftOpen: true,
   leftTab: 'project',
   leftWidth: readNumber('qpr.leftWidth', 396),
-  windows: { bc: false, classify: false, measurements: null, tissue: false },
+  windows: { bc: false, classify: false, measurements: null, tissue: false, cells: false },
   dirty: false,
   saving: false,
   updateInfo: null,

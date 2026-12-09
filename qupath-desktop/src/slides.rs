@@ -260,10 +260,10 @@ pub struct OpenedSlide {
     store_load_lock: Mutex<()>,
     /// Serializes `save_slide` and `classify_slide` so `object_class_overrides` can never
     /// become misaligned with `store.objects()` across a store rebuild/swap.
-    store_mutate_lock: Mutex<()>,
+    pub(crate) store_mutate_lock: Mutex<()>,
     store_pins: AtomicU64,
     pub live: RwLock<LiveSlideState>,
-    counts_cache: RwLock<Option<(u64, usize, Value, Vec<Value>)>>,
+    pub(crate) counts_cache: RwLock<Option<(u64, usize, Value, Vec<Value>)>>,
     pub stats_applied: AtomicBool,
     last_used: AtomicU64,
 }
@@ -471,7 +471,7 @@ enum PrefetchJob {
 }
 
 pub struct SlideManager {
-    data_dir: PathBuf,
+    pub(crate) data_dir: PathBuf,
     project: RwLock<Option<LoadedProject>>,
     project_open_gen: AtomicU64,
     client_open_seq: Mutex<(Option<String>, u64)>,

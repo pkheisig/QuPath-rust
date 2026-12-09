@@ -87,7 +87,10 @@ export function MenuBar() {
       { label: 'Show detection measurements', disabled: !hasSlide, onClick: () => toggleWindow('measurements', 'cells') },
     ],
     Automate: [],
-    Analyze: [{ label: 'Tissue detection...', disabled: !hasSlide, onClick: () => toggleWindow('tissue') }],
+    Analyze: [
+      { label: 'Cell detection...', disabled: !hasSlide, onClick: () => toggleWindow('cells') },
+      { label: 'Tissue detection...', disabled: !hasSlide, onClick: () => toggleWindow('tissue') },
+    ],
     Classify: [{ label: 'Load object classifier', disabled: !hasSlide, onClick: () => toggleWindow('classify') }],
     Extensions: classic ? [{ label: 'Open in QuPath', disabled: !hasProject, onClick: () => void openClassic() }] : [],
     Window: [],

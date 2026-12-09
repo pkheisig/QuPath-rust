@@ -833,6 +833,32 @@ input[type='number'] {
   gap: 10px;
 }
 
+.fx-grid-form label.fx-check {
+  display: flex;
+  gap: 6px;
+}
+
+.fx-cell-form {
+  gap: 6px;
+}
+
+.fx-cell-form > .fx-button-row {
+  margin-top: 6px;
+}
+
+.fx-cell-form label:not(.fx-check) {
+  grid-template-columns: 168px 1fr;
+}
+
+.fx-grid-form label.is-disabled > span {
+  opacity: 0.4;
+}
+
+.fx-form-rule {
+  margin: 3px 0;
+  border: 0;
+}
+
 .fx-scrim {
   position: fixed;
   inset: 0;

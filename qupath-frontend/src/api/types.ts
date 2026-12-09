@@ -213,6 +213,41 @@ export interface ClassifyResult {
   missing_features: string[] | Record<string, number>;
 }
 
+export interface CellDetectParams {
+  channel: number;
+  requested_pixel_size_um: number;
+  background_radius_um: number;
+  background_by_reconstruction: boolean;
+  median_radius_um: number;
+  sigma_um: number;
+  min_area_um2: number;
+  max_area_um2: number;
+  threshold: number;
+  watershed_post_process: boolean;
+  cell_expansion_um: number;
+  include_nuclei: boolean;
+  smooth_boundaries: boolean;
+  make_measurements: boolean;
+  measurement_schema: 'classic' | 'extended';
+  annotation_ids?: string[];
+  region?: [number, number, number, number];
+  replace_existing?: boolean;
+}
+
+export interface CellDetectResult {
+  ok: boolean;
+  detected_count: number;
+  elapsed_ms: number;
+  t_fetch_ms: number;
+  t_detect_ms: number;
+  t_store_ms: number;
+  tiles_processed: number;
+  downsample: number;
+  object_counts?: { annotations: number; detections: number; cells: number; total: number };
+  class_counts?: ClassCount[];
+  dirty?: boolean;
+}
+
 export interface SaveResult {
   ok: boolean;
   saved_path: string;

@@ -75,6 +75,7 @@ export function SlideViewer() {
   const hiddenClasses = useStore((s) => s.hiddenClasses);
   const fillAlpha = useStore((s) => s.fillAlpha);
   const classifyResult = useStore((s) => s.classifyResult);
+  const objectsRev = useStore((s) => s.objectsRev);
   const annotations = useStore((s) => s.annotations);
   const hiddenAnnotations = useStore((s) => s.hiddenAnnotations);
   const selectedAnnotation = useStore((s) => s.selectedAnnotation);
@@ -406,8 +407,8 @@ export function SlideViewer() {
   }, [slideKey, viewportLoading, projectPath, z, t, overlays, fillAlpha, hiddenClasses]);
 
   useEffect(() => {
-    if (classifyResult) overlay.current?.refreshObjects();
-  }, [classifyResult]);
+    if (classifyResult || objectsRev > 0) overlay.current?.refreshObjects();
+  }, [classifyResult, objectsRev]);
 
   useEffect(() => {
     overlay.current?.setAnnotations(annotations, hiddenAnnotations, selectedAnnotation);

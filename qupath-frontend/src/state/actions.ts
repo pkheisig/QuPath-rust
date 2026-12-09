@@ -1,5 +1,5 @@
 import { ApiError, api, applyAnnotationChange } from '../api/client';
-import type { AnnotationAction, BBox, Project } from '../api/types';
+import type { AnnotationAction, BBox, CellDetectParams, CellDetectResult, Project } from '../api/types';
 import { type ChannelState, type OverlayToggles, type Tool, type ViewerOptions, type Windows, getState, getView, setState, toast } from './store';
 
 function errText(e: unknown): string {
@@ -412,6 +412,35 @@ export async function mutateAnnotations(body: AnnotationAction): Promise<boolean
   } catch (e) {
     reportError(e);
     return false;
+  }
+}
+
+export async function detectCells(params: CellDetectParams): Promise<CellDetectResult | null> {
+  const s = getState();
+  if (s.slideIndex < 0) return null;
+  const idx = s.slideIndex;
+  try {
+    const req: CellDetectParams = { ...params };
+    if (!req.annotation_ids && !req.region && s.selectedAnnotation) {
+      req.annotation_ids = [s.selectedAnnotation];
+    }
+    const res = await api.detectCells(idx, req);
+    if (getState().slideIndex === idx) {
+      setState((st) => ({
+        dirty: res.dirty ?? true,
+        objectsRev: st.objectsRev + 1,
+        classCounts: res.class_counts ?? st.classCounts,
+        info:
+          st.info && res.object_counts
+            ? { ...st.info, object_counts: res.object_counts, class_counts: res.class_counts ?? st.info.class_counts, dirty: res.dirty ?? true }
+            : st.info,
+      }));
+      toast(`Detected ${res.detected_count.toLocaleString()} cells (${res.elapsed_ms} ms)`);
+    }
+    return res;
+  } catch (e) {
+    reportError(e);
+    return null;
   }
 }
 

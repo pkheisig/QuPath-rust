@@ -3,6 +3,8 @@ import type {
   AnnotationsResponse,
   AnnotationChange,
   Annotation,
+  CellDetectParams,
+  CellDetectResult,
   CellsVector,
   ClassifierRef,
   VectorCell,
@@ -310,6 +312,11 @@ export const api = {
     })),
   thresholdTissue: (idx: number, body: { channel: number; threshold: number; min_area_px: number; class_name: string; ds?: number }) =>
     postJson<AnnotationChange>(`${slide(idx)}/threshold-tissue`, body).then(normChange),
+  detectCells: (idx: number, body: CellDetectParams) =>
+    postJson<CellDetectResult>(`${slide(idx)}/detect-cells`, body).then((r) => ({
+      ...r,
+      class_counts: (r.class_counts ?? []).map(withColor),
+    })),
   save: (idx: number) => postJson<SaveResult>(`${slide(idx)}/save`),
   display: (idx: number, channels: Pick<ChannelInfo, 'index' | 'color' | 'min' | 'max' | 'visible'>[]) =>
     postJson<{ ok: boolean }>(`${slide(idx)}/display`, {
