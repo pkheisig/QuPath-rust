@@ -371,6 +371,8 @@ pub struct QpRustStore {
     canonical_path: PathBuf,
     rtree: OnceLock<ShardedRTree>,
     global_bounds: OnceLock<[f32; 4]>,
+    has_f32_max: OnceLock<bool>,
+    dominant_schema_idx: OnceLock<i32>,
 }
 
 impl QpRustStore {
@@ -440,6 +442,8 @@ impl QpRustStore {
             canonical_path,
             rtree: OnceLock::new(),
             global_bounds: OnceLock::new(),
+            has_f32_max: OnceLock::new(),
+            dominant_schema_idx: OnceLock::new(),
         })
     }
 
@@ -683,6 +687,57 @@ impl QpRustStore {
         let off = self.header.meas_off as usize;
         let len = (self.header.n_meas_f32 as usize) * 4;
         bytemuck::try_cast_slice(&self.mmap[off..off + len]).unwrap_or(&[])
+    }
+
+    /// Cached once per opened store: whether any measurement equals the OpenCV `f32::MAX` missing
+    /// sentinel (`3.4028235e38`). Real QuPath slides never contain `f32::MAX` (missing values are
+    /// `f32::NAN`), allowing `PreparedForest` to skip `missing_subst`/`missing_child` checks safely.
+    pub fn has_f32_max(&self) -> bool {
+        *self.has_f32_max.get_or_init(|| {
+            let meas = self.meas();
+            if meas.len() >= (1 << 18) {
+                crate::init_rayon_once();
+                meas.par_chunks(1 << 18)
+                    .any(|c| c.iter().any(|&v| v == f32::MAX))
+            } else {
+                meas.iter().any(|&v| v == f32::MAX)
+            }
+        })
+    }
+
+    /// Cached once per opened store: the most frequent non-negative `meas_schema_idx` across all
+    /// objects (`-1` if no object has a measurement schema).
+    pub fn dominant_schema_idx(&self) -> i32 {
+        *self.dominant_schema_idx.get_or_init(|| {
+            let objs = self.objects();
+            let mut counts = [0u32; 64];
+            let mut extra: std::collections::HashMap<i32, u32> = std::collections::HashMap::new();
+            for o in objs {
+                let s = o.meas_schema_idx;
+                if s >= 0 {
+                    if (s as usize) < counts.len() {
+                        counts[s as usize] += 1;
+                    } else {
+                        *extra.entry(s).or_insert(0) += 1;
+                    }
+                }
+            }
+            let mut best_sid = -1i32;
+            let mut best_cnt = 0u32;
+            for (s, &c) in counts.iter().enumerate() {
+                if c > best_cnt {
+                    best_cnt = c;
+                    best_sid = s as i32;
+                }
+            }
+            for (s, c) in extra {
+                if c > best_cnt {
+                    best_cnt = c;
+                    best_sid = s;
+                }
+            }
+            best_sid
+        })
     }
 
     pub(crate) fn rtree(&self) -> &ShardedRTree {

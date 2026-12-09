@@ -679,6 +679,8 @@ pub fn run_classifier_on_store(
     }
 
     let meas = store.meas();
+    let dom_sid = store.dominant_schema_idx();
+    let rows_free_of_f32_max = !store.has_f32_max();
     let mut max_rtrees_classes = 0usize;
     let mut prepared: Vec<PreparedLeaf> = Vec::with_capacity(leaves.len());
     for leaf in &leaves {
@@ -754,8 +756,9 @@ pub fn run_classifier_on_store(
                             .unwrap_or(-1)
                     })
                     .collect();
-                let single_cmap = if n_schemas == 1 {
-                    Some(col_maps.as_slice())
+                let dom_cmap = if dom_sid >= 0 && (dom_sid as usize) < n_schemas && n_active > 0 {
+                    let su = dom_sid as usize;
+                    Some(&col_maps[su * n_active..(su + 1) * n_active])
                 } else {
                     None
                 };
@@ -770,7 +773,7 @@ pub fn run_classifier_on_store(
                     &forest.node_class_idx,
                     forest.node_missing_subst.as_deref(),
                     &forest.class_labels,
-                    single_cmap,
+                    dom_cmap,
                 )
                 .map_err(|rc| format!("Native RTrees classifier preparation failed (code {rc})"))?;
                 max_rtrees_classes = max_rtrees_classes.max(prep_forest.n_classes());
@@ -823,6 +826,7 @@ pub fn run_classifier_on_store(
             let mut leaf_in_idx: Vec<usize> = Vec::with_capacity(MICRO);
             let mut leaf_rows: Vec<&[f32]> = Vec::with_capacity(MICRO);
             let mut leaf_cmaps: Vec<&[i32]> = Vec::with_capacity(MICRO);
+            let mut leaf_sids: Vec<i32> = Vec::with_capacity(MICRO);
             let mut leaf_labels: Vec<i32> = Vec::with_capacity(MICRO);
 
             let mut cur_cls = [-1i32; MICRO];
@@ -944,6 +948,7 @@ pub fn run_classifier_on_store(
                             leaf_in_idx.clear();
                             leaf_rows.clear();
                             leaf_cmaps.clear();
+                            leaf_sids.clear();
                             for s in 0..n_act {
                                 let o = &obj_chunk[m_start + active_local[s]];
                                 let sid = batch_sids[s];
@@ -952,6 +957,7 @@ pub fn run_classifier_on_store(
                                 }
                                 leaf_in_idx.push(s);
                                 leaf_rows.push(batch_rows[s]);
+                                leaf_sids.push(sid);
                                 if *n_active == 0 {
                                     leaf_cmaps.push(&[][..]);
                                 } else {
@@ -963,9 +969,12 @@ pub fn run_classifier_on_store(
                                 continue;
                             }
                             leaf_labels.resize(leaf_in_idx.len(), -1);
-                            forest.eval_flat_batch(
+                            forest.eval_flat_batch_dominant(
                                 &leaf_rows,
                                 &leaf_cmaps,
+                                &leaf_sids,
+                                dom_sid,
+                                rows_free_of_f32_max,
                                 &mut leaf_labels,
                                 &mut votes_buf,
                             );

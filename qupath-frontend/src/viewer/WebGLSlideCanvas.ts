@@ -980,11 +980,11 @@ export class WebGLSlideCanvas {
       outW = Math.max(1, Math.round(outW * sc));
       outH = Math.max(1, Math.round(outH * sc));
     }
-    const maxPix = Math.floor((10 * 1024 * 1024) / Math.max(1, this.display.channels.length * 2));
+    const maxPix = Math.floor((10 * 1024 * 1024 - 16) / Math.max(1, this.display.channels.length * 2));
     if (outW * outH > maxPix && maxPix > 0) {
       const sc = Math.sqrt(maxPix / (outW * outH));
-      outW = Math.max(1, Math.round(outW * sc));
-      outH = Math.max(1, Math.round(outH * sc));
+      outW = Math.max(1, Math.floor(outW * sc));
+      outH = Math.max(1, Math.floor(outH * sc));
     }
 
     const sig = `${target.level}:${x0},${y0},${lw},${lh}:${outW}x${outH}`;
