@@ -606,14 +606,91 @@ impl SlideManager {
         let tile_map: HashMap<(u32, u32), RawTileArcs> = fetched_list?.into_iter().collect();
         let t_fetch_ms = fetch_started.elapsed().as_millis() as u64;
 
-        // 6. Run pure-Rust Watershed Cell Detection in parallel across all jobs, decoding ONLY the
-        //    single detection channel across the padded tile and sampling measurement channels
-        //    directly from zero-copy `RawTileArcs` ONLY at foreground cell pixels!
+        // 6. Subdivide large (`> 300 px`) tiles into L2-cache-resident `<= 256×256` core sub-jobs
+        //    (`~306×306` padded = `374 KB` per f32 plane -> `src + dst = 748 KB` fits inside a 1 MB
+        //    private L2 cache per core AND eliminates 16-on-10 wave imbalance / preemption stragglers!).
         let detect_started = Instant::now();
         let tiles_processed = jobs.len();
         let n_meas_ch = if req.make_measurements { size_c } else { 0 };
+        const MAX_SUB_DIM: usize = 256;
+        let mut sub_jobs: Vec<TileJob> = Vec::with_capacity(jobs.len() * 4);
+        for job in jobs {
+            let cw = job.core_x1 - job.core_x0;
+            let ch = job.core_y1 - job.core_y0;
+            if cw <= 300 && ch <= 300 {
+                sub_jobs.push(job);
+                continue;
+            }
+            let nx = cw.div_ceil(MAX_SUB_DIM);
+            let ny = ch.div_ceil(MAX_SUB_DIM);
+            let step_x = cw.div_ceil(nx);
+            let step_y = ch.div_ceil(ny);
+            let old_pw = job.px1 - job.px0;
+            for sy in 0..ny {
+                let cy0 = job.core_y0 + sy * step_y;
+                let cy1 = (cy0 + step_y).min(job.core_y1);
+                if cy0 >= cy1 {
+                    continue;
+                }
+                let py0 = cy0.saturating_sub(halo);
+                let py1 = (cy1 + halo).min(lh);
+                for sx in 0..nx {
+                    let cx0 = job.core_x0 + sx * step_x;
+                    let cx1 = (cx0 + step_x).min(job.core_x1);
+                    if cx0 >= cx1 {
+                        continue;
+                    }
+                    let px0 = cx0.saturating_sub(halo);
+                    let px1 = (cx1 + halo).min(lw);
+                    let sub_mask = match &job.roi_mask {
+                        None => None,
+                        Some(m) => {
+                            let spw = px1 - px0;
+                            let sph = py1 - py0;
+                            let ox = px0 - job.px0;
+                            let oy = py0 - job.py0;
+                            // Skip sub-quadrants whose core has zero active ROI pixels
+                            let core_lx0 = cx0 - job.px0;
+                            let core_lx1 = cx1 - job.px0;
+                            let core_ly0 = cy0 - job.py0;
+                            let core_ly1 = cy1 - job.py0;
+                            let mut any = false;
+                            for r in core_ly0..core_ly1 {
+                                if m[r * old_pw + core_lx0..r * old_pw + core_lx1]
+                                    .iter()
+                                    .any(|&v| v != 0)
+                                {
+                                    any = true;
+                                    break;
+                                }
+                            }
+                            if !any {
+                                continue;
+                            }
+                            let mut sm = vec![0u8; spw * sph];
+                            for r in 0..sph {
+                                sm[r * spw..(r + 1) * spw]
+                                    .copy_from_slice(&m[(oy + r) * old_pw + ox..(oy + r) * old_pw + ox + spw]);
+                            }
+                            Some(sm)
+                        }
+                    };
+                    sub_jobs.push(TileJob {
+                        core_x0: cx0,
+                        core_y0: cy0,
+                        core_x1: cx1,
+                        core_y1: cy1,
+                        px0,
+                        py0,
+                        px1,
+                        py1,
+                        roi_mask: sub_mask,
+                    });
+                }
+            }
+        }
 
-        let per_tile_cells: Vec<Vec<DetectedCell>> = jobs
+        let per_tile_cells: Vec<Vec<DetectedCell>> = sub_jobs
             .par_iter()
             .map(|job| {
                 let pw = job.px1 - job.px0;
