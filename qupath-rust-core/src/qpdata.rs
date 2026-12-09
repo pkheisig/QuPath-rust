@@ -371,6 +371,8 @@ pub struct QpRustStore {
     canonical_path: PathBuf,
     rtree: OnceLock<ShardedRTree>,
     global_bounds: OnceLock<[f32; 4]>,
+    has_f32_max: OnceLock<bool>,
+    dominant_schema_idx: OnceLock<i32>,
 }
 
 impl QpRustStore {
@@ -440,6 +442,8 @@ impl QpRustStore {
             canonical_path,
             rtree: OnceLock::new(),
             global_bounds: OnceLock::new(),
+            has_f32_max: OnceLock::new(),
+            dominant_schema_idx: OnceLock::new(),
         })
     }
 
@@ -685,6 +689,57 @@ impl QpRustStore {
         bytemuck::try_cast_slice(&self.mmap[off..off + len]).unwrap_or(&[])
     }
 
+    /// Cached once per opened store: whether any measurement equals the OpenCV `f32::MAX` missing
+    /// sentinel (`3.4028235e38`). Real QuPath slides never contain `f32::MAX` (missing values are
+    /// `f32::NAN`), allowing `PreparedForest` to skip `missing_subst`/`missing_child` checks safely.
+    pub fn has_f32_max(&self) -> bool {
+        *self.has_f32_max.get_or_init(|| {
+            let meas = self.meas();
+            if meas.len() >= (1 << 18) {
+                crate::init_rayon_once();
+                meas.par_chunks(1 << 18)
+                    .any(|c| c.iter().any(|&v| v == f32::MAX))
+            } else {
+                meas.iter().any(|&v| v == f32::MAX)
+            }
+        })
+    }
+
+    /// Cached once per opened store: the most frequent non-negative `meas_schema_idx` across all
+    /// objects (`-1` if no object has a measurement schema).
+    pub fn dominant_schema_idx(&self) -> i32 {
+        *self.dominant_schema_idx.get_or_init(|| {
+            let objs = self.objects();
+            let mut counts = [0u32; 64];
+            let mut extra: std::collections::HashMap<i32, u32> = std::collections::HashMap::new();
+            for o in objs {
+                let s = o.meas_schema_idx;
+                if s >= 0 {
+                    if (s as usize) < counts.len() {
+                        counts[s as usize] += 1;
+                    } else {
+                        *extra.entry(s).or_insert(0) += 1;
+                    }
+                }
+            }
+            let mut best_sid = -1i32;
+            let mut best_cnt = 0u32;
+            for (s, &c) in counts.iter().enumerate() {
+                if c > best_cnt {
+                    best_cnt = c;
+                    best_sid = s as i32;
+                }
+            }
+            for (s, c) in extra {
+                if c > best_cnt {
+                    best_cnt = c;
+                    best_sid = s;
+                }
+            }
+            best_sid
+        })
+    }
+
     pub(crate) fn rtree(&self) -> &ShardedRTree {
         self.rtree.get_or_init(|| ShardedRTree::build(self.objects()))
     }
@@ -817,6 +872,45 @@ pub fn write_store_file_rust(
     }
 }
 
+/// Zero-copy append variant of `write_store_file_rust` for `save_slide`: streams existing
+/// memory-mapped `(base_verts, base_wkb, base_meas)` followed by newly added annotation
+/// `(extra_verts, extra_wkb)` directly into a 4 MiB `BufWriter`, eliminating 400+ MiB of
+/// intermediate RAM allocation and 1M+ per-object slice copies on large slides.
+#[allow(clippy::too_many_arguments)]
+pub fn write_store_file_appended_rust(
+    dst_path: &Path,
+    src_size: u64,
+    src_mtime_ms: u64,
+    meta_bytes: &[u8],
+    objects: &[CompactObject],
+    base_verts: &[f32],
+    extra_verts: &[f32],
+    base_wkb: &[u8],
+    extra_wkb: &[u8],
+    base_meas: &[f32],
+) -> Result<(), String> {
+    let dst_str = dst_path
+        .to_str()
+        .ok_or_else(|| "non-UTF-8 .qprust path".to_string())?;
+    let rc = write_store_file_appended(
+        dst_str,
+        src_size,
+        src_mtime_ms,
+        meta_bytes,
+        objects,
+        base_verts,
+        extra_verts,
+        base_wkb,
+        extra_wkb,
+        base_meas,
+    );
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(format!("write_store_file_appended failed with code {rc}"))
+    }
+}
+
 /// Patch only the 16-byte `(src_size, src_mtime_ms)` header fields of an existing `.qprust` file
 /// in place so `save_slide` never has to write a multi-hundred-MB `.qprust` file twice.
 pub fn patch_store_source_meta(
@@ -862,16 +956,48 @@ pub(crate) fn write_store_file(
     wkb: &[u8],
     meas: &[f32],
 ) -> i32 {
+    write_store_file_appended(
+        dst_path_str,
+        src_size,
+        src_mtime_ms,
+        meta_bytes,
+        objects,
+        verts,
+        &[],
+        wkb,
+        &[],
+        meas,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_store_file_appended(
+    dst_path_str: &str,
+    src_size: u64,
+    src_mtime_ms: u64,
+    meta_bytes: &[u8],
+    objects: &[CompactObject],
+    base_verts: &[f32],
+    extra_verts: &[f32],
+    base_wkb: &[u8],
+    extra_wkb: &[u8],
+    base_meas: &[f32],
+) -> i32 {
     let obj_bytes = bytemuck::cast_slice::<CompactObject, u8>(objects);
-    let vert_bytes = bytemuck::cast_slice::<f32, u8>(verts);
-    let meas_bytes = bytemuck::cast_slice::<f32, u8>(meas);
+    let base_vert_bytes = bytemuck::cast_slice::<f32, u8>(base_verts);
+    let extra_vert_bytes = bytemuck::cast_slice::<f32, u8>(extra_verts);
+    let meas_bytes = bytemuck::cast_slice::<f32, u8>(base_meas);
+
+    let total_verts_f32 = base_verts.len() + extra_verts.len();
+    let total_vert_bytes = base_vert_bytes.len() + extra_vert_bytes.len();
+    let total_wkb_bytes = base_wkb.len() + extra_wkb.len();
 
     let hdr_size = align8(std::mem::size_of::<FileHeader>());
     let meta_off = hdr_size;
     let objects_off = align8(meta_off + meta_bytes.len());
     let verts_off = align8(objects_off + obj_bytes.len());
-    let wkb_off = align8(verts_off + vert_bytes.len());
-    let meas_off = align8(wkb_off + wkb.len());
+    let wkb_off = align8(verts_off + total_vert_bytes);
+    let meas_off = align8(wkb_off + total_wkb_bytes);
 
     let header = FileHeader {
         magic: MAGIC,
@@ -880,9 +1006,9 @@ pub(crate) fn write_store_file(
         src_size,
         src_mtime_ms,
         n_objects: objects.len() as u64,
-        n_verts_f32: verts.len() as u64,
-        n_wkb_bytes: wkb.len() as u64,
-        n_meas_f32: meas.len() as u64,
+        n_verts_f32: total_verts_f32 as u64,
+        n_wkb_bytes: total_wkb_bytes as u64,
+        n_meas_f32: base_meas.len() as u64,
         meta_json_off: meta_off as u64,
         meta_json_len: meta_bytes.len() as u64,
         objects_off: objects_off as u64,
@@ -926,14 +1052,26 @@ pub(crate) fn write_store_file(
             f.write_all(&zeros[..verts_off - pos])?;
             pos = verts_off;
         }
-        f.write_all(vert_bytes)?;
-        pos += vert_bytes.len();
+        if !base_vert_bytes.is_empty() {
+            f.write_all(base_vert_bytes)?;
+            pos += base_vert_bytes.len();
+        }
+        if !extra_vert_bytes.is_empty() {
+            f.write_all(extra_vert_bytes)?;
+            pos += extra_vert_bytes.len();
+        }
         if wkb_off > pos {
             f.write_all(&zeros[..wkb_off - pos])?;
             pos = wkb_off;
         }
-        f.write_all(wkb)?;
-        pos += wkb.len();
+        if !base_wkb.is_empty() {
+            f.write_all(base_wkb)?;
+            pos += base_wkb.len();
+        }
+        if !extra_wkb.is_empty() {
+            f.write_all(extra_wkb)?;
+            pos += extra_wkb.len();
+        }
         if meas_off > pos {
             f.write_all(&zeros[..meas_off - pos])?;
         }

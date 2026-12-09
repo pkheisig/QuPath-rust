@@ -16,14 +16,14 @@
 
 use crate::api::{
     parse_channels_param, query_f32, query_i32, query_param, query_u32, query_usize,
-    WIRE_FLOAT32, WIRE_RGB8_INTERLEAVED, WIRE_UINT16, WIRE_UINT8,
+    WIRE_FLOAT16, WIRE_FLOAT32, WIRE_RGB8_INTERLEAVED, WIRE_UINT16, WIRE_UINT8,
 };
 use crate::slides::{extract_nucleus_ring, extract_object_rings, OpenedSlide};
 use crate::AppState;
 use qupath_rust_core::qpdata::{KIND_CELL, KIND_DETECTION, KIND_TILE, ROI_NONE, ROI_POLYGON};
 use qupath_rust_core::tiff::{
-    argb_to_rgba_in_place, PIXEL_FLOAT32, PIXEL_FLOAT64, PIXEL_INT16, PIXEL_INT32, PIXEL_INT8,
-    PIXEL_UINT16, PIXEL_UINT32, PIXEL_UINT8,
+    argb_to_rgba_in_place, f32_to_f16_bits, PIXEL_FLOAT16, PIXEL_FLOAT32, PIXEL_FLOAT64,
+    PIXEL_INT16, PIXEL_INT32, PIXEL_INT8, PIXEL_UINT16, PIXEL_UINT32, PIXEL_UINT8,
 };
 use std::io::Write;
 use std::net::TcpStream;
@@ -43,8 +43,8 @@ pub fn match_route(path: &str) -> Option<(usize, &str)> {
     let rest = path.strip_prefix("/api/slide/")?;
     let (idx, endpoint) = rest.split_once('/')?;
     match endpoint {
-        "tiles-raw-batch" | "tiles-rgb-batch" | "viewport-rgba" | "cells-vector-bin"
-        | "export-csv" => Some((idx.parse().ok()?, endpoint)),
+        "tiles-raw-batch" | "tiles-rgb-batch" | "viewport-rgba" | "viewport-raw"
+        | "cells-vector-bin" | "export-csv" => Some((idx.parse().ok()?, endpoint)),
         _ => None,
     }
 }
@@ -59,6 +59,7 @@ pub fn handle(
 ) -> std::io::Result<()> {
     match endpoint {
         "viewport-rgba" => viewport_rgba(out, state, idx, query, keep_alive),
+        "viewport-raw" => viewport_raw(out, state, idx, query, keep_alive),
         "tiles-rgb-batch" => stream_rgb_tile_batch(out, state, idx, query, keep_alive),
         "tiles-raw-batch" => stream_tile_batch(out, state, idx, query, keep_alive),
         "export-csv" => stream_export_csv(out, state, idx, query, keep_alive),
@@ -591,6 +592,309 @@ fn viewport_rgba(
     Ok(())
 }
 
+/// Extract a 1-shot multi-channel raw viewport directly from `TILE_RAM` / `OVERVIEW_RAM` into
+/// planar `WIRE_FLOAT16` (or `WIRE_UINT8`/`WIRE_UINT16`/`WIRE_RGB8_INTERLEAVED`, with automatic
+/// `WIRE_FLOAT32` fallback if any float value exceeds `65000.0`). Used by the frontend WebGL2
+/// shader when Brightness/Contrast is open so EVERY B&C slider drag, channel visibility toggle,
+/// Auto, Reset, Grayscale, Gamma, and Invert at 1:1 zoom runs at 0 ms / 0 network on the GPU.
+fn viewport_raw(
+    out: &mut TcpStream,
+    state: &AppState,
+    idx: usize,
+    query: &str,
+    keep_alive: bool,
+) -> std::io::Result<()> {
+    use rayon::prelude::*;
+
+    let slide = match state.slides.get_or_open_slide(idx) {
+        Ok(s) => s,
+        Err(e) => return write_error(out, "404 Not Found", &e, keep_alive),
+    };
+    let meta = slide.meta();
+    let level = query_usize(query, "level", 0);
+    let Some(lvl) = meta.levels.get(level) else {
+        return write_error(out, "400 Bad Request", "Invalid pyramid level", keep_alive);
+    };
+    let z = query_u32(query, "z", 0);
+    let t = query_u32(query, "t", 0);
+    if z >= meta.size_z || t >= meta.size_t {
+        return write_error(out, "400 Bad Request", "z/t out of range", keep_alive);
+    }
+    let mut channels = match parse_channels_param(query, meta.size_c) {
+        Ok(v) => v,
+        Err(e) => return write_error(out, "400 Bad Request", &e, keep_alive),
+    };
+    if channels.is_empty() {
+        channels = (0..meta.size_c.min(16)).collect();
+    }
+    if channels.len() > 16 {
+        channels.truncate(16);
+    }
+    let x = query_u32(query, "x", 0).min(lvl.width.saturating_sub(1));
+    let y = query_u32(query, "y", 0).min(lvl.height.saturating_sub(1));
+    let w = query_u32(query, "w", lvl.width).max(1).min(lvl.width.saturating_sub(x).max(1));
+    let h = query_u32(query, "h", lvl.height).max(1).min(lvl.height.saturating_sub(y).max(1));
+    let out_w = query_u32(query, "out_w", w).clamp(1, 1600);
+    let out_h = query_u32(query, "out_h", h).clamp(1, 1600);
+
+    let tw = meta.tile_width.max(1);
+    let th = meta.tile_height.max(1);
+    let tx0 = x / tw;
+    let ty0 = y / th;
+    let tx1 = (x + w - 1) / tw;
+    let ty1 = (y + h - 1) / th;
+    let grid_w = (tx1 - tx0 + 1) as usize;
+    let grid_h = (ty1 - ty0 + 1) as usize;
+    if grid_w.saturating_mul(grid_h) > 64 {
+        return write_error(
+            out,
+            "400 Bad Request",
+            "viewport-raw region spans too many tiles (>64)",
+            keep_alive,
+        );
+    }
+
+    qupath_rust_core::init_rayon_once();
+    let coords: Vec<(u32, u32)> = (ty0..=ty1)
+        .flat_map(|ty| (tx0..=tx1).map(move |tx| (tx, ty)))
+        .collect();
+    let tiles_res: Result<Vec<_>, String> = coords
+        .into_par_iter()
+        .map(|(tx, ty)| {
+            state
+                .slides
+                .read_tile_arcs_foreground(&slide, level, tx, ty, z, t, &channels)
+        })
+        .collect();
+    let tiles = match tiles_res {
+        Ok(v) => v,
+        Err(e) => return write_error(out, "500 Internal Server Error", &e, keep_alive),
+    };
+    let Some(first) = tiles.first() else {
+        return write_error(out, "500 Internal Server Error", "no tiles returned", keep_alive);
+    };
+    let ptype = first.pixel_type_code;
+    let is_rgb = first.is_rgb;
+    let n_ch = channels.len();
+    let ow = out_w as usize;
+    let oh = out_h as usize;
+    let n_pix = ow * oh;
+
+    // Precompute source (tile_col, local_x) and (tile_row, local_y) with center sampling
+    let x_map: Vec<(usize, usize)> = (0..ow)
+        .map(|ox| {
+            let sx = x + (((ox as f64 + 0.5) * (w as f64) / (ow as f64)) as u32).min(w - 1);
+            let tcol = (sx / tw - tx0) as usize;
+            let lx = (sx % tw) as usize;
+            (tcol, lx)
+        })
+        .collect();
+    let y_map: Vec<(usize, usize)> = (0..oh)
+        .map(|oy| {
+            let sy = y + (((oy as f64 + 0.5) * (h as f64) / (oh as f64)) as u32).min(h - 1);
+            let trow = (sy / th - ty0) as usize;
+            let ly = (sy % th) as usize;
+            (trow, ly)
+        })
+        .collect();
+
+    let mut body: Vec<u8>;
+    if is_rgb && ptype == PIXEL_UINT8 && n_ch >= 3 {
+        body = vec![0u8; 16 + n_pix * 3];
+        body[0..4].copy_from_slice(&out_w.to_le_bytes());
+        body[4..8].copy_from_slice(&out_h.to_le_bytes());
+        body[8..12].copy_from_slice(&3u32.to_le_bytes());
+        body[12..16].copy_from_slice(&WIRE_RGB8_INTERLEAVED.to_le_bytes());
+        body[16..]
+            .par_chunks_mut(ow * 3)
+            .enumerate()
+            .for_each(|(oy, dst_row)| {
+                let (trow, ly) = y_map[oy];
+                for (ox, &(tcol, lx)) in x_map.iter().enumerate() {
+                    let tile = &tiles[trow * grid_w + tcol];
+                    let tw_act = tile.width as usize;
+                    let idx_px = ly.min(tile.height.saturating_sub(1) as usize) * tw_act
+                        + lx.min(tw_act.saturating_sub(1));
+                    let d = ox * 3;
+                    dst_row[d] = *tile.planes[0].get(idx_px).unwrap_or(&0);
+                    dst_row[d + 1] = *tile.planes[1].get(idx_px).unwrap_or(&0);
+                    dst_row[d + 2] = *tile.planes[2].get(idx_px).unwrap_or(&0);
+                }
+            });
+    } else if ptype == PIXEL_UINT8 {
+        body = vec![0u8; 16 + n_pix * n_ch];
+        body[0..4].copy_from_slice(&out_w.to_le_bytes());
+        body[4..8].copy_from_slice(&out_h.to_le_bytes());
+        body[8..12].copy_from_slice(&(n_ch as u32).to_le_bytes());
+        body[12..16].copy_from_slice(&WIRE_UINT8.to_le_bytes());
+        body[16..]
+            .par_chunks_mut(n_pix)
+            .enumerate()
+            .for_each(|(ci, dst_plane)| {
+                for (oy, &(trow, ly)) in y_map.iter().enumerate() {
+                    let dst_row = &mut dst_plane[oy * ow..(oy + 1) * ow];
+                    for (ox, &(tcol, lx)) in x_map.iter().enumerate() {
+                        let tile = &tiles[trow * grid_w + tcol];
+                        let tw_act = tile.width as usize;
+                        let idx_px = ly.min(tile.height.saturating_sub(1) as usize) * tw_act
+                            + lx.min(tw_act.saturating_sub(1));
+                        dst_row[ox] = *tile.planes[ci].get(idx_px).unwrap_or(&0);
+                    }
+                }
+            });
+    } else if ptype == PIXEL_UINT16 || ptype == PIXEL_FLOAT16 {
+        let wire_pt = if ptype == PIXEL_UINT16 {
+            WIRE_UINT16
+        } else {
+            WIRE_FLOAT16
+        };
+        body = vec![0u8; 16 + n_pix * n_ch * 2];
+        body[0..4].copy_from_slice(&out_w.to_le_bytes());
+        body[4..8].copy_from_slice(&out_h.to_le_bytes());
+        body[8..12].copy_from_slice(&(n_ch as u32).to_le_bytes());
+        body[12..16].copy_from_slice(&wire_pt.to_le_bytes());
+        body[16..]
+            .par_chunks_mut(n_pix * 2)
+            .enumerate()
+            .for_each(|(ci, dst_plane)| {
+                for (oy, &(trow, ly)) in y_map.iter().enumerate() {
+                    let dst_row = &mut dst_plane[oy * ow * 2..(oy + 1) * ow * 2];
+                    for (ox, &(tcol, lx)) in x_map.iter().enumerate() {
+                        let tile = &tiles[trow * grid_w + tcol];
+                        let tw_act = tile.width as usize;
+                        let off = (ly.min(tile.height.saturating_sub(1) as usize) * tw_act
+                            + lx.min(tw_act.saturating_sub(1)))
+                            * 2;
+                        let src = &tile.planes[ci];
+                        if off + 2 <= src.len() {
+                            dst_row[ox * 2] = src[off];
+                            dst_row[ox * 2 + 1] = src[off + 1];
+                        }
+                    }
+                }
+            });
+    } else {
+        // Float32 or other numeric types -> pack compact F16 (2 B/px/ch, native WebGL2 R16F linear)
+        // with automatic fallback to lossless F32 if any finite sample exceeds F16 range (>65000).
+        #[inline(always)]
+        fn sample_as_f32(src: &[u8], idx_px: usize, ptype: u32) -> f32 {
+            match ptype {
+                PIXEL_FLOAT32 => {
+                    let off = idx_px * 4;
+                    if off + 4 <= src.len() {
+                        f32::from_ne_bytes([src[off], src[off + 1], src[off + 2], src[off + 3]])
+                    } else {
+                        0.0
+                    }
+                }
+                PIXEL_INT16 => {
+                    let off = idx_px * 2;
+                    if off + 2 <= src.len() {
+                        i16::from_ne_bytes([src[off], src[off + 1]]) as f32
+                    } else {
+                        0.0
+                    }
+                }
+                PIXEL_INT8 => src.get(idx_px).map(|&b| (b as i8) as f32).unwrap_or(0.0),
+                PIXEL_UINT32 => {
+                    let off = idx_px * 4;
+                    if off + 4 <= src.len() {
+                        u32::from_ne_bytes([src[off], src[off + 1], src[off + 2], src[off + 3]]) as f32
+                    } else {
+                        0.0
+                    }
+                }
+                PIXEL_INT32 => {
+                    let off = idx_px * 4;
+                    if off + 4 <= src.len() {
+                        i32::from_ne_bytes([src[off], src[off + 1], src[off + 2], src[off + 3]]) as f32
+                    } else {
+                        0.0
+                    }
+                }
+                PIXEL_FLOAT64 => {
+                    let off = idx_px * 8;
+                    if off + 8 <= src.len() {
+                        f64::from_ne_bytes([
+                            src[off],
+                            src[off + 1],
+                            src[off + 2],
+                            src[off + 3],
+                            src[off + 4],
+                            src[off + 5],
+                            src[off + 6],
+                            src[off + 7],
+                        ]) as f32
+                    } else {
+                        0.0
+                    }
+                }
+                _ => 0.0,
+            }
+        }
+
+        let overflow = AtomicBool::new(false);
+        body = vec![0u8; 16 + n_pix * n_ch * 2];
+        body[0..4].copy_from_slice(&out_w.to_le_bytes());
+        body[4..8].copy_from_slice(&out_h.to_le_bytes());
+        body[8..12].copy_from_slice(&(n_ch as u32).to_le_bytes());
+        body[12..16].copy_from_slice(&WIRE_FLOAT16.to_le_bytes());
+        body[16..]
+            .par_chunks_mut(n_pix * 2)
+            .enumerate()
+            .for_each(|(ci, dst_plane)| {
+                let mut local_ov = false;
+                for (oy, &(trow, ly)) in y_map.iter().enumerate() {
+                    let dst_row = &mut dst_plane[oy * ow * 2..(oy + 1) * ow * 2];
+                    for (ox, &(tcol, lx)) in x_map.iter().enumerate() {
+                        let tile = &tiles[trow * grid_w + tcol];
+                        let tw_act = tile.width as usize;
+                        let idx_px = ly.min(tile.height.saturating_sub(1) as usize) * tw_act
+                            + lx.min(tw_act.saturating_sub(1));
+                        let v = sample_as_f32(&tile.planes[ci], idx_px, ptype);
+                        if v.is_finite() && v.abs() > 65_000.0 {
+                            local_ov = true;
+                        }
+                        let bits = f32_to_f16_bits(v).to_le_bytes();
+                        dst_row[ox * 2] = bits[0];
+                        dst_row[ox * 2 + 1] = bits[1];
+                    }
+                }
+                if local_ov {
+                    overflow.store(true, Ordering::Relaxed);
+                }
+            });
+
+        if overflow.load(Ordering::Relaxed) {
+            body = vec![0u8; 16 + n_pix * n_ch * 4];
+            body[0..4].copy_from_slice(&out_w.to_le_bytes());
+            body[4..8].copy_from_slice(&out_h.to_le_bytes());
+            body[8..12].copy_from_slice(&(n_ch as u32).to_le_bytes());
+            body[12..16].copy_from_slice(&WIRE_FLOAT32.to_le_bytes());
+            body[16..]
+                .par_chunks_mut(n_pix * 4)
+                .enumerate()
+                .for_each(|(ci, dst_plane)| {
+                    for (oy, &(trow, ly)) in y_map.iter().enumerate() {
+                        let dst_row = &mut dst_plane[oy * ow * 4..(oy + 1) * ow * 4];
+                        for (ox, &(tcol, lx)) in x_map.iter().enumerate() {
+                            let tile = &tiles[trow * grid_w + tcol];
+                            let tw_act = tile.width as usize;
+                            let idx_px = ly.min(tile.height.saturating_sub(1) as usize) * tw_act
+                                + lx.min(tw_act.saturating_sub(1));
+                            let v = sample_as_f32(&tile.planes[ci], idx_px, ptype);
+                            let b = v.to_le_bytes();
+                            let d = ox * 4;
+                            dst_row[d..d + 4].copy_from_slice(&b);
+                        }
+                    }
+                });
+        }
+    }
+
+    send_binary(out, &body, keep_alive)
+}
+
 /// Stream AVX2+FMA / NEON composited `RGB8` tiles (`768 KB` per 512×512 tile) over one chunked
 /// response using the already-warm global Rayon pool (zero OS thread spawning per request).
 fn stream_rgb_tile_batch(
@@ -1036,6 +1340,43 @@ fn csv_escape_owned(s: &str) -> String {
 /// Rayon-parallel, zero-per-float-allocation chunked streaming CSV export.
 /// Formats 417k cells x 220 columns across all CPU cores in bounded waves (~50x faster than
 /// single-threaded `format!()` while capping peak scratch RAM to ~30 MiB instead of 775 MiB).
+#[inline(always)]
+fn push_f32_csv(s: &mut String, v: f32, blank_non_finite: bool) {
+    use std::fmt::Write as _;
+    if !v.is_finite() {
+        if !blank_non_finite {
+            let _ = write!(s, "{v}");
+        }
+        return;
+    }
+    if v == 0.0 {
+        if v.is_sign_negative() {
+            s.push_str("-0");
+        } else {
+            s.push('0');
+        }
+        return;
+    }
+    if v.fract() == 0.0 && (-16_777_216.0..=16_777_216.0).contains(&v) {
+        let mut n = v as i32;
+        if n < 0 {
+            s.push('-');
+            n = -n;
+        }
+        let mut tmp = [0u8; 12];
+        let mut k = tmp.len();
+        while n > 0 {
+            k -= 1;
+            tmp[k] = b'0' + (n % 10) as u8;
+            n /= 10;
+        }
+        // SAFETY: `tmp[k..]` contains only ASCII digits '0'..='9'.
+        s.push_str(unsafe { std::str::from_utf8_unchecked(&tmp[k..]) });
+        return;
+    }
+    let _ = write!(s, "{v}");
+}
+
 fn stream_export_csv(
     out: &mut TcpStream,
     state: &AppState,
@@ -1129,9 +1470,10 @@ fn stream_export_csv(
     // mmap alive independently while streaming so edits, overlays, and saves never stall on TCP I/O.
     let (store_opt, header, schema_col_maps, escaped_classes, escaped_names, overrides, n_meas_cols) = {
         let _pin = slide.pin_store();
-        let store_opt = slide.store.read().clone();
+        let store_guard = slide.store.read();
         let meta = slide.store_meta.read();
         let live = slide.live.read();
+        let store_opt = store_guard.clone();
 
         let mut meas_cols: Vec<String> = Vec::new();
         let mut seen: HashSet<&str> = HashSet::new();
@@ -1219,74 +1561,100 @@ fn stream_export_csv(
 
         const WAVE_OBJS: usize = 32_768;
         const PAR_CHUNK: usize = 2_048;
-        let mut start = 0usize;
-        while start < objs.len() {
-            let end = (start + WAVE_OBJS).min(objs.len());
-            let wave_chunks: Vec<String> = (start..end)
-                .step_by(PAR_CHUNK)
-                .collect::<Vec<_>>()
-                .into_par_iter()
-                .map(|c_start| {
-                    let c_end = (c_start + PAR_CHUNK).min(end);
-                    let mut s = String::with_capacity((c_end - c_start) * est_row_bytes);
-                    for i in c_start..c_end {
-                        let o = &objs[i];
-                        if !matches!(o.kind, KIND_CELL | KIND_DETECTION | KIND_TILE) {
-                            continue;
-                        }
-                        let cidx = if has_ov { overrides[i] } else { o.class_idx };
-                        let cname = if cidx >= 0 {
-                            escaped_classes.get(cidx as usize).map(|v| v.as_str()).unwrap_or("")
-                        } else {
-                            ""
-                        };
-                        let name = if o.name_idx >= 0 {
-                            escaped_names.get(o.name_idx as usize).map(|v| v.as_str()).unwrap_or("")
-                        } else {
-                            ""
-                        };
-                        push_uuid_ascii(&mut s, o.uuid_hi, o.uuid_lo);
-                        s.push(',');
-                        s.push_str(kind_str(o.kind));
-                        s.push(',');
-                        s.push_str(name);
-                        s.push(',');
-                        s.push_str(cname);
-                        let _ = write!(s, ",{},{},{}", o.centroid_x, o.centroid_y, o.area);
-
-                        if o.meas_schema_idx >= 0
-                            && (o.meas_schema_idx as usize) < schema_col_maps.len()
-                        {
-                            let cmap = &schema_col_maps[o.meas_schema_idx as usize];
-                            let off = o.meas_off as usize;
-                            let len = o.meas_len as usize;
-                            for &src_col in cmap {
+        // Double-buffered pipeline: Rayon formats wave N+1 while the socket sends wave N.
+        let cancel = AtomicBool::new(false);
+        let (tx, rx) = mpsc::sync_channel::<Vec<String>>(2);
+        let io_res: std::io::Result<()> = std::thread::scope(|scope| {
+            let prod_cancel = &cancel;
+            let prod_objs = objs;
+            let prod_meas = meas_buf;
+            let prod_ov = &overrides;
+            let prod_cls = &escaped_classes;
+            let prod_names = &escaped_names;
+            let prod_maps = &schema_col_maps;
+            scope.spawn(move || {
+                let mut start = 0usize;
+                while start < prod_objs.len() && !prod_cancel.load(Ordering::Relaxed) {
+                    let end = (start + WAVE_OBJS).min(prod_objs.len());
+                    let wave_chunks: Vec<String> = (start..end)
+                        .step_by(PAR_CHUNK)
+                        .collect::<Vec<_>>()
+                        .into_par_iter()
+                        .map(|c_start| {
+                            let c_end = (c_start + PAR_CHUNK).min(end);
+                            let mut s = String::with_capacity((c_end - c_start) * est_row_bytes);
+                            for i in c_start..c_end {
+                                let o = &prod_objs[i];
+                                if !matches!(o.kind, KIND_CELL | KIND_DETECTION | KIND_TILE) {
+                                    continue;
+                                }
+                                let cidx = if has_ov { prod_ov[i] } else { o.class_idx };
+                                let cname = if cidx >= 0 {
+                                    prod_cls.get(cidx as usize).map(|v| v.as_str()).unwrap_or("")
+                                } else {
+                                    ""
+                                };
+                                let name = if o.name_idx >= 0 {
+                                    prod_names.get(o.name_idx as usize).map(|v| v.as_str()).unwrap_or("")
+                                } else {
+                                    ""
+                                };
+                                push_uuid_ascii(&mut s, o.uuid_hi, o.uuid_lo);
                                 s.push(',');
-                                if let Some(sc_idx) = src_col {
-                                    if sc_idx < len && off + sc_idx < meas_buf.len() {
-                                        let v = meas_buf[off + sc_idx];
-                                        if v.is_finite() {
-                                            let _ = write!(s, "{v}");
+                                s.push_str(kind_str(o.kind));
+                                s.push(',');
+                                s.push_str(name);
+                                s.push(',');
+                                s.push_str(cname);
+                                s.push(',');
+                                push_f32_csv(&mut s, o.centroid_x, false);
+                                s.push(',');
+                                push_f32_csv(&mut s, o.centroid_y, false);
+                                s.push(',');
+                                push_f32_csv(&mut s, o.area, false);
+
+                                if o.meas_schema_idx >= 0
+                                    && (o.meas_schema_idx as usize) < prod_maps.len()
+                                {
+                                    let cmap = &prod_maps[o.meas_schema_idx as usize];
+                                    let off = o.meas_off as usize;
+                                    let len = o.meas_len as usize;
+                                    for &src_col in cmap {
+                                        s.push(',');
+                                        if let Some(sc_idx) = src_col {
+                                            if sc_idx < len && off + sc_idx < prod_meas.len() {
+                                                push_f32_csv(&mut s, prod_meas[off + sc_idx], true);
+                                            }
                                         }
                                     }
+                                } else {
+                                    for _ in 0..n_meas_cols {
+                                        s.push(',');
+                                    }
                                 }
+                                s.push('\n');
                             }
-                        } else {
-                            for _ in 0..n_meas_cols {
-                                s.push(',');
-                            }
-                        }
-                        s.push('\n');
+                            s
+                        })
+                        .collect();
+                    if tx.send(wave_chunks).is_err() {
+                        break;
                     }
-                    s
-                })
-                .collect();
+                    start = end;
+                }
+            });
 
-            for chunk in wave_chunks {
-                write_http_chunk(out, chunk.as_bytes())?;
+            for wave_chunks in rx {
+                for chunk in wave_chunks {
+                    if let Err(e) = write_http_chunk(out, chunk.as_bytes()) {
+                        cancel.store(true, Ordering::Relaxed);
+                        return Err(e);
+                    }
+                }
             }
-            start = end;
-        }
+            Ok(())
+        });
+        io_res?;
     }
 
     out.write_all(b"0\r\n\r\n")?;
@@ -1352,5 +1720,38 @@ mod tests {
         assert_eq!(&c[..4], b"17\r\n");
         assert_eq!(&c[4..c.len() - 2], &f[..]);
         assert_eq!(&c[c.len() - 2..], b"\r\n");
+    }
+
+    #[test]
+    fn push_f32_csv_matches_display_for_edge_values() {
+        let cases = [
+            0.0f32,
+            -0.0f32,
+            1.0,
+            -1.0,
+            42.0,
+            -16_777_216.0,
+            16_777_216.0,
+            16_777_218.0,
+            0.125,
+            -0.1,
+            1.23456e-7,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+        ];
+        for v in cases {
+            let mut fixed = String::new();
+            push_f32_csv(&mut fixed, v, false);
+            assert_eq!(fixed, format!("{v}"), "fixed column mismatch for {v:?}");
+
+            let mut meas = String::new();
+            push_f32_csv(&mut meas, v, true);
+            if v.is_finite() {
+                assert_eq!(meas, format!("{v}"), "meas column mismatch for {v:?}");
+            } else {
+                assert_eq!(meas, "", "non-finite meas must be blank for {v:?}");
+            }
+        }
     }
 }

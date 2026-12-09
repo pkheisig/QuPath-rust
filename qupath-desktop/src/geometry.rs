@@ -151,23 +151,6 @@ pub fn flat_verts_to_ring(verts: &[f32]) -> Ring {
 // Ramer-Douglas-Peucker (RDP) decimation for fast high-vertex annotation rendering
 // ============================================================================
 
-fn sq_dist_point_to_segment(p: [f32; 2], a: [f32; 2], b: [f32; 2]) -> f32 {
-    let dx = b[0] - a[0];
-    let dy = b[1] - a[1];
-    let len_sq = dx * dx + dy * dy;
-    if len_sq <= 1e-12 {
-        let ex = p[0] - a[0];
-        let ey = p[1] - a[1];
-        return ex * ex + ey * ey;
-    }
-    let t = (((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / len_sq).clamp(0.0, 1.0);
-    let proj_x = a[0] + t * dx;
-    let proj_y = a[1] + t * dy;
-    let ex = p[0] - proj_x;
-    let ey = p[1] - proj_y;
-    ex * ex + ey * ey
-}
-
 /// Iterative Ramer-Douglas-Peucker simplification (zero stack overflow on 262k-vertex tissue polygons!).
 pub fn simplify_ring_rdp(ring: &[[f32; 2]], epsilon: f32) -> Ring {
     let n = ring.len();
@@ -188,13 +171,31 @@ pub fn simplify_ring_rdp(ring: &[[f32; 2]], epsilon: f32) -> Ring {
         }
         let a = ring[start];
         let b = ring[end];
+        let dx = b[0] - a[0];
+        let dy = b[1] - a[1];
+        let len_sq = dx * dx + dy * dy;
         let mut max_d = -1.0f32;
         let mut max_i = start;
-        for (i, &p) in ring.iter().enumerate().take(end).skip(start + 1) {
-            let d = sq_dist_point_to_segment(p, a, b);
-            if d > max_d {
-                max_d = d;
-                max_i = i;
+        if len_sq <= 1e-12 {
+            for (i, &p) in ring.iter().enumerate().take(end).skip(start + 1) {
+                let ex = p[0] - a[0];
+                let ey = p[1] - a[1];
+                let d = ex * ex + ey * ey;
+                if d > max_d {
+                    max_d = d;
+                    max_i = i;
+                }
+            }
+        } else {
+            for (i, &p) in ring.iter().enumerate().take(end).skip(start + 1) {
+                let t = (((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / len_sq).clamp(0.0, 1.0);
+                let ex = p[0] - (a[0] + t * dx);
+                let ey = p[1] - (a[1] + t * dy);
+                let d = ex * ex + ey * ey;
+                if d > max_d {
+                    max_d = d;
+                    max_i = i;
+                }
             }
         }
         if max_d > eps_sq && max_i > start && max_i < end {
@@ -528,54 +529,142 @@ pub fn threshold_overview_contours(
         _ => return Err(format!("Unsupported pixel type {}", ov.pixel_type_code)),
     }
 
-    // 2. Collect directed boundary edges into a flat 4-bit grid (`(w+1) * (h+1)` bytes, zero HashMap/Vec!):
-    //    dir 0 (bit 0 = 1): East  (+1,  0)
-    //    dir 1 (bit 1 = 2): South ( 0, +1)
-    //    dir 2 (bit 2 = 4): West  (-1,  0)
-    //    dir 3 (bit 3 = 8): North ( 0, -1)
+    // 2. Collect directed boundary edges into a flat 4-bit grid (`(w+1) * (h+1)` bytes) in
+    //    parallel by vertex row (`gy in 0..=h`), with zero races or atomics:
+    //    dir 0 (bit 0 = 1): East  (+1,  0) iff br && !tr
+    //    dir 1 (bit 1 = 2): South ( 0, +1) iff bl && !br
+    //    dir 2 (bit 2 = 4): West  (-1,  0) iff tl && !bl
+    //    dir 3 (bit 3 = 8): North ( 0, -1) iff tr && !tl
     //    Exterior boundaries wind clockwise in image space (y down); interior holes counter-clockwise.
     let gw = w + 1;
     let gh = h + 1;
     let mut edges = vec![0u8; gw * gh];
-    for y in 0..h {
-        let row = y * w;
-        let top_edge_row = y * gw;
-        let bot_edge_row = (y + 1) * gw;
-        for x in 0..w {
-            if mask[row + x] == 0 {
-                continue;
+    let fill_edge_row = |(gy, dst_row): (usize, &mut [u8])| {
+        let above: Option<&[u8]> = if gy > 0 {
+            Some(&mask[(gy - 1) * w..gy * w])
+        } else {
+            None
+        };
+        let below: Option<&[u8]> = if gy < h {
+            Some(&mask[gy * w..(gy + 1) * w])
+        } else {
+            None
+        };
+        match (above, below) {
+            (Some(ar), Some(br_row)) => {
+                // Fast interior vertex row (no y-bounds checks!)
+                let mut tl = 0u8;
+                let mut bl = 0u8;
+                for gx in 0..w {
+                    let tr = ar[gx];
+                    let br = br_row[gx];
+                    let mut b = 0u8;
+                    if br != 0 && tr == 0 {
+                        b |= 1;
+                    }
+                    if bl != 0 && br == 0 {
+                        b |= 2;
+                    }
+                    if tl != 0 && bl == 0 {
+                        b |= 4;
+                    }
+                    if tr != 0 && tl == 0 {
+                        b |= 8;
+                    }
+                    dst_row[gx] = b;
+                    tl = tr;
+                    bl = br;
+                }
+                // Right border gx == w (tr = 0, br = 0)
+                let mut b = 0u8;
+                if bl != 0 {
+                    b |= 2;
+                }
+                if tl != 0 && bl == 0 {
+                    b |= 4;
+                }
+                dst_row[w] = b;
             }
-            // Top edge: (x, y) -> (x+1, y) = East (bit 0)
-            if y == 0 || mask[row - w + x] == 0 {
-                edges[top_edge_row + x] |= 1;
+            (None, Some(br_row)) => {
+                // Top border gy == 0 (tl = 0, tr = 0)
+                let mut bl = 0u8;
+                for gx in 0..w {
+                    let br = br_row[gx];
+                    let mut b = 0u8;
+                    if br != 0 {
+                        b |= 1;
+                    }
+                    if bl != 0 && br == 0 {
+                        b |= 2;
+                    }
+                    dst_row[gx] = b;
+                    bl = br;
+                }
+                if bl != 0 {
+                    dst_row[w] = 2;
+                }
             }
-            // Right edge: (x+1, y) -> (x+1, y+1) = South (bit 1)
-            if x + 1 == w || mask[row + x + 1] == 0 {
-                edges[top_edge_row + x + 1] |= 2;
+            (Some(ar), None) => {
+                // Bottom border gy == h (bl = 0, br = 0)
+                let mut tl = 0u8;
+                for gx in 0..w {
+                    let tr = ar[gx];
+                    let mut b = 0u8;
+                    if tl != 0 {
+                        b |= 4;
+                    }
+                    if tr != 0 && tl == 0 {
+                        b |= 8;
+                    }
+                    dst_row[gx] = b;
+                    tl = tr;
+                }
+                if tl != 0 {
+                    dst_row[w] = 4;
+                }
             }
-            // Bottom edge: (x+1, y+1) -> (x, y+1) = West (bit 2)
-            if y + 1 == h || mask[row + w + x] == 0 {
-                edges[bot_edge_row + x + 1] |= 4;
-            }
-            // Left edge: (x, y+1) -> (x, y) = North (bit 3)
-            if x == 0 || mask[row + x - 1] == 0 {
-                edges[bot_edge_row + x] |= 8;
-            }
+            (None, None) => {}
         }
+    };
+    if parallel {
+        edges.par_chunks_mut(gw).enumerate().for_each(fill_edge_row);
+    } else {
+        edges.chunks_mut(gw).enumerate().for_each(fill_edge_row);
     }
 
-    // 3. Stitch directed edges into closed loops, emitting ONLY corner vertices on the fly!
+    // 3. Stitch directed edges into closed loops, reusing ONE `corners` scratch buffer across
+    //    every loop (eliminating ~79,000 heap allocations on sub-threshold specks & holes!).
     const DX: [isize; 4] = [1, 0, -1, 0];
     const DY: [isize; 4] = [0, 1, 0, -1];
     let ds = downsample.max(1.0) as f32;
     let ds_area_scale = downsample.max(1.0) * downsample.max(1.0);
     let min_area = min_area_px.max(ds_area_scale);
-    let mut exteriors: Vec<(Ring, f64)> = Vec::new();
+    let mut raw_exteriors: Vec<(Ring, f64)> = Vec::new();
     let max_steps = gw * gh * 4;
+    let mut corners: Ring = Vec::with_capacity(1024);
 
     for sy in 0..gh {
         let row_off = sy * gw;
-        for sx in 0..gw {
+        let mut sx = 0usize;
+        while sx < gw {
+            // Fast 8-byte word skip over empty interior/exterior overview runs (~95% of grid is 0)
+            if sx + 8 <= gw {
+                let idx = row_off + sx;
+                let w8 = u64::from_ne_bytes([
+                    edges[idx],
+                    edges[idx + 1],
+                    edges[idx + 2],
+                    edges[idx + 3],
+                    edges[idx + 4],
+                    edges[idx + 5],
+                    edges[idx + 6],
+                    edges[idx + 7],
+                ]);
+                if w8 == 0 {
+                    sx += 8;
+                    continue;
+                }
+            }
             let start_idx = row_off + sx;
             while edges[start_idx] != 0 {
                 let first_dir = edges[start_idx].trailing_zeros() as usize;
@@ -584,8 +673,12 @@ pub fn threshold_overview_contours(
                 let mut cx = (sx as isize + DX[first_dir]) as usize;
                 let mut cy = (sy as isize + DY[first_dir]) as usize;
                 let mut prev_dir = first_dir;
-                let mut corners: Ring = Vec::with_capacity(64);
+                corners.clear();
                 let mut steps = 0usize;
+                let mut min_gx = sx;
+                let mut max_gx = sx;
+                let mut min_gy = sy;
+                let mut max_gy = sy;
 
                 while (cx != sx || cy != sy) && steps < max_steps {
                     steps += 1;
@@ -594,8 +687,6 @@ pub fn threshold_overview_contours(
                     if bits == 0 {
                         break;
                     }
-                    // On saddle vertices (degree 2), prefer turning right ((prev_dir + 1) & 3) to
-                    // keep components cleanly separated; otherwise take the unique outgoing edge.
                     let right_dir = (prev_dir + 1) & 3;
                     let next_dir = if (bits & (1u8 << right_dir)) != 0 {
                         right_dir
@@ -606,6 +697,16 @@ pub fn threshold_overview_contours(
                     };
                     edges[idx] &= !(1u8 << next_dir);
                     if next_dir != prev_dir {
+                        if cx < min_gx {
+                            min_gx = cx;
+                        } else if cx > max_gx {
+                            max_gx = cx;
+                        }
+                        if cy < min_gy {
+                            min_gy = cy;
+                        } else if cy > max_gy {
+                            max_gy = cy;
+                        }
                         corners.push([cx as f32 * ds, cy as f32 * ds]);
                     }
                     cx = (cx as isize + DX[next_dir]) as usize;
@@ -619,17 +720,40 @@ pub fn threshold_overview_contours(
                 if corners.len() < 3 {
                     continue;
                 }
+                // Instant O(1) bbox upper-bound reject for ~79k tiny specks before shoelace area
+                let bbox_area = ((max_gx - min_gx) as f64) * ((max_gy - min_gy) as f64) * ds_area_scale;
+                if bbox_area < min_area {
+                    continue;
+                }
                 let signed = ring_signed_area(&corners);
                 // Only keep exterior loops (positive signed area in image coords y-down) above min_area
                 if signed > 0.0 && signed >= min_area {
-                    let smoothed = simplify_ring_rdp(&corners, ds * 0.5);
-                    if smoothed.len() >= 3 {
-                        exteriors.push((smoothed, signed));
-                    }
+                    raw_exteriors.push((corners.clone(), signed));
                 }
             }
+            sx += 1;
         }
     }
+
+    // Simplify all exterior rings in parallel with Rayon (exact `ds * 0.5` tolerance parity!)
+    let mut exteriors: Vec<(Ring, f64)> = if raw_exteriors.len() >= 4 {
+        qupath_rust_core::init_rayon_once();
+        raw_exteriors
+            .into_par_iter()
+            .filter_map(|(corners, signed)| {
+                let smoothed = simplify_ring_rdp(&corners, ds * 0.5);
+                (smoothed.len() >= 3).then_some((smoothed, signed))
+            })
+            .collect()
+    } else {
+        raw_exteriors
+            .into_iter()
+            .filter_map(|(corners, signed)| {
+                let smoothed = simplify_ring_rdp(&corners, ds * 0.5);
+                (smoothed.len() >= 3).then_some((smoothed, signed))
+            })
+            .collect()
+    };
 
     // Largest tissue regions first
     exteriors.sort_by(|a, b| b.1.total_cmp(&a.1));
@@ -720,5 +844,142 @@ mod tests {
             ring_signed_area(&rings[1]),
             15.0 * ds * ds
         );
+    }
+
+    #[test]
+    fn threshold_overview_contours_matches_reference_on_random_masks() {
+        // Independent straightforward reference contour builder (pixel-by-pixel directed edges,
+        // no u64 skip, no bbox pre-reject) to verify exact parity across border-touching shapes,
+        // holes, specks, diagonal touches, and min_area filtering.
+        fn reference_contours(
+            mask: &[u8],
+            w: usize,
+            h: usize,
+            min_area_px: f64,
+            ds: f64,
+        ) -> Vec<Ring> {
+            let gw = w + 1;
+            let gh = h + 1;
+            let mut edges = vec![0u8; gw * gh];
+            let at = |x: isize, y: isize| -> bool {
+                x >= 0 && y >= 0 && (x as usize) < w && (y as usize) < h
+                    && mask[(y as usize) * w + (x as usize)] != 0
+            };
+            for y in 0..h {
+                for x in 0..w {
+                    if !at(x as isize, y as isize) {
+                        continue;
+                    }
+                    if !at(x as isize, y as isize - 1) {
+                        edges[y * gw + x] |= 1; // E
+                    }
+                    if !at(x as isize + 1, y as isize) {
+                        edges[y * gw + (x + 1)] |= 2; // S
+                    }
+                    if !at(x as isize, y as isize + 1) {
+                        edges[(y + 1) * gw + (x + 1)] |= 4; // W
+                    }
+                    if !at(x as isize - 1, y as isize) {
+                        edges[(y + 1) * gw + x] |= 8; // N
+                    }
+                }
+            }
+            const DX: [isize; 4] = [1, 0, -1, 0];
+            const DY: [isize; 4] = [0, 1, 0, -1];
+            let mut exteriors: Vec<(Ring, f64)> = Vec::new();
+            let ds_f = ds as f32;
+            for sy in 0..gh {
+                for sx in 0..gw {
+                    while edges[sy * gw + sx] != 0 {
+                        let first_dir = edges[sy * gw + sx].trailing_zeros() as usize;
+                        edges[sy * gw + sx] &= !(1u8 << first_dir);
+                        let mut cx = (sx as isize + DX[first_dir]) as usize;
+                        let mut cy = (sy as isize + DY[first_dir]) as usize;
+                        let mut prev_dir = first_dir;
+                        let mut corners: Ring = Vec::new();
+                        let mut steps = 0usize;
+                        let max_steps = (gw * gh * 4).max(16);
+                        while (cx != sx || cy != sy) && steps < max_steps {
+                            steps += 1;
+                            let bits = edges[cy * gw + cx];
+                            if bits == 0 {
+                                break;
+                            }
+                            let right_dir = (prev_dir + 1) & 3;
+                            let next_dir = if (bits & (1u8 << right_dir)) != 0 {
+                                right_dir
+                            } else if (bits & (1u8 << prev_dir)) != 0 {
+                                prev_dir
+                            } else {
+                                bits.trailing_zeros() as usize
+                            };
+                            edges[cy * gw + cx] &= !(1u8 << next_dir);
+                            if next_dir != prev_dir {
+                                corners.push([cx as f32 * ds_f, cy as f32 * ds_f]);
+                            }
+                            cx = (cx as isize + DX[next_dir]) as usize;
+                            cy = (cy as isize + DY[next_dir]) as usize;
+                            prev_dir = next_dir;
+                        }
+                        if first_dir != prev_dir {
+                            corners.push([sx as f32 * ds_f, sy as f32 * ds_f]);
+                        }
+                        if corners.len() >= 3 {
+                            let signed = ring_signed_area(&corners);
+                            if signed > 0.0 && signed >= min_area_px {
+                                let sm = simplify_ring_rdp(&corners, (ds * 0.5) as f32);
+                                if sm.len() >= 3 {
+                                    exteriors.push((sm, signed));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            exteriors.sort_by(|a, b| b.1.total_cmp(&a.1));
+            exteriors.into_iter().map(|(r, _)| r).collect()
+        }
+
+        let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next_u8 = || -> u8 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed & 0xFF) as u8
+        };
+
+        for &(w, h, density, min_area, ds) in &[
+            (23usize, 19usize, 140u8, 0.0f64, 2.0f64),
+            (64, 48, 120, 32.0, 4.0),
+            (17, 33, 210, 12.0, 1.0), // dense border-touching + interior holes
+            (31, 29, 45, 8.0, 3.0),   // sparse specks
+        ] {
+            let mut raw = vec![0u8; w * h];
+            let mut bin = vec![0u8; w * h];
+            for i in 0..w * h {
+                let v = next_u8();
+                raw[i] = v;
+                if v >= density {
+                    bin[i] = 1;
+                }
+            }
+            let ov = make_u8_overview(w, h, raw);
+            let (got, holes) =
+                threshold_overview_contours(&ov, 0, density as f64, min_area, ds).unwrap();
+            let expected = reference_contours(&bin, w, h, min_area, ds);
+            assert_eq!(holes, vec![false; got.len()]);
+            assert_eq!(
+                got.len(),
+                expected.len(),
+                "ring count mismatch on {w}x{h} density={density} min_area={min_area}"
+            );
+            for (ri, (g, e)) in got.iter().zip(expected.iter()).enumerate() {
+                assert!(
+                    (ring_signed_area(g) - ring_signed_area(e)).abs() < 1e-3,
+                    "ring {ri} area mismatch on {w}x{h}"
+                );
+                assert_eq!(g, e, "ring {ri} vertex mismatch on {w}x{h}");
+            }
+        }
     }
 }

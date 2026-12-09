@@ -229,6 +229,10 @@ export interface ViewReadout {
 let view: ViewReadout = { ds: 1, cursor: null, pending: 0 };
 const viewListeners = new Set<Listener>();
 
+export function getView(): ViewReadout {
+  return view;
+}
+
 export function setView(patch: Partial<ViewReadout>): void {
   view = { ...view, ...patch };
   for (const l of viewListeners) l();

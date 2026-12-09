@@ -84,6 +84,7 @@ export function SlideViewer() {
   const overlayOpacity = useStore((s) => s.overlayOpacity);
   const infoLoading = useStore((s) => s.infoLoading);
   const viewportLoading = useStore((s) => s.viewportLoading);
+  const bcOpen = useStore((s) => s.windows.bc);
   const slideKey = info ? `${projectPath}:${info.index}:${info.id}:${z}:${t}` : '';
 
   // ------------------------------------------------------------ camera plumbing
@@ -328,16 +329,31 @@ export function SlideViewer() {
           invert: p.display.invert,
           grayscale: p.display.grayscale,
         }),
+      viewportRawUrl: (p) =>
+        api.viewportRawUrl(curInfo.index, {
+          level: p.level,
+          x: p.x,
+          y: p.y,
+          w: p.w,
+          h: p.h,
+          outW: p.outW,
+          outH: p.outH,
+          z,
+          t,
+          channels: chans,
+        }),
     });
     const fitKey = `${projectPath}:${curInfo.id}:${curInfo.index}`;
     if (fittedFor.current !== fitKey && vp.current.width > 1) {
       fittedFor.current = fitKey;
-      annBucket.current = 1;
-      applyCamera(fitCamera(curInfo.width, curInfo.height, vp.current));
+      const fc = fitCamera(curInfo.width, curInfo.height, vp.current);
+      annBucket.current = 2 ** Math.floor(Math.log2(Math.max(1, fc.ds)));
+      applyCamera(fc);
     }
     const st = getState();
     gl?.setDisplay({ channels: st.channels, gamma: st.gamma, invert: st.invert, grayscale: st.grayscale });
     gl?.flushViewportNow();
+    if (st.windows.bc) gl?.setBcActive(true);
 
     // Let the fast viewport-rgba request paint immediately (~4-15 ms) and defer the multi-channel
     // GPU overview upload briefly so rapid file stepping never wastes bandwidth or blocks sockets.
@@ -359,6 +375,11 @@ export function SlideViewer() {
   useEffect(() => {
     glCanvas.current?.setDisplay({ channels, gamma, invert, grayscale });
   }, [channels, gamma, invert, grayscale]);
+
+  // Pre-warm live GPU multi-channel F16 viewport while B&C panel is open (0 ms channel sliders at 1:1).
+  useEffect(() => {
+    glCanvas.current?.setBcActive(bcOpen);
+  }, [bcOpen]);
 
   // Gate overlay-tile fetches behind the first painted viewport frame so they never compete with
   // viewport-rgba on Chrome/WebView2's 6-socket HTTP/1.1 connection pool.

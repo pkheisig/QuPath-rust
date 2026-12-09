@@ -2650,4 +2650,316 @@ mod tests {
         let _ = server_thread.join();
         let _ = fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn viewport_raw_returns_valid_f16_and_composite_classifier_merges_multi_marker() {
+        let base = std::env::temp_dir().join(format!(
+            "qp_vpraw_cls_{}_{}",
+            std::process::id(),
+            &random_token_hex()[..8]
+        ));
+        let proj_dir = base.join("proj");
+        let data_dir = base.join("appdata");
+        fs::create_dir_all(proj_dir.join("data").join("1")).unwrap();
+        fs::create_dir_all(&data_dir).unwrap();
+
+        let tiff_path = proj_dir.join("slide.ome.tif");
+        write_synthetic_10ch_f32_bigtiff(&tiff_path);
+        let qprust_path = proj_dir.join("data").join("1").join("data.qprust");
+        write_synthetic_qprust(&qprust_path);
+        let qpdata_path = proj_dir.join("data").join("1").join("data.qpdata");
+        {
+            let st = qupath_rust_core::qpdata::QpRustStore::open(&qprust_path, 0, 0).unwrap();
+            qupath_rust_core::qpdata_write::write_store_to_qpdata(&st, &qpdata_path, None, false)
+                .unwrap();
+        }
+        let _ = fs::remove_file(&qprust_path);
+
+        let qpproj = json!({
+            "version": "0.7.0",
+            "images": [{
+                "entryID": 1,
+                "imageName": "slide.ome.tif",
+                "serverBuilder": { "builderType": "uri", "uri": "slide.ome.tif" }
+            }]
+        });
+        fs::write(
+            proj_dir.join("project.qpproj"),
+            serde_json::to_vec_pretty(&qpproj).unwrap(),
+        )
+        .unwrap();
+
+        let (port, state, server_thread) =
+            start_headless_server(0, data_dir.clone(), None, Some(&proj_dir)).unwrap();
+        let origin = format!("http://127.0.0.1:{port}");
+        let hdr = [
+            ("Origin", origin.as_str()),
+            ("Sec-Fetch-Site", "same-origin"),
+            ("X-QuPath-Token", state.token.as_str()),
+        ];
+
+        // 1. Verify /viewport-raw returns valid F16 planar header + pixels
+        let r_vp = http_call(
+            port,
+            "GET",
+            "/api/slide/0/viewport-raw?level=0&x=0&y=0&w=64&h=64&out_w=32&out_h=32&z=0&t=0&channels=0,1,2,3",
+            &hdr,
+            &[],
+        );
+        assert_eq!(r_vp.status, 200);
+        assert_eq!(r_vp.body.len(), 16 + 32 * 32 * 4 * 2);
+        assert_eq!(u32::from_le_bytes(r_vp.body[0..4].try_into().unwrap()), 32);
+        assert_eq!(u32::from_le_bytes(r_vp.body[4..8].try_into().unwrap()), 32);
+        assert_eq!(u32::from_le_bytes(r_vp.body[8..12].try_into().unwrap()), 4);
+        assert_eq!(
+            u32::from_le_bytes(r_vp.body[12..16].try_into().unwrap()),
+            api::WIRE_FLOAT16
+        );
+        let mut max_v = 0.0f32;
+        for ch in r_vp.body[16..].chunks_exact(2) {
+            let v = qupath_rust_core::tiff::f16_bits_to_f32(u16::from_le_bytes([ch[0], ch[1]]));
+            assert!(v.is_finite());
+            if v > max_v {
+                max_v = v;
+            }
+        }
+        assert!(max_v > 1.0, "expected positive fluorescence signal in viewport-raw, got {max_v}");
+
+        // 2. Verify fused parallel composite classifier merges multi-marker phenotypes identically
+        //    Cells 0..5: CD3=20..24 (<25 -> Low), Area=64 (>=50 -> Large) => "Low: Large"
+        //    Cells 5..10: CD3=25..29 (no CD3 class), Area=64 => "Large"
+        //    Cells 10..20: CD3=150..159 (>100 -> CD3+), Area=64 => "CD3+: Large"
+        let comp_json = json!({
+            "object_classifier_type": "CompositeClassifier",
+            "classifiers": [
+                {
+                    "object_classifier_type": "SimpleThresholdClassifier",
+                    "function": {
+                        "measurement": "CD3: Cell: Mean",
+                        "threshold": 100.0,
+                        "pathClassAbove": { "name": "CD3+", "color": [0, 255, 0] }
+                    },
+                    "filter": "CELLS"
+                },
+                {
+                    "object_classifier_type": "SimpleThresholdClassifier",
+                    "function": {
+                        "measurement": "CD3: Cell: Mean",
+                        "threshold": 25.0,
+                        "pathClassBelow": { "name": "Low", "color": [0, 0, 255] }
+                    },
+                    "filter": "CELLS"
+                },
+                {
+                    "object_classifier_type": "SimpleThresholdClassifier",
+                    "function": {
+                        "measurement": "Nucleus: Area",
+                        "threshold": 50.0,
+                        "pathClassAbove": { "name": "Large", "color": [255, 0, 0] }
+                    },
+                    "filter": "CELLS"
+                }
+            ]
+        });
+        let cls_path = base.join("comp.json");
+        fs::write(&cls_path, serde_json::to_vec(&comp_json).unwrap()).unwrap();
+        let parsed = classifier::load_classifier_file(&cls_path).unwrap();
+        let slide = state.slides.get_or_open_slide(0).unwrap();
+        let (cnt, _ms, class_counts, missing) = state.slides.classify_slide(&slide, &parsed).unwrap();
+        assert_eq!(cnt, 20);
+        assert!(missing.is_empty());
+        let counts_map: HashMap<String, u64> = class_counts
+            .iter()
+            .map(|v| {
+                (
+                    v["name"].as_str().unwrap().to_string(),
+                    v["count"].as_u64().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(counts_map.get("CD3+: Large").copied(), Some(10));
+        assert_eq!(counts_map.get("Low: Large").copied(), Some(5));
+        assert_eq!(counts_map.get("Large").copied(), Some(5));
+
+        // 3. Verify zero-alloc GET /measurements returns exact columns, total & finite values
+        let r_meas = http_call(
+            port,
+            "GET",
+            "/api/slide/0/measurements?kind=cells&offset=0&limit=5&class_filter=Low%3A%20Large",
+            &hdr,
+            &[],
+        );
+        assert_eq!(r_meas.status, 200);
+        let mv: Value = serde_json::from_slice(&r_meas.body).unwrap();
+        assert_eq!(mv["total"].as_u64().unwrap(), 5);
+        assert_eq!(mv["rows"].as_array().unwrap().len(), 5);
+        assert_eq!(mv["rows"][0]["class_name"].as_str(), Some("Low: Large"));
+        assert!(mv["rows"][0]["values"]["CD3: Cell: Mean"].as_f64().unwrap() < 25.0);
+
+        request_shutdown(&state);
+        let _ = server_thread.join();
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn repeated_saves_preserve_base_objects_and_compact_dead_annotation_geometry() {
+        let base = std::env::temp_dir().join(format!(
+            "qp_save_compact_{}_{}",
+            std::process::id(),
+            &random_token_hex()[..8]
+        ));
+        let proj_dir = base.join("proj");
+        let data_dir = base.join("appdata");
+        fs::create_dir_all(proj_dir.join("data").join("1")).unwrap();
+        fs::create_dir_all(&data_dir).unwrap();
+
+        let tiff_path = proj_dir.join("slide.ome.tif");
+        write_synthetic_10ch_f32_bigtiff(&tiff_path);
+
+        // Seed a base .qprust with 30 cells (real polygon + nucleus geometry + measurements)
+        let mut objs = Vec::with_capacity(32);
+        let mut verts = Vec::new();
+        let mut meas = Vec::new();
+        objs.push(CompactObject {
+            uuid_hi: 0x1010,
+            uuid_lo: 0x2020,
+            parent_idx: -1,
+            class_idx: -1,
+            meas_schema_idx: -1,
+            kind: KIND_ROOT,
+            roi_kind: ROI_NONE,
+            name_idx: -1,
+            metadata_idx: -1,
+            ..Zeroable::zeroed()
+        });
+        for i in 0..30u32 {
+            let x = 20.0 + (i % 6) as f32 * 30.0;
+            let y = 20.0 + (i / 6) as f32 * 30.0;
+            let roi_off = verts.len() as u32;
+            verts.extend_from_slice(&[x, y, x + 10.0, y, x + 10.0, y + 10.0, x, y + 10.0]);
+            let nuc_off = verts.len() as u32;
+            verts.extend_from_slice(&[x + 2.0, y + 2.0, x + 8.0, y + 2.0, x + 8.0, y + 8.0, x + 2.0, y + 8.0]);
+            let meas_off = meas.len() as u32;
+            meas.extend_from_slice(&[100.0 + i as f32, 0.25 + i as f32]);
+            objs.push(CompactObject {
+                uuid_hi: 0x3333_0000 + i as u64,
+                uuid_lo: 0x4444_0000 + i as u64,
+                parent_idx: 0,
+                class_idx: 0,
+                roi_off,
+                roi_len: 8,
+                nuc_off,
+                nuc_len: 8,
+                meas_schema_idx: 0,
+                meas_off,
+                meas_len: 2,
+                min_x: x,
+                min_y: y,
+                max_x: x + 10.0,
+                max_y: y + 10.0,
+                centroid_x: x + 5.0,
+                centroid_y: y + 5.0,
+                area: 100.0,
+                kind: KIND_CELL,
+                roi_kind: ROI_POLYGON,
+                nuc_kind: ROI_POLYGON,
+                name_idx: -1,
+                metadata_idx: -1,
+                ..Zeroable::zeroed()
+            });
+        }
+        let meta = json!({
+            "imageType": "Fluorescence",
+            "classes": [{ "name": "Tumor", "color": -3670016 }],
+            "measSchemas": [["Signal A", "Signal B"]],
+            "names": [],
+            "metadatas": []
+        });
+        let qprust_path = proj_dir.join("data").join("1").join("data.qprust");
+        write_store_file_rust(
+            &qprust_path,
+            0,
+            0,
+            &serde_json::to_vec(&meta).unwrap(),
+            &objs,
+            &verts,
+            &[],
+            &meas,
+        )
+        .unwrap();
+
+        let qpproj_path = proj_dir.join("project.qpproj");
+        let qpproj = json!({
+            "version": "0.5.1",
+            "images": [{
+                "serverBuilder": {
+                    "uri": format!("file://{}", tiff_path.to_string_lossy().replace('\\', "/")),
+                    "metadata": { "name": "slide.ome.tif" }
+                },
+                "entryID": 1,
+                "imageName": "slide.ome.tif"
+            }]
+        });
+        fs::write(&qpproj_path, serde_json::to_vec_pretty(&qpproj).unwrap()).unwrap();
+
+        let (port, state, server_thread) =
+            start_headless_server(0, data_dir.clone(), None, Some(&proj_dir)).unwrap();
+        let origin = format!("http://127.0.0.1:{port}");
+        let hdr = [
+            ("Origin", origin.as_str()),
+            ("Sec-Fetch-Site", "same-origin"),
+            ("X-QuPath-Token", state.token.as_str()),
+        ];
+
+        // Add one large 300,000-vertex (~2.4 MiB) annotation ring and save 4 times in a row.
+        // Saves 1-2 use zero-copy append; save 3 crosses the 4 MiB dead-byte threshold and
+        // automatically compacts dead annotation geometry so file size stays strictly bounded!
+        let n_ring = 300_000usize;
+        let mut ring = Vec::with_capacity(n_ring);
+        for k in 0..n_ring {
+            let a = (k as f32) * (std::f32::consts::TAU / n_ring as f32);
+            ring.push([128.0 + 40.0 * a.cos(), 128.0 + 40.0 * a.sin()]);
+        }
+        let add_body = serde_json::to_vec(&json!({
+            "action": "add",
+            "name": "BigTissue",
+            "class_name": "Tissue",
+            "rings": [ring]
+        }))
+        .unwrap();
+        assert_eq!(http_call(port, "POST", "/api/slide/0/annotations", &hdr, &add_body).status, 200);
+
+        let mut saved_qprust_sizes = Vec::new();
+        for _ in 0..4 {
+            let r_save = http_call(port, "POST", "/api/slide/0/save", &hdr, b"{}");
+            assert_eq!(r_save.status, 200);
+            let sv: Value = serde_json::from_slice(&r_save.body).unwrap();
+            let qp_path = sv["qprust_path"].as_str().unwrap();
+            saved_qprust_sizes.push(fs::metadata(qp_path).unwrap().len());
+        }
+        // Size after 4th save must NOT grow linearly (~4 × 2.4 MiB = ~9.6 MiB); compaction
+        // bounds it under ~6.5 MiB!
+        assert!(
+            saved_qprust_sizes[3] < 7 * 1024 * 1024,
+            "expected dead annotation geometry compaction, got sizes: {saved_qprust_sizes:?}"
+        );
+
+        // Verify all 30 cells + measurements + 1 big annotation survived compaction intact!
+        let r_meas = http_call(port, "GET", "/api/slide/0/measurements?kind=cells&offset=0&limit=50", &hdr, &[]);
+        assert_eq!(r_meas.status, 200);
+        let mv: Value = serde_json::from_slice(&r_meas.body).unwrap();
+        assert_eq!(mv["total"].as_u64().unwrap(), 30);
+        assert_eq!(mv["rows"][29]["values"]["Signal A"].as_f64().unwrap(), 129.0);
+        assert_eq!(mv["rows"][29]["values"]["Signal B"].as_f64().unwrap(), 29.25);
+
+        let r_anns = http_call(port, "GET", "/api/slide/0/annotations?ds=1", &hdr, &[]);
+        assert_eq!(r_anns.status, 200);
+        let av: Value = serde_json::from_slice(&r_anns.body).unwrap();
+        assert_eq!(av["annotations"].as_array().unwrap().len(), 1);
+        assert_eq!(av["annotations"][0]["rings"][0].as_array().unwrap().len(), n_ring);
+
+        request_shutdown(&state);
+        let _ = server_thread.join();
+        let _ = fs::remove_dir_all(&base);
+    }
 }

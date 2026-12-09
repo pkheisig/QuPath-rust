@@ -1,6 +1,6 @@
 import { ApiError, api, applyAnnotationChange } from '../api/client';
 import type { AnnotationAction, BBox, Project } from '../api/types';
-import { type ChannelState, type OverlayToggles, type Tool, type ViewerOptions, type Windows, getState, setState, toast } from './store';
+import { type ChannelState, type OverlayToggles, type Tool, type ViewerOptions, type Windows, getState, getView, setState, toast } from './store';
 
 function errText(e: unknown): string {
   if (e instanceof ApiError) return e.message;
@@ -67,8 +67,9 @@ export function notifyFirstViewportPainted(slideIndex: number): void {
   if (s.slideIndex !== slideIndex) return;
   if (!s.viewportLoading) return;
   setState({ viewportLoading: false });
+  const initBucket = 2 ** Math.floor(Math.log2(Math.max(1, getView().ds)));
   void loadHistograms();
-  void loadAnnotations();
+  void loadAnnotations(initBucket);
   if (s.project && refreshedMetaRev !== s.projectRev) {
     refreshedMetaRev = s.projectRev;
     void loadProjectClassifiers();
@@ -419,7 +420,8 @@ export async function detectTissue(params: { channel: number; threshold: number;
   if (s.slideIndex < 0) return false;
   try {
     const idx = s.slideIndex;
-    const res = await api.thresholdTissue(idx, params);
+    const ds = 2 ** Math.floor(Math.log2(Math.max(1, getView().ds)));
+    const res = await api.thresholdTissue(idx, { ...params, ds });
     if (res.polygons_count === 0 || (res.annotation && res.annotation.rings.length === 0)) {
       toast('No tissue found');
       return false;
