@@ -1371,7 +1371,14 @@ struct AnnotationWire<'a> {
 fn annotation_wire(ann: &LiveAnnotation, ds: f32) -> AnnotationWire<'_> {
     let rings = if ds >= 2.0 {
         let eps = 0.75 * ds;
-        std::borrow::Cow::Owned(ann.rings.iter().map(|r| simplify_ring_rdp(r, eps)).collect())
+        let total_pts: usize = ann.rings.iter().map(|r| r.len()).sum();
+        if ann.rings.len() >= 4 && total_pts >= 4096 {
+            use rayon::prelude::*;
+            qupath_rust_core::init_rayon_once();
+            std::borrow::Cow::Owned(ann.rings.par_iter().map(|r| simplify_ring_rdp(r, eps)).collect())
+        } else {
+            std::borrow::Cow::Owned(ann.rings.iter().map(|r| simplify_ring_rdp(r, eps)).collect())
+        }
     } else {
         std::borrow::Cow::Borrowed(ann.rings.as_slice())
     };

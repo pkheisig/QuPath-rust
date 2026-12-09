@@ -276,6 +276,220 @@ where
     (label, best_votes)
 }
 
+/// Owned, pre-validated decision forest for fused multi-forest cell-at-a-time evaluation
+/// (keeps each cell's measurement slice hot in L1 cache across all leaves of a composite
+/// classifier, eliminating N-1 passes over the ~370 MiB measurement buffer!).
+pub struct PreparedForest {
+    roots: Vec<usize>,
+    nodes: Vec<FlatNode>,
+    missing_subst: Option<Vec<f32>>,
+    n_classes: usize,
+    class_labels: Vec<i32>,
+    /// When `true`, `node.feat` already holds the pre-resolved column index for schema 0 (`-1` if missing).
+    prebaked_single_schema: bool,
+}
+
+impl PreparedForest {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        n_active: usize,
+        tree_roots: &[i32],
+        node_feat: &[i32],
+        node_thresh: &[f32],
+        node_left: &[i32],
+        node_right: &[i32],
+        node_missing_child: &[i32],
+        node_class_idx: &[i32],
+        node_missing_subst: Option<&[f32]>,
+        class_labels: &[i32],
+        single_schema_col_map: Option<&[i32]>,
+    ) -> Result<Self, i32> {
+        let n_nodes = node_feat.len();
+        if node_thresh.len() != n_nodes
+            || node_left.len() != n_nodes
+            || node_right.len() != n_nodes
+            || node_missing_child.len() != n_nodes
+            || node_class_idx.len() != n_nodes
+        {
+            return Err(-2);
+        }
+        if let Some(ms) = node_missing_subst {
+            if ms.len() != n_nodes {
+                return Err(-2);
+            }
+        }
+        let view = unsafe {
+            build_forest_view(
+                tree_roots.len(),
+                tree_roots.as_ptr(),
+                n_nodes,
+                node_feat.as_ptr(),
+                node_thresh.as_ptr(),
+                node_left.as_ptr(),
+                node_right.as_ptr(),
+                node_missing_child.as_ptr(),
+                node_class_idx.as_ptr(),
+                node_missing_subst.map_or(std::ptr::null(), |s| s.as_ptr()),
+                class_labels.len(),
+                class_labels.as_ptr(),
+                n_active,
+            )?
+        };
+        let mut nodes = view.nodes;
+        let prebaked_single_schema = if let Some(cmap) = single_schema_col_map {
+            if cmap.len() >= n_active {
+                for nd in &mut nodes {
+                    if nd.left >= 0 {
+                        nd.feat = cmap[nd.feat as usize];
+                    }
+                }
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        Ok(Self {
+            roots: view.roots,
+            nodes,
+            missing_subst: node_missing_subst.map(|s| s.to_vec()),
+            n_classes: view.n_classes,
+            class_labels: class_labels.to_vec(),
+            prebaked_single_schema,
+        })
+    }
+
+    #[inline]
+    pub fn n_classes(&self) -> usize {
+        self.n_classes
+    }
+
+    /// Evaluate one cell's measurement slice against this forest with exact OpenCV 4.11.0 parity
+    /// (including `f32::MAX` substitution, NaN -> right, lowest-index tie-breaking, and exact
+    /// majority early-exit for binary 2-class forests).
+    #[inline(always)]
+    pub fn eval_flat_row(&self, row_slice: &[f32], cmap: &[i32], votes_buf: &mut [u32]) -> i32 {
+        let nodes = &self.nodes;
+        let roots = &self.roots;
+        let n_trees = roots.len();
+        let n_classes = self.n_classes;
+        let missing_subst = self.missing_subst.as_deref();
+        let row_len = row_slice.len();
+        let prebaked = self.prebaked_single_schema;
+
+        #[inline(always)]
+        fn step_node(
+            node: FlatNode,
+            n: usize,
+            row_slice: &[f32],
+            row_len: usize,
+            cmap: &[i32],
+            prebaked: bool,
+            missing_subst: Option<&[f32]>,
+        ) -> usize {
+            let col = if prebaked {
+                node.feat
+            } else {
+                unsafe { *cmap.get_unchecked(node.feat as usize) }
+            };
+            let mut val = if col >= 0 && (col as usize) < row_len {
+                unsafe { *row_slice.get_unchecked(col as usize) }
+            } else {
+                f32::NAN
+            };
+            if val == f32::MAX {
+                if let Some(msub) = missing_subst {
+                    val = unsafe { *msub.get_unchecked(n) };
+                    if val <= node.thresh {
+                        node.left as usize
+                    } else {
+                        node.right as usize
+                    }
+                } else {
+                    node.missing_child as usize
+                }
+            } else if val <= node.thresh {
+                node.left as usize
+            } else {
+                node.right as usize
+            }
+        }
+
+        if n_trees == 1 {
+            let mut n = roots[0];
+            loop {
+                let node = unsafe { *nodes.get_unchecked(n) };
+                if node.left < 0 {
+                    return unsafe { *self.class_labels.get_unchecked(node.class_idx as usize) };
+                }
+                n = step_node(node, n, row_slice, row_len, cmap, prebaked, missing_subst);
+            }
+        }
+
+        // Exact majority early-exit for binary 2-class forests (lowest class_idx wins ties):
+        // class 0 wins iff v0 * 2 >= n_trees; class 1 wins iff v1 * 2 > n_trees.
+        if n_classes == 2 {
+            let need0 = n_trees.div_ceil(2) as u32;
+            let need1 = (n_trees / 2 + 1) as u32;
+            let mut v0 = 0u32;
+            let mut v1 = 0u32;
+            for &root in roots {
+                let mut n = root;
+                loop {
+                    let node = unsafe { *nodes.get_unchecked(n) };
+                    if node.left < 0 {
+                        if node.class_idx == 0 {
+                            v0 += 1;
+                            if v0 >= need0 {
+                                return self.class_labels[0];
+                            }
+                        } else {
+                            v1 += 1;
+                            if v1 >= need1 {
+                                return self.class_labels[1];
+                            }
+                        }
+                        break;
+                    }
+                    n = step_node(node, n, row_slice, row_len, cmap, prebaked, missing_subst);
+                }
+            }
+            return if v0 >= v1 {
+                self.class_labels[0]
+            } else {
+                self.class_labels[1]
+            };
+        }
+
+        votes_buf[..n_classes].fill(0);
+        for &root in roots {
+            let mut n = root;
+            loop {
+                let node = unsafe { *nodes.get_unchecked(n) };
+                if node.left < 0 {
+                    unsafe {
+                        *votes_buf.get_unchecked_mut(node.class_idx as usize) += 1;
+                    }
+                    break;
+                }
+                n = step_node(node, n, row_slice, row_len, cmap, prebaked, missing_subst);
+            }
+        }
+
+        let mut best_idx = 0usize;
+        let mut best_votes = votes_buf[0];
+        for c in 1..n_classes {
+            let v = votes_buf[c];
+            if v > best_votes {
+                best_votes = v;
+                best_idx = c;
+            }
+        }
+        unsafe { *self.class_labels.get_unchecked(best_idx) }
+    }
+}
+
 /// Safe Rust wrapper around `qupath_classify_rtrees_flat` for direct evaluation over mmap'd
 /// `.qprust` measurement buffers.
 #[allow(clippy::too_many_arguments)]
@@ -880,5 +1094,56 @@ mod tests {
                 assert_eq!(out_probs[i], 1.0);
             }
         }
+    }
+
+    #[test]
+    fn test_prepared_forest_binary_early_exit_and_tiebreak_parity() {
+        // 4-tree binary forest (even count tests exact 2-2 tie -> class 0 wins!):
+        // Tree 0: feat0 <= 1.0 -> c0 else c1
+        // Tree 1: feat0 <= 2.0 -> c0 else c1
+        // Tree 2: feat0 <= 3.0 -> c0 else c1
+        // Tree 3: feat0 <= 4.0 -> c0 else c1
+        let roots = [0i32, 3, 6, 9];
+        let feat = [0, -1, -1, 0, -1, -1, 0, -1, -1, 0, -1, -1];
+        let thresh = [1.0, 0.0, 0.0, 2.0, 0.0, 0.0, 3.0, 0.0, 0.0, 4.0, 0.0, 0.0];
+        let left = [1, -1, -1, 4, -1, -1, 7, -1, -1, 10, -1, -1];
+        let right = [2, -1, -1, 5, -1, -1, 8, -1, -1, 11, -1, -1];
+        let missing = [1, -1, -1, 5, -1, -1, 7, -1, -1, 11, -1, -1]; // 2 votes c0, 2 votes c1 -> tie -> c0
+        let class_idx = [0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1];
+        let labels = [10i32, 20i32];
+
+        let col_maps = [1i32];
+        let prep_single = PreparedForest::new(
+            1, &roots, &feat, &thresh, &left, &right, &missing, &class_idx, None, &labels, Some(&col_maps),
+        )
+        .unwrap();
+        let prep_multi = PreparedForest::new(
+            1, &roots, &feat, &thresh, &left, &right, &missing, &class_idx, None, &labels, None,
+        )
+        .unwrap();
+
+        let samples = [0.5f32, 1.5, 2.5, 3.5, 4.5, f32::NAN, f32::MAX];
+        let mut meas = Vec::new();
+        let mut offs = Vec::new();
+        let mut cnts = Vec::new();
+        for (i, &v) in samples.iter().enumerate() {
+            offs.push((i * 2) as i32);
+            cnts.push(2);
+            meas.push(0.0);
+            meas.push(v);
+        }
+        let expected = eval_rtrees_flat(
+            &meas, &offs, &cnts, None, 1, 1, &col_maps, &roots, &feat, &thresh, &left, &right,
+            &missing, &class_idx, None, &labels,
+        )
+        .unwrap();
+        let mut votes = [0u32; 2];
+        for (i, &exp) in expected.iter().enumerate() {
+            let row = &meas[i * 2..i * 2 + 2];
+            assert_eq!(prep_single.eval_flat_row(row, &col_maps, &mut votes), exp, "single mismatch at {i}");
+            assert_eq!(prep_multi.eval_flat_row(row, &col_maps, &mut votes), exp, "multi mismatch at {i}");
+        }
+        // Check exact tie-break (2.5 -> 2 votes c0, 2 votes c1 -> 10; 3.5 -> 1 vote c0, 3 votes c1 -> 20)
+        assert_eq!(expected, [10, 10, 10, 20, 20, 20, 10]);
     }
 }

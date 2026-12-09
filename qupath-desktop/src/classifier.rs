@@ -10,7 +10,7 @@
 //! - `CompositeClassifier` (nested sequential sub-classifiers with QuPath `PathClass` merging).
 //! - Automatic QuPath v0.5 <-> v0.6 intensity measurement name compatibility fallback.
 
-use qupath_rust_core::classify::eval_rtrees_flat;
+use qupath_rust_core::classify::PreparedForest;
 use qupath_rust_core::qpdata::{
     QpRustStore, KIND_ANNOTATION, KIND_CELL, KIND_DETECTION, KIND_TILE,
 };
@@ -658,26 +658,7 @@ pub fn run_classifier_on_store(
     }
     let is_composite = matches!(classifier, ParsedClassifier::Composite(_));
     let mut missing_set: BTreeSet<String> = BTreeSet::new();
-
-    // Pre-build flat row index tables ONCE per ObjectFilter across all RTrees leaves
-    struct FilterRows {
-        target_indices: Vec<usize>,
-        row_offsets: Vec<i32>,
-        row_counts: Vec<i32>,
-        row_schema_ids: Vec<i32>,
-    }
     let n_schemas = schemas.len().max(1);
-    let mut filter_rows_cache: HashMap<u8, FilterRows> = HashMap::new();
-    let filter_key = |f: ObjectFilter| -> u8 {
-        match f {
-            ObjectFilter::DetectionsAll => 0,
-            ObjectFilter::Cells => 1,
-            ObjectFilter::Tiles => 2,
-            ObjectFilter::DetectionsOnly => 3,
-            ObjectFilter::Annotations => 4,
-            ObjectFilter::All => 5,
-        }
-    };
 
     enum PreparedLeaf {
         Threshold {
@@ -690,12 +671,15 @@ pub fn run_classifier_on_store(
         },
         RTrees {
             filter: ObjectFilter,
-            /// Dense per-object predicted class ID (`-1` = none).
-            preds: Vec<i32>,
+            n_active: usize,
+            col_maps: Vec<i32>,
+            class_ids: Vec<i32>,
+            forest: PreparedForest,
         },
     }
 
     let meas = store.meas();
+    let mut max_rtrees_classes = 0usize;
     let mut prepared: Vec<PreparedLeaf> = Vec::with_capacity(leaves.len());
     for leaf in &leaves {
         match leaf {
@@ -762,34 +746,6 @@ pub fn run_classifier_on_store(
                         missing_set.insert(measurements[fi].clone());
                     }
                 }
-                let entry = filter_rows_cache.entry(filter_key(*filter)).or_insert_with(|| {
-                    let cap = objs.len();
-                    let mut target_indices = Vec::with_capacity(cap);
-                    let mut row_offsets = Vec::with_capacity(cap);
-                    let mut row_counts = Vec::with_capacity(cap);
-                    let mut row_schema_ids = Vec::with_capacity(cap);
-                    for (i, o) in objs.iter().enumerate() {
-                        if !filter.matches_kind(o.kind) {
-                            continue;
-                        }
-                        target_indices.push(i);
-                        if o.meas_schema_idx >= 0 && (o.meas_schema_idx as usize) < n_schemas {
-                            row_offsets.push(o.meas_off as i32);
-                            row_counts.push(o.meas_len as i32);
-                            row_schema_ids.push(o.meas_schema_idx);
-                        } else {
-                            row_offsets.push(-1);
-                            row_counts.push(0);
-                            row_schema_ids.push(-1);
-                        }
-                    }
-                    FilterRows {
-                        target_indices,
-                        row_offsets,
-                        row_counts,
-                        row_schema_ids,
-                    }
-                });
                 let class_ids: Vec<i32> = path_classes
                     .iter()
                     .map(|opt| {
@@ -798,40 +754,32 @@ pub fn run_classifier_on_store(
                             .unwrap_or(-1)
                     })
                     .collect();
-                let mut preds = vec![-1i32; objs.len()];
-                if !entry.target_indices.is_empty() {
-                    let labels = eval_rtrees_flat(
-                        meas,
-                        &entry.row_offsets,
-                        &entry.row_counts,
-                        if n_schemas > 1 {
-                            Some(entry.row_schema_ids.as_slice())
-                        } else {
-                            None
-                        },
-                        n_schemas,
-                        n_active,
-                        &col_maps,
-                        &forest.tree_roots,
-                        &forest.node_feat,
-                        &forest.node_thresh,
-                        &forest.node_left,
-                        &forest.node_right,
-                        &forest.node_missing_child,
-                        &forest.node_class_idx,
-                        forest.node_missing_subst.as_deref(),
-                        &forest.class_labels,
-                    )
-                    .map_err(|rc| format!("Native RTrees classifier evaluation failed (code {rc})"))?;
-                    for (&obj_i, &lbl) in entry.target_indices.iter().zip(labels.iter()) {
-                        if lbl >= 0 && (lbl as usize) < class_ids.len() {
-                            preds[obj_i] = class_ids[lbl as usize];
-                        }
-                    }
-                }
+                let single_cmap = if n_schemas == 1 {
+                    Some(col_maps.as_slice())
+                } else {
+                    None
+                };
+                let prep_forest = PreparedForest::new(
+                    n_active,
+                    &forest.tree_roots,
+                    &forest.node_feat,
+                    &forest.node_thresh,
+                    &forest.node_left,
+                    &forest.node_right,
+                    &forest.node_missing_child,
+                    &forest.node_class_idx,
+                    forest.node_missing_subst.as_deref(),
+                    &forest.class_labels,
+                    single_cmap,
+                )
+                .map_err(|rc| format!("Native RTrees classifier preparation failed (code {rc})"))?;
+                max_rtrees_classes = max_rtrees_classes.max(prep_forest.n_classes());
                 prepared.push(PreparedLeaf::RTrees {
                     filter: *filter,
-                    preds,
+                    n_active,
+                    col_maps,
+                    class_ids,
+                    forest: prep_forest,
                 });
             }
             ParsedClassifier::Composite(_) => {}
@@ -849,31 +797,45 @@ pub fn run_classifier_on_store(
     }
 
     qupath_rust_core::init_rayon_once();
-    const CHUNK: usize = 8192;
+    const CHUNK: usize = 4096;
     let reset_existing = !is_composite;
+    let meas_total = meas.len();
 
-    // Phase 1: Fused parallel pass over 8,192-object chunks.
-    // Single-positive and unclassified objects write directly into `live_idx` with 0 HashMap lookups;
-    // multi-marker objects intern their ordered class sequence per chunk via sentinel `-(local_id) - 2`.
+    // Phase 1: Fused single-pass parallel evaluation over 4,096-object chunks.
+    // Every RTrees + Threshold leaf runs on each cell while its measurement slice sits hot in L1
+    // cache (eliminating 8-9 full scans of the 370 MiB measurement buffer + 40+ MiB scratch Vecs!).
     let chunk_results: Vec<(usize, Vec<Vec<i32>>)> = objs
         .par_chunks(CHUNK)
         .zip(live_idx.par_chunks_mut(CHUNK))
-        .enumerate()
-        .map(|(chunk_idx, (obj_chunk, out_chunk))| {
-            let base = chunk_idx * CHUNK;
+        .map(|(obj_chunk, out_chunk)| {
             let mut touched_cnt = 0usize;
             let mut combo_map: HashMap<Vec<i32>, u32> = HashMap::new();
             let mut combos: Vec<Vec<i32>> = Vec::new();
             let mut seq: Vec<i32> = Vec::with_capacity(prepared.len().min(16));
+            let mut votes_buf: Vec<u32> = vec![0u32; max_rtrees_classes.max(1)];
 
-            for (local_i, (o, out_slot)) in obj_chunk.iter().zip(out_chunk.iter_mut()).enumerate() {
+            for (o, out_slot) in obj_chunk.iter().zip(out_chunk.iter_mut()) {
                 if !kind_matches_any[o.kind as usize] {
                     continue;
                 }
-                let global_i = base + local_i;
                 let mut cur = -1i32;
                 let mut obj_touched = reset_existing;
                 seq.clear();
+
+                // Resolve cell's measurement slice ONCE for all leaves in this composite classifier
+                let sid = o.meas_schema_idx;
+                let has_valid_row = sid >= 0 && (sid as usize) < n_schemas;
+                let row_slice: &[f32] = if has_valid_row {
+                    let off_u = o.meas_off as usize;
+                    let end_u = off_u.saturating_add(o.meas_len as usize).min(meas_total);
+                    if off_u <= end_u {
+                        &meas[off_u..end_u]
+                    } else {
+                        &[]
+                    }
+                } else {
+                    &[]
+                };
 
                 for leaf in &prepared {
                     let add_id = match leaf {
@@ -885,29 +847,19 @@ pub fn run_classifier_on_store(
                             equals_id,
                             above_id,
                         } => {
-                            if !filter.matches_kind(o.kind) {
+                            if !filter.matches_kind(o.kind) || !has_valid_row {
                                 -1
-                            } else {
-                                let sid = o.meas_schema_idx;
-                                if sid >= 0 && (sid as usize) < col_per_schema.len() {
-                                    let col = col_per_schema[sid as usize];
-                                    if col >= 0 && (col as u32) < o.meas_len {
-                                        let off = (o.meas_off as usize) + (col as usize);
-                                        if let Some(&raw_v) = meas.get(off) {
-                                            let val = raw_v as f64;
-                                            if val.is_finite() {
-                                                if val > *threshold {
-                                                    *above_id
-                                                } else if val < *threshold {
-                                                    *below_id
-                                                } else {
-                                                    *equals_id
-                                                }
-                                            } else {
-                                                -1
-                                            }
+                            } else if (sid as usize) < col_per_schema.len() {
+                                let col = col_per_schema[sid as usize];
+                                if col >= 0 && (col as usize) < row_slice.len() {
+                                    let val = unsafe { *row_slice.get_unchecked(col as usize) } as f64;
+                                    if val.is_finite() {
+                                        if val > *threshold {
+                                            *above_id
+                                        } else if val < *threshold {
+                                            *below_id
                                         } else {
-                                            -1
+                                            *equals_id
                                         }
                                     } else {
                                         -1
@@ -915,13 +867,32 @@ pub fn run_classifier_on_store(
                                 } else {
                                     -1
                                 }
-                            }
-                        }
-                        PreparedLeaf::RTrees { filter, preds } => {
-                            if filter.matches_kind(o.kind) {
-                                preds[global_i]
                             } else {
                                 -1
+                            }
+                        }
+                        PreparedLeaf::RTrees {
+                            filter,
+                            n_active,
+                            col_maps,
+                            class_ids,
+                            forest,
+                        } => {
+                            if !filter.matches_kind(o.kind) || !has_valid_row {
+                                -1
+                            } else {
+                                let cmap = if *n_active == 0 {
+                                    &[][..]
+                                } else {
+                                    let s = sid as usize;
+                                    &col_maps[s * *n_active..(s + 1) * *n_active]
+                                };
+                                let lbl = forest.eval_flat_row(row_slice, cmap, &mut votes_buf);
+                                if lbl >= 0 && (lbl as usize) < class_ids.len() {
+                                    class_ids[lbl as usize]
+                                } else {
+                                    -1
+                                }
                             }
                         }
                     };

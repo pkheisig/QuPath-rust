@@ -921,7 +921,7 @@ export class WebGLSlideCanvas {
   private isRawViewportCovering(ix0: number, iy0: number, ix1: number, iy1: number, desiredDs: number): boolean {
     const rv = this.rawViewport;
     if (!rv) return false;
-    if (rv.ds > desiredDs * 1.45) return false;
+    if (rv.ds > desiredDs * 2.05) return false;
     const tol = 2.0;
     return rv.rect.minX <= ix0 + tol && rv.rect.maxX >= ix1 - tol && rv.rect.minY <= iy0 + tol && rv.rect.maxY >= iy1 - tol;
   }
@@ -970,14 +970,21 @@ export class WebGLSlideCanvas {
     const [tx0, ty0, tx1, ty1] = this.tileRange(target, { minX: x0 * ds, minY: y0 * ds, maxX: x1 * ds, maxY: y1 * ds });
     if ((tx1 - tx0 + 1) * (ty1 - ty0 + 1) > 64) return false;
 
-    // Cap raw multi-channel texture to 1280px max dim (10ch F16 ~10-14 MiB -> ~20 ms upload!)
+    // Keep raw multi-channel payload <= 10 MiB (~40-55 ms initial load, 0 ms live GPU B&C edits
+    // thereafter!) by scaling dimensions to both a 1024px edge cap and a 10 MiB pixel budget.
     const rawOutW = Math.ceil((lw * ds) / this.camera.ds);
     const rawOutH = Math.ceil((lh * ds) / this.camera.ds);
-    let outW = Math.max(1, Math.min(1280, this.maxTextureSize, lw, rawOutW));
-    let outH = Math.max(1, Math.min(1280, this.maxTextureSize, lh, rawOutH));
+    let outW = Math.max(1, Math.min(1024, this.maxTextureSize, lw, rawOutW));
+    let outH = Math.max(1, Math.min(1024, this.maxTextureSize, lh, rawOutH));
     const maxDim = Math.max(outW, outH);
-    if (maxDim > 1280) {
-      const sc = 1280 / maxDim;
+    if (maxDim > 1024) {
+      const sc = 1024 / maxDim;
+      outW = Math.max(1, Math.round(outW * sc));
+      outH = Math.max(1, Math.round(outH * sc));
+    }
+    const maxPix = Math.floor((10 * 1024 * 1024) / Math.max(1, this.display.channels.length * 2));
+    if (outW * outH > maxPix && maxPix > 0) {
+      const sc = Math.sqrt(maxPix / (outW * outH));
       outW = Math.max(1, Math.round(outW * sc));
       outH = Math.max(1, Math.round(outH * sc));
     }
