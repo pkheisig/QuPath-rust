@@ -845,4 +845,141 @@ mod tests {
             15.0 * ds * ds
         );
     }
+
+    #[test]
+    fn threshold_overview_contours_matches_reference_on_random_masks() {
+        // Independent straightforward reference contour builder (pixel-by-pixel directed edges,
+        // no u64 skip, no bbox pre-reject) to verify exact parity across border-touching shapes,
+        // holes, specks, diagonal touches, and min_area filtering.
+        fn reference_contours(
+            mask: &[u8],
+            w: usize,
+            h: usize,
+            min_area_px: f64,
+            ds: f64,
+        ) -> Vec<Ring> {
+            let gw = w + 1;
+            let gh = h + 1;
+            let mut edges = vec![0u8; gw * gh];
+            let at = |x: isize, y: isize| -> bool {
+                x >= 0 && y >= 0 && (x as usize) < w && (y as usize) < h
+                    && mask[(y as usize) * w + (x as usize)] != 0
+            };
+            for y in 0..h {
+                for x in 0..w {
+                    if !at(x as isize, y as isize) {
+                        continue;
+                    }
+                    if !at(x as isize, y as isize - 1) {
+                        edges[y * gw + x] |= 1; // E
+                    }
+                    if !at(x as isize + 1, y as isize) {
+                        edges[y * gw + (x + 1)] |= 2; // S
+                    }
+                    if !at(x as isize, y as isize + 1) {
+                        edges[(y + 1) * gw + (x + 1)] |= 4; // W
+                    }
+                    if !at(x as isize - 1, y as isize) {
+                        edges[(y + 1) * gw + x] |= 8; // N
+                    }
+                }
+            }
+            const DX: [isize; 4] = [1, 0, -1, 0];
+            const DY: [isize; 4] = [0, 1, 0, -1];
+            let mut exteriors: Vec<(Ring, f64)> = Vec::new();
+            let ds_f = ds as f32;
+            for sy in 0..gh {
+                for sx in 0..gw {
+                    while edges[sy * gw + sx] != 0 {
+                        let first_dir = edges[sy * gw + sx].trailing_zeros() as usize;
+                        edges[sy * gw + sx] &= !(1u8 << first_dir);
+                        let mut cx = (sx as isize + DX[first_dir]) as usize;
+                        let mut cy = (sy as isize + DY[first_dir]) as usize;
+                        let mut prev_dir = first_dir;
+                        let mut corners: Ring = Vec::new();
+                        let mut steps = 0usize;
+                        let max_steps = (gw * gh * 4).max(16);
+                        while (cx != sx || cy != sy) && steps < max_steps {
+                            steps += 1;
+                            let bits = edges[cy * gw + cx];
+                            if bits == 0 {
+                                break;
+                            }
+                            let right_dir = (prev_dir + 1) & 3;
+                            let next_dir = if (bits & (1u8 << right_dir)) != 0 {
+                                right_dir
+                            } else if (bits & (1u8 << prev_dir)) != 0 {
+                                prev_dir
+                            } else {
+                                bits.trailing_zeros() as usize
+                            };
+                            edges[cy * gw + cx] &= !(1u8 << next_dir);
+                            if next_dir != prev_dir {
+                                corners.push([cx as f32 * ds_f, cy as f32 * ds_f]);
+                            }
+                            cx = (cx as isize + DX[next_dir]) as usize;
+                            cy = (cy as isize + DY[next_dir]) as usize;
+                            prev_dir = next_dir;
+                        }
+                        if first_dir != prev_dir {
+                            corners.push([sx as f32 * ds_f, sy as f32 * ds_f]);
+                        }
+                        if corners.len() >= 3 {
+                            let signed = ring_signed_area(&corners);
+                            if signed > 0.0 && signed >= min_area_px {
+                                let sm = simplify_ring_rdp(&corners, (ds * 0.5) as f32);
+                                if sm.len() >= 3 {
+                                    exteriors.push((sm, signed));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            exteriors.sort_by(|a, b| b.1.total_cmp(&a.1));
+            exteriors.into_iter().map(|(r, _)| r).collect()
+        }
+
+        let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next_u8 = || -> u8 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed & 0xFF) as u8
+        };
+
+        for &(w, h, density, min_area, ds) in &[
+            (23usize, 19usize, 140u8, 0.0f64, 2.0f64),
+            (64, 48, 120, 32.0, 4.0),
+            (17, 33, 210, 12.0, 1.0), // dense border-touching + interior holes
+            (31, 29, 45, 8.0, 3.0),   // sparse specks
+        ] {
+            let mut raw = vec![0u8; w * h];
+            let mut bin = vec![0u8; w * h];
+            for i in 0..w * h {
+                let v = next_u8();
+                raw[i] = v;
+                if v >= density {
+                    bin[i] = 1;
+                }
+            }
+            let ov = make_u8_overview(w, h, raw);
+            let (got, holes) =
+                threshold_overview_contours(&ov, 0, density as f64, min_area, ds).unwrap();
+            let expected = reference_contours(&bin, w, h, min_area, ds);
+            assert_eq!(holes, vec![false; got.len()]);
+            assert_eq!(
+                got.len(),
+                expected.len(),
+                "ring count mismatch on {w}x{h} density={density} min_area={min_area}"
+            );
+            for (ri, (g, e)) in got.iter().zip(expected.iter()).enumerate() {
+                assert!(
+                    (ring_signed_area(g) - ring_signed_area(e)).abs() < 1e-3,
+                    "ring {ri} area mismatch on {w}x{h}"
+                );
+                assert_eq!(g, e, "ring {ri} vertex mismatch on {w}x{h}");
+            }
+        }
+    }
 }

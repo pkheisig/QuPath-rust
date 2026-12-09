@@ -1340,6 +1340,43 @@ fn csv_escape_owned(s: &str) -> String {
 /// Rayon-parallel, zero-per-float-allocation chunked streaming CSV export.
 /// Formats 417k cells x 220 columns across all CPU cores in bounded waves (~50x faster than
 /// single-threaded `format!()` while capping peak scratch RAM to ~30 MiB instead of 775 MiB).
+#[inline(always)]
+fn push_f32_csv(s: &mut String, v: f32, blank_non_finite: bool) {
+    use std::fmt::Write as _;
+    if !v.is_finite() {
+        if !blank_non_finite {
+            let _ = write!(s, "{v}");
+        }
+        return;
+    }
+    if v == 0.0 {
+        if v.is_sign_negative() {
+            s.push_str("-0");
+        } else {
+            s.push('0');
+        }
+        return;
+    }
+    if v.fract() == 0.0 && (-16_777_216.0..=16_777_216.0).contains(&v) {
+        let mut n = v as i32;
+        if n < 0 {
+            s.push('-');
+            n = -n;
+        }
+        let mut tmp = [0u8; 12];
+        let mut k = tmp.len();
+        while n > 0 {
+            k -= 1;
+            tmp[k] = b'0' + (n % 10) as u8;
+            n /= 10;
+        }
+        // SAFETY: `tmp[k..]` contains only ASCII digits '0'..='9'.
+        s.push_str(unsafe { std::str::from_utf8_unchecked(&tmp[k..]) });
+        return;
+    }
+    let _ = write!(s, "{v}");
+}
+
 fn stream_export_csv(
     out: &mut TcpStream,
     state: &AppState,
@@ -1522,35 +1559,6 @@ fn stream_export_csv(
             }
         };
 
-        #[inline(always)]
-        fn push_f32_csv(s: &mut String, v: f32) {
-            if !v.is_finite() {
-                return;
-            }
-            if v == 0.0 {
-                s.push('0');
-                return;
-            }
-            if v.fract() == 0.0 && (-16_777_216.0..=16_777_216.0).contains(&v) {
-                let mut n = v as i32;
-                if n < 0 {
-                    s.push('-');
-                    n = -n;
-                }
-                let mut tmp = [0u8; 12];
-                let mut k = tmp.len();
-                while n > 0 {
-                    k -= 1;
-                    tmp[k] = b'0' + (n % 10) as u8;
-                    n /= 10;
-                }
-                // SAFETY: `tmp[k..]` contains only ASCII digits '0'..='9'.
-                s.push_str(unsafe { std::str::from_utf8_unchecked(&tmp[k..]) });
-                return;
-            }
-            let _ = write!(s, "{v}");
-        }
-
         const WAVE_OBJS: usize = 32_768;
         const PAR_CHUNK: usize = 2_048;
         // Double-buffered pipeline: Rayon formats wave N+1 while the socket sends wave N.
@@ -1599,11 +1607,11 @@ fn stream_export_csv(
                                 s.push(',');
                                 s.push_str(cname);
                                 s.push(',');
-                                push_f32_csv(&mut s, o.centroid_x);
+                                push_f32_csv(&mut s, o.centroid_x, false);
                                 s.push(',');
-                                push_f32_csv(&mut s, o.centroid_y);
+                                push_f32_csv(&mut s, o.centroid_y, false);
                                 s.push(',');
-                                push_f32_csv(&mut s, o.area);
+                                push_f32_csv(&mut s, o.area, false);
 
                                 if o.meas_schema_idx >= 0
                                     && (o.meas_schema_idx as usize) < prod_maps.len()
@@ -1615,7 +1623,7 @@ fn stream_export_csv(
                                         s.push(',');
                                         if let Some(sc_idx) = src_col {
                                             if sc_idx < len && off + sc_idx < prod_meas.len() {
-                                                push_f32_csv(&mut s, prod_meas[off + sc_idx]);
+                                                push_f32_csv(&mut s, prod_meas[off + sc_idx], true);
                                             }
                                         }
                                     }
@@ -1712,5 +1720,38 @@ mod tests {
         assert_eq!(&c[..4], b"17\r\n");
         assert_eq!(&c[4..c.len() - 2], &f[..]);
         assert_eq!(&c[c.len() - 2..], b"\r\n");
+    }
+
+    #[test]
+    fn push_f32_csv_matches_display_for_edge_values() {
+        let cases = [
+            0.0f32,
+            -0.0f32,
+            1.0,
+            -1.0,
+            42.0,
+            -16_777_216.0,
+            16_777_216.0,
+            16_777_218.0,
+            0.125,
+            -0.1,
+            1.23456e-7,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+        ];
+        for v in cases {
+            let mut fixed = String::new();
+            push_f32_csv(&mut fixed, v, false);
+            assert_eq!(fixed, format!("{v}"), "fixed column mismatch for {v:?}");
+
+            let mut meas = String::new();
+            push_f32_csv(&mut meas, v, true);
+            if v.is_finite() {
+                assert_eq!(meas, format!("{v}"), "meas column mismatch for {v:?}");
+            } else {
+                assert_eq!(meas, "", "non-finite meas must be blank for {v:?}");
+            }
+        }
     }
 }

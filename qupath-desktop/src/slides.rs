@@ -1659,7 +1659,7 @@ impl SlideManager {
         // - Root object
         // - Live annotations (added / updated / deleted / subtracted)
         // - Existing detections/cells/tiles with live `object_class_overrides` (zero-copy from mmap!)
-        let (snap_gen, base_store, meta_bytes, objects, extra_verts, extra_wkb) =
+        let (snap_gen, base_store, use_base_geom, meta_bytes, objects, extra_verts, extra_wkb) =
             build_updated_qprust_payload(slide)?;
         let n_objects = objects.len();
 
@@ -1677,7 +1677,11 @@ impl SlideManager {
         ));
         let (base_verts, base_wkb, base_meas): (&[f32], &[u8], &[f32]) =
             if let Some(ref s) = base_store {
-                (s.verts(), s.wkb(), s.meas())
+                if use_base_geom {
+                    (s.verts(), s.wkb(), s.meas())
+                } else {
+                    (&[], &[], s.meas())
+                }
             } else {
                 (&[], &[], &[])
             };
@@ -2320,11 +2324,18 @@ pub fn subtract_artefact_from_annotations(
 type UpdatedStorePayload = (
     u64,
     Option<Arc<QpRustStore>>,
+    bool,
     Vec<u8>,
     Vec<CompactObject>,
     Vec<f32>,
     Vec<u8>,
 );
+
+/// Maximum dead annotation geometry (bytes) tolerated in `.qprust` before `save_slide`
+/// automatically compacts live non-annotation `verts`/`wkb` (while still streaming `base_meas`
+/// zero-copy from mmap). Keeps repeated saves of large tissue rings bounded without paying RAM
+/// copy overhead on normal saves.
+const SAVE_DEAD_GEOM_COMPACT_BYTES: usize = 4 * 1024 * 1024;
 
 fn build_updated_qprust_payload(slide: &OpenedSlide) -> Result<UpdatedStorePayload, String> {
     let store_opt = slide.store.read().clone();
@@ -2352,12 +2363,50 @@ fn build_updated_qprust_payload(slide: &OpenedSlide) -> Result<UpdatedStorePaylo
         .iter()
         .map(|a| a.rings.first().map_or(0, |r| r.len() * 2))
         .sum();
-    let base_verts_len = store_opt.as_ref().map_or(0, |s| s.verts().len());
-    let base_wkb_len = store_opt.as_ref().map_or(0, |s| s.wkb().len());
+    let raw_base_verts_len = store_opt.as_ref().map_or(0, |s| s.verts().len());
+    let raw_base_wkb_len = store_opt.as_ref().map_or(0, |s| s.wkb().len());
+
+    // Decide whether to stream `base_verts`/`base_wkb` zero-copy or compact orphaned annotation
+    // geometry (e.g. after repeated saves of huge 262k-vertex tissue masks).
+    let (use_base_geom, live_non_ann_verts, live_non_ann_wkb) = if let Some(ref s) = store_opt {
+        let mut used_v = 0usize;
+        let mut used_w = 0usize;
+        for o in s.objects() {
+            if o.kind == KIND_ROOT || o.kind == KIND_ANNOTATION {
+                continue;
+            }
+            match o.roi_kind {
+                ROI_NONE => {}
+                ROI_WKB_GEOMETRY => used_w = used_w.saturating_add(o.roi_len as usize),
+                _ => used_v = used_v.saturating_add(o.roi_len as usize),
+            }
+            match o.nuc_kind {
+                ROI_NONE => {}
+                ROI_WKB_GEOMETRY => used_w = used_w.saturating_add(o.nuc_len as usize),
+                _ => used_v = used_v.saturating_add(o.nuc_len as usize),
+            }
+        }
+        let dead_v_bytes = raw_base_verts_len.saturating_sub(used_v).saturating_mul(4);
+        let dead_w_bytes = raw_base_wkb_len.saturating_sub(used_w);
+        let near_u32_cap = raw_base_verts_len > (u32::MAX as usize) - 64 * 1024 * 1024
+            || raw_base_wkb_len > (u32::MAX as usize) - 64 * 1024 * 1024;
+        let should_compact =
+            dead_v_bytes.saturating_add(dead_w_bytes) > SAVE_DEAD_GEOM_COMPACT_BYTES || near_u32_cap;
+        (!should_compact, used_v, used_w)
+    } else {
+        (true, 0, 0)
+    };
+
+    let base_verts_len = if use_base_geom { raw_base_verts_len } else { 0 };
+    let base_wkb_len = if use_base_geom { raw_base_wkb_len } else { 0 };
     let cap_objs = store_opt.as_ref().map_or(0, |s| s.objects().len()) + live.annotations.len() + 1;
     let mut objects = Vec::with_capacity(cap_objs);
-    let mut extra_verts: Vec<f32> = Vec::with_capacity(ann_verts_est);
-    let mut extra_wkb: Vec<u8> = Vec::with_capacity(64 * 1024);
+    let mut extra_verts: Vec<f32> = Vec::with_capacity(
+        ann_verts_est + if use_base_geom { 0 } else { live_non_ann_verts },
+    );
+    let mut extra_wkb: Vec<u8> = Vec::with_capacity(
+        (64 * 1024) + if use_base_geom { 0 } else { live_non_ann_wkb },
+    );
 
     // 1. Root object (index 0)
     let (root_hi, root_lo) = store_opt
@@ -2478,15 +2527,19 @@ fn build_updated_qprust_payload(slide: &OpenedSlide) -> Result<UpdatedStorePaylo
         });
     }
 
-    // 3. Copy all detection/cell/tile headers with updated `class_idx` — existing `roi_off`,
-    //    `nuc_off`, and `meas_off` stay 100% valid against `base_verts` / `base_wkb` / `base_meas`
-    //    so zero vertex/WKB/measurement bytes are copied in RAM!
+    // 3. Copy all detection/cell/tile headers with updated `class_idx`. When `use_base_geom` is
+    //    true, existing `roi_off`, `nuc_off`, and `meas_off` stay 100% valid against mmap'd
+    //    `base_verts`/`base_wkb`/`base_meas` (zero RAM copy). When dead annotation geometry
+    //    exceeded `SAVE_DEAD_GEOM_COMPACT_BYTES`, compact only live non-annotation geometry into
+    //    `extra_verts`/`extra_wkb` while still streaming `base_meas` zero-copy from mmap.
     if let Some(ref s) = store_opt {
         let overrides = if live.object_class_overrides.len() == s.objects().len() {
             Some(live.object_class_overrides.as_slice())
         } else {
             None
         };
+        let old_verts = s.verts();
+        let old_wkb = s.wkb();
         for (i, o) in s.objects().iter().enumerate() {
             if o.kind == KIND_ROOT || o.kind == KIND_ANNOTATION {
                 continue;
@@ -2496,6 +2549,51 @@ fn build_updated_qprust_payload(slide: &OpenedSlide) -> Result<UpdatedStorePaylo
             copy.class_idx = overrides
                 .and_then(|ov| ov.get(i).copied())
                 .unwrap_or(o.class_idx);
+
+            if !use_base_geom {
+                match o.roi_kind {
+                    ROI_NONE => {}
+                    ROI_WKB_GEOMETRY => {
+                        let off = o.roi_off as usize;
+                        let len = o.roi_len as usize;
+                        if len > 0 && off.saturating_add(len) <= old_wkb.len() {
+                            copy.roi_off = u32::try_from(extra_wkb.len())
+                                .map_err(|_| "compacted WKB buffer exceeds 4 GiB offset limit".to_string())?;
+                            extra_wkb.extend_from_slice(&old_wkb[off..off + len]);
+                        }
+                    }
+                    _ => {
+                        let off = o.roi_off as usize;
+                        let len = o.roi_len as usize;
+                        if len > 0 && off.saturating_add(len) <= old_verts.len() {
+                            copy.roi_off = u32::try_from(extra_verts.len())
+                                .map_err(|_| "compacted vertex buffer exceeds 4 GiB f32 offset limit".to_string())?;
+                            extra_verts.extend_from_slice(&old_verts[off..off + len]);
+                        }
+                    }
+                }
+                match o.nuc_kind {
+                    ROI_NONE => {}
+                    ROI_WKB_GEOMETRY => {
+                        let off = o.nuc_off as usize;
+                        let len = o.nuc_len as usize;
+                        if len > 0 && off.saturating_add(len) <= old_wkb.len() {
+                            copy.nuc_off = u32::try_from(extra_wkb.len())
+                                .map_err(|_| "compacted WKB buffer exceeds 4 GiB offset limit".to_string())?;
+                            extra_wkb.extend_from_slice(&old_wkb[off..off + len]);
+                        }
+                    }
+                    _ => {
+                        let off = o.nuc_off as usize;
+                        let len = o.nuc_len as usize;
+                        if len > 0 && off.saturating_add(len) <= old_verts.len() {
+                            copy.nuc_off = u32::try_from(extra_verts.len())
+                                .map_err(|_| "compacted vertex buffer exceeds 4 GiB f32 offset limit".to_string())?;
+                            extra_verts.extend_from_slice(&old_verts[off..off + len]);
+                        }
+                    }
+                }
+            }
             objects.push(copy);
         }
     }
@@ -2504,5 +2602,5 @@ fn build_updated_qprust_payload(slide: &OpenedSlide) -> Result<UpdatedStorePaylo
     new_meta.classes = classes;
     new_meta.names = names;
     let meta_bytes = serde_json::to_vec(&new_meta).unwrap_or_else(|_| b"{}".to_vec());
-    Ok((snap_gen, store_opt, meta_bytes, objects, extra_verts, extra_wkb))
+    Ok((snap_gen, store_opt, use_base_geom, meta_bytes, objects, extra_verts, extra_wkb))
 }

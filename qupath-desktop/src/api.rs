@@ -2069,24 +2069,62 @@ fn handle_slide_measurements(slide: &OpenedSlide, query: &str) -> ApiResponse {
         }
     }
 
+    // Precompute deduplicated last-occurrence column indices per schema only if a schema contains
+    // duplicate names (matches `BTreeMap::insert` semantics with zero overhead for unique schemas).
+    let schema_dedup: Vec<Option<Vec<usize>>> = meta
+        .measSchemas
+        .iter()
+        .map(|sc| {
+            let mut last_idx: HashMap<&str, usize> = HashMap::with_capacity(sc.len());
+            let mut has_dup = false;
+            for (j, name) in sc.iter().enumerate() {
+                if last_idx.insert(name.as_str(), j).is_some() {
+                    has_dup = true;
+                }
+            }
+            if !has_dup {
+                None
+            } else {
+                let mut keep: Vec<usize> = last_idx.into_values().collect();
+                keep.sort_unstable();
+                Some(keep)
+            }
+        })
+        .collect();
+
     struct MeasValuesWire<'a> {
         schema: &'a [String],
         slice: &'a [f32],
+        dedup: Option<&'a [usize]>,
     }
     impl<'a> serde::Serialize for MeasValuesWire<'a> {
         fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
             use serde::ser::SerializeMap;
             let len = self.slice.len().min(self.schema.len());
-            let mut map = serializer.serialize_map(Some(len))?;
-            for j in 0..len {
-                let v = self.slice[j];
-                if v.is_finite() {
-                    map.serialize_entry(&self.schema[j], &v)?;
-                } else {
-                    map.serialize_entry(&self.schema[j], &None::<f32>)?;
+            if let Some(keep) = self.dedup {
+                let count = keep.iter().take_while(|&&j| j < len).count();
+                let mut map = serializer.serialize_map(Some(count))?;
+                for &j in &keep[..count] {
+                    let v = self.slice[j];
+                    if v.is_finite() {
+                        map.serialize_entry(&self.schema[j], &(v as f64))?;
+                    } else {
+                        map.serialize_entry(&self.schema[j], &None::<f64>)?;
+                    }
                 }
+                map.end()
+            } else {
+                let mut map = serializer.serialize_map(Some(len))?;
+                for j in 0..len {
+                    let v = self.slice[j];
+                    if v.is_finite() {
+                        map.serialize_entry(&self.schema[j], &(v as f64))?;
+                    } else {
+                        map.serialize_entry(&self.schema[j], &None::<f64>)?;
+                    }
+                }
+                map.end()
             }
-            map.end()
         }
     }
 
@@ -2097,9 +2135,9 @@ fn handle_slide_measurements(slide: &OpenedSlide, query: &str) -> ApiResponse {
         kind: &'static str,
         name: Option<&'a str>,
         class_name: Option<&'a str>,
-        centroid_x: f32,
-        centroid_y: f32,
-        area_px: f32,
+        centroid_x: f64,
+        centroid_y: f64,
+        area_px: f64,
         values: MeasValuesWire<'a>,
     }
 
@@ -2127,20 +2165,25 @@ fn handle_slide_measurements(slide: &OpenedSlide, query: &str) -> ApiResponse {
         } else {
             None
         };
-        let (schema, slice) = if o.meas_schema_idx >= 0 {
-            if let Some(sc) = meta.measSchemas.get(o.meas_schema_idx as usize) {
+        let (schema, slice, dedup) = if o.meas_schema_idx >= 0 {
+            let sid = o.meas_schema_idx as usize;
+            if let Some(sc) = meta.measSchemas.get(sid) {
                 let off = o.meas_off as usize;
                 let len = (o.meas_len as usize).min(sc.len());
                 if off + len <= meas_buf.len() {
-                    (sc.as_slice(), &meas_buf[off..off + len])
+                    (
+                        sc.as_slice(),
+                        &meas_buf[off..off + len],
+                        schema_dedup.get(sid).and_then(|d| d.as_deref()),
+                    )
                 } else {
-                    (empty_schema, empty_slice)
+                    (empty_schema, empty_slice, None)
                 }
             } else {
-                (empty_schema, empty_slice)
+                (empty_schema, empty_slice, None)
             }
         } else {
-            (empty_schema, empty_slice)
+            (empty_schema, empty_slice, None)
         };
         rows.push(MeasRowWire {
             idx: i,
@@ -2148,10 +2191,10 @@ fn handle_slide_measurements(slide: &OpenedSlide, query: &str) -> ApiResponse {
             kind: kind_to_str(o.kind),
             name,
             class_name,
-            centroid_x: o.centroid_x,
-            centroid_y: o.centroid_y,
-            area_px: o.area,
-            values: MeasValuesWire { schema, slice },
+            centroid_x: o.centroid_x as f64,
+            centroid_y: o.centroid_y as f64,
+            area_px: o.area as f64,
+            values: MeasValuesWire { schema, slice, dedup },
         });
     }
 

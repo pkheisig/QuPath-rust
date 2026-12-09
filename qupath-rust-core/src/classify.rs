@@ -410,33 +410,77 @@ impl PreparedForest {
 
         if let Some(dom_cmap) = dominant_schema_col_map {
             if dom_cmap.len() >= n_active && !nodes.is_empty() {
-                let mut resolve = vec![0usize; nodes.len()];
+                // Only inspect nodes reachable from `view.roots` (matching `build_forest_view`'s
+                // validation scope so unreachable garbage nodes can never panic).
+                let mut reachable = vec![false; nodes.len()];
+                let mut stack: Vec<usize> = Vec::with_capacity(view.roots.len().max(16));
                 let mut ok = true;
-                for i in 0..nodes.len() {
-                    let mut cur = i;
-                    let mut steps = 0usize;
-                    while nodes[cur].left >= 0 {
-                        let col = dom_cmap[nodes[cur].feat as usize];
-                        if col >= 0 {
-                            break;
-                        }
-                        cur = nodes[cur].right as usize;
-                        steps += 1;
-                        if steps >= nodes.len() {
+                for &r in &view.roots {
+                    if r >= nodes.len() {
+                        ok = false;
+                        break;
+                    }
+                    if !reachable[r] {
+                        reachable[r] = true;
+                        stack.push(r);
+                    }
+                }
+                while ok {
+                    let Some(idx) = stack.pop() else { break };
+                    let nd = nodes[idx];
+                    if nd.left >= 0 {
+                        let Ok(li) = usize::try_from(nd.left) else { ok = false; break; };
+                        let Ok(ri) = usize::try_from(nd.right) else { ok = false; break; };
+                        let Ok(fi) = usize::try_from(nd.feat) else { ok = false; break; };
+                        if li >= nodes.len() || ri >= nodes.len() || fi >= dom_cmap.len() {
                             ok = false;
                             break;
                         }
+                        if !reachable[li] {
+                            reachable[li] = true;
+                            stack.push(li);
+                        }
+                        if !reachable[ri] {
+                            reachable[ri] = true;
+                            stack.push(ri);
+                        }
                     }
-                    if !ok {
-                        break;
+                }
+
+                let mut resolve = vec![0usize; nodes.len()];
+                if ok {
+                    for i in 0..nodes.len() {
+                        if !reachable[i] {
+                            continue;
+                        }
+                        let mut cur = i;
+                        let mut steps = 0usize;
+                        while nodes[cur].left >= 0 {
+                            let fi = nodes[cur].feat as usize;
+                            let col = dom_cmap[fi];
+                            if col >= 0 {
+                                break;
+                            }
+                            cur = nodes[cur].right as usize;
+                            steps += 1;
+                            if steps >= nodes.len() {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if !ok {
+                            break;
+                        }
+                        resolve[i] = cur;
                     }
-                    resolve[i] = cur;
                 }
                 if ok {
                     let mut cnodes = Vec::with_capacity(nodes.len());
                     let mut max_col = 0usize;
-                    for nd in &nodes {
-                        if nd.left < 0 {
+                    for (i, nd) in nodes.iter().enumerate() {
+                        if !reachable[i] {
+                            cnodes.push(CompactNode::leaf(0));
+                        } else if nd.left < 0 {
                             cnodes.push(CompactNode::leaf(nd.class_idx));
                         } else {
                             let col = dom_cmap[nd.feat as usize];
@@ -1527,5 +1571,29 @@ mod tests {
             assert_eq!(mixed_out[i], exp, "mixed schema/short-row mismatch at {i}");
         }
         assert_eq!(mixed_out, [10, 20, 10, 20]);
+
+        // 3) Unreachable internal node with invalid `feat`/`left`/`right` must never panic
+        //    during `PreparedForest::new` and must still build `compact_nodes` for reachable trees.
+        let roots_u = [0i32];
+        let feat_u = [0, -1, -1, 99_999];
+        let thresh_u = [1.0, 0.0, 0.0, 0.0];
+        let left_u = [1, -1, -1, 77_777];
+        let right_u = [2, -1, -1, -555];
+        let missing_u = [2, -1, -1, -555];
+        let cls_u = [0, 0, 1, 99];
+        let prep_unreach = PreparedForest::new(
+            1, &roots_u, &feat_u, &thresh_u, &left_u, &right_u, &missing_u, &cls_u,
+            None, &labels, Some(&col_maps),
+        )
+        .unwrap();
+        assert!(prep_unreach.has_compact());
+        let u_rows: Vec<&[f32]> = vec![&[0.0, 0.5], &[0.0, 2.0]];
+        let u_cmaps: Vec<&[i32]> = vec![&col_maps[..], &col_maps[..]];
+        let u_sids = [0i32, 0];
+        let mut u_out = [-1i32; 2];
+        prep_unreach.eval_flat_batch_dominant(
+            &u_rows, &u_cmaps, &u_sids, 0, true, &mut u_out, &mut votes,
+        );
+        assert_eq!(u_out, [10, 20]);
     }
 }
