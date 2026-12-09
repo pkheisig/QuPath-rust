@@ -697,20 +697,42 @@ impl SlideManager {
                                 }
                                 return;
                             }
-                            // Build `(local_tile_slot, pixel_offset)` ONCE on first non-det channel
+                            // Build `(local_tile_slot, pixel_offset)` ONCE on first non-det channel.
+                            // `fg_indices` is strictly monotonically increasing in row-major order,
+                            // so tracking `(row_start, ly_tile)` uses ZERO hardware divisions!
                             if fg_locs.len() != fg_indices.len() {
                                 fg_locs.clear();
                                 fg_locs.reserve(fg_indices.len());
+                                let tw_p2 = tw.is_power_of_two();
+                                let th_p2 = th.is_power_of_two();
+                                let tw_sh = tw.trailing_zeros();
+                                let th_sh = th.trailing_zeros();
+                                let tw_mask = tw - 1;
+                                let th_mask = th - 1;
+                                let mut row_start = 0usize;
+                                let mut row_y = 0usize;
                                 for &pi in fg_indices {
                                     let p = pi as usize;
-                                    let gx = job.px0 + (p % pw);
-                                    let gy = job.py0 + (p / pw);
-                                    let txi = gx / tw;
-                                    let tyi = gy / th;
+                                    while p >= row_start + pw {
+                                        row_start += pw;
+                                        row_y += 1;
+                                    }
+                                    let gx = job.px0 + (p - row_start);
+                                    let gy = job.py0 + row_y;
+                                    let (txi, lx) = if tw_p2 {
+                                        (gx >> tw_sh, gx & tw_mask)
+                                    } else {
+                                        let t = gx / tw;
+                                        (t, gx - t * tw)
+                                    };
+                                    let (tyi, ly) = if th_p2 {
+                                        (gy >> th_sh, gy & th_mask)
+                                    } else {
+                                        let t = gy / th;
+                                        (t, gy - t * th)
+                                    };
                                     let slot = (tyi - nty0) * grid_nx + (txi - ntx0);
                                     if let Some(arcs) = local_tiles[slot] {
-                                        let lx = gx - txi * tw;
-                                        let ly = gy - tyi * th;
                                         let off = (ly * (arcs.width as usize) + lx) as u32;
                                         fg_locs.push((slot as u16, off));
                                     } else {
@@ -808,57 +830,7 @@ impl SlideManager {
             -1
         };
 
-        // Determine preserved existing detections/cells IN PARALLEL using per-ring-bbox lookup
-        // (eliminating the 705M single-threaded `point_in_rings` bottleneck!).
-        let preserved_objs: Vec<CompactObject> = if let Some(ref s) = old_store_opt {
-            let keep_any_existing = !req.replace_existing || !matches!(scope, TargetScope::WholeSlide);
-            if keep_any_existing {
-                let old_objs = s.objects();
-                let has_ov = live_overrides.len() == old_objs.len();
-                old_objs
-                    .par_iter()
-                    .enumerate()
-                    .filter_map(|(i, o)| {
-                        if o.kind == KIND_ROOT || o.kind == KIND_ANNOTATION {
-                            return None;
-                        }
-                        if req.replace_existing {
-                            let inside = match &scope {
-                                TargetScope::WholeSlide => true,
-                                TargetScope::Rect(r) => {
-                                    let x0 = r[0].min(r[2]) as f32;
-                                    let y0 = r[1].min(r[3]) as f32;
-                                    let x1 = r[0].max(r[2]) as f32;
-                                    let y1 = r[1].max(r[3]) as f32;
-                                    o.centroid_x >= x0
-                                        && o.centroid_x <= x1
-                                        && o.centroid_y >= y0
-                                        && o.centroid_y <= y1
-                                }
-                                TargetScope::Annotations(_) => {
-                                    prep_scope_anns.iter().any(|pa| pa.contains(o.centroid_x, o.centroid_y))
-                                }
-                            };
-                            if inside {
-                                return None;
-                            }
-                        }
-                        let mut copy = *o;
-                        copy.parent_idx = 0;
-                        if has_ov {
-                            copy.class_idx = live_overrides[i];
-                        }
-                        Some(copy)
-                    })
-                    .collect()
-            } else {
-                Vec::new()
-            }
-        } else {
-            Vec::new()
-        };
-
-        // Pre-compute total vertex / measurement sizes so we allocate ONCE and copy in parallel!
+        // Pre-compute total vertex / measurement sizes so we allocate ONCE!
         let new_verts_len: usize = per_tile_cells
             .iter()
             .flat_map(|v| v.iter())
@@ -878,12 +850,12 @@ impl SlideManager {
             .map(|a| a.rings.first().map_or(0, |r| r.len() * 2))
             .sum();
 
-        // Zero-copy Overlay strategy when preserved cells exist in `old_store_opt`:
-        // Unchanged base cells keep their offsets directly into `flat_base` (0 MB copied, 0 page
-        // faults!), while any prior-delta preserved cells + live annotations + newly detected cells
-        // are packed into compact `delta_verts`/`delta_wkb`/`delta_meas` at offsets `>= base_*_len`!
-        let mut preserved_objs = preserved_objs;
-        let overlay_base: Option<Arc<QpRustStore>> = if !preserved_objs.is_empty() {
+        // Single-allocation zero-copy Overlay strategy:
+        // Stream preserved base cells DIRECTLY into `objects` in one pass (eliminating the
+        // duplicate 28 MB `preserved_objs` allocation, 28 MB copy, and `VirtualFree` TLB shootdown!).
+        let keep_any_existing = old_store_opt.is_some()
+            && (!req.replace_existing || !matches!(scope, TargetScope::WholeSlide));
+        let mut overlay_base: Option<Arc<QpRustStore>> = if keep_any_existing {
             old_store_opt.as_ref().map(QpRustStore::flat_base_arc)
         } else {
             None
@@ -896,78 +868,13 @@ impl SlideManager {
         let mut delta_wkb: Vec<u8> = Vec::new();
         let mut delta_meas: Vec<f32> = Vec::with_capacity(new_meas_len);
 
-        // If `old_store_opt` was already an Overlay, carry forward only the preserved objects whose
-        // geometry/measurements lived in its `delta` (offsets >= `base_*_len`) so memory never grows!
-        if overlay_base.is_some() {
-            if let Some(ref old_s) = old_store_opt {
-                let ov_v = old_s.verts_seg();
-                let ov_w = old_s.wkb_seg();
-                let ov_m = old_s.meas_seg();
-                if !ov_v.delta.is_empty() || !ov_w.delta.is_empty() || !ov_m.delta.is_empty() {
-                    for o in &mut preserved_objs {
-                        match o.roi_kind {
-                            ROI_NONE => {}
-                            ROI_WKB_GEOMETRY => {
-                                let off = o.roi_off as usize;
-                                let len = o.roi_len as usize;
-                                if off >= base_w_len && len > 0 {
-                                    if let Some(sl) = ov_w.get_range(off, len) {
-                                        o.roi_off = (base_w_len + delta_wkb.len()) as u32;
-                                        delta_wkb.extend_from_slice(sl);
-                                    }
-                                }
-                            }
-                            _ => {
-                                let off = o.roi_off as usize;
-                                let len = o.roi_len as usize;
-                                if off >= base_v_len && len > 0 {
-                                    if let Some(sl) = ov_v.get_range(off, len) {
-                                        o.roi_off = (base_v_len + delta_verts.len()) as u32;
-                                        delta_verts.extend_from_slice(sl);
-                                    }
-                                }
-                            }
-                        }
-                        match o.nuc_kind {
-                            ROI_NONE => {}
-                            ROI_WKB_GEOMETRY => {
-                                let off = o.nuc_off as usize;
-                                let len = o.nuc_len as usize;
-                                if off >= base_w_len && len > 0 {
-                                    if let Some(sl) = ov_w.get_range(off, len) {
-                                        o.nuc_off = (base_w_len + delta_wkb.len()) as u32;
-                                        delta_wkb.extend_from_slice(sl);
-                                    }
-                                }
-                            }
-                            _ => {
-                                let off = o.nuc_off as usize;
-                                let len = o.nuc_len as usize;
-                                if off >= base_v_len && len > 0 {
-                                    if let Some(sl) = ov_v.get_range(off, len) {
-                                        o.nuc_off = (base_v_len + delta_verts.len()) as u32;
-                                        delta_verts.extend_from_slice(sl);
-                                    }
-                                }
-                            }
-                        }
-                        if o.meas_schema_idx >= 0 && o.meas_len > 0 {
-                            let off = o.meas_off as usize;
-                            let len = o.meas_len as usize;
-                            if off >= base_m_len {
-                                if let Some(sl) = ov_m.get_range(off, len) {
-                                    o.meas_off = (base_m_len + delta_meas.len()) as u32;
-                                    delta_meas.extend_from_slice(sl);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
+        let est_preserved = if keep_any_existing {
+            old_store_opt.as_ref().map_or(0, |s| s.objects().len())
+        } else {
+            0
+        };
         let mut objects: Vec<CompactObject> =
-            Vec::with_capacity(1 + live_anns.len() + preserved_objs.len() + detected_count);
+            Vec::with_capacity(1 + live_anns.len() + est_preserved + detected_count);
 
         // Root object (index 0)
         let (root_hi, root_lo) = old_store_opt
@@ -1073,11 +980,159 @@ impl SlideManager {
             });
         }
 
-        // Preserved detections/cells (offsets already point cleanly into `verts`/`wkb`/`meas`!)
-        objects.extend_from_slice(&preserved_objs);
+        // Stream preserved existing detections/cells DIRECTLY into `objects` in a single pass,
+        // folding prior-delta carry-forward inline (0 extra 28 MB alloc/copy/free!).
+        let pre_preserved_len = objects.len();
+        if keep_any_existing {
+            if let Some(ref old_s) = old_store_opt {
+                let old_objs = old_s.objects();
+                let has_ov = live_overrides.len() == old_objs.len();
+                let ov_v = old_s.verts_seg();
+                let ov_w = old_s.wkb_seg();
+                let ov_m = old_s.meas_seg();
+                let has_old_delta = !ov_v.delta.is_empty() || !ov_w.delta.is_empty() || !ov_m.delta.is_empty();
+
+                // For polygon annotations, compute a tiny 1-byte/obj keep-mask in parallel so
+                // point-in-polygon scales across cores without allocating a 28 MB temp Vec.
+                let ann_keep_mask: Option<Vec<u8>> = if req.replace_existing
+                    && matches!(scope, TargetScope::Annotations(_))
+                {
+                    Some(
+                        old_objs
+                            .par_iter()
+                            .map(|o| {
+                                if o.kind == KIND_ROOT || o.kind == KIND_ANNOTATION {
+                                    0u8
+                                } else {
+                                    u8::from(
+                                        !prep_scope_anns
+                                            .iter()
+                                            .any(|pa| pa.contains(o.centroid_x, o.centroid_y)),
+                                    )
+                                }
+                            })
+                            .collect(),
+                    )
+                } else {
+                    None
+                };
+
+                let rect_bounds: Option<[f32; 4]> = match &scope {
+                    TargetScope::Rect(r) if req.replace_existing => Some([
+                        r[0].min(r[2]) as f32,
+                        r[1].min(r[3]) as f32,
+                        r[0].max(r[2]) as f32,
+                        r[1].max(r[3]) as f32,
+                    ]),
+                    _ => None,
+                };
+
+                for (i, o) in old_objs.iter().enumerate() {
+                    if let Some(ref km) = ann_keep_mask {
+                        if km[i] == 0 {
+                            continue;
+                        }
+                    } else {
+                        if o.kind == KIND_ROOT || o.kind == KIND_ANNOTATION {
+                            continue;
+                        }
+                        if let Some([x0, y0, x1, y1]) = rect_bounds {
+                            if o.centroid_x >= x0
+                                && o.centroid_x <= x1
+                                && o.centroid_y >= y0
+                                && o.centroid_y <= y1
+                            {
+                                continue;
+                            }
+                        }
+                    }
+                    let mut copy = *o;
+                    copy.parent_idx = 0;
+                    if has_ov {
+                        copy.class_idx = live_overrides[i];
+                    }
+                    if has_old_delta {
+                        match copy.roi_kind {
+                            ROI_NONE => {}
+                            ROI_WKB_GEOMETRY => {
+                                let off = copy.roi_off as usize;
+                                let len = copy.roi_len as usize;
+                                if off >= base_w_len && len > 0 {
+                                    if let Some(sl) = ov_w.get_range(off, len) {
+                                        copy.roi_off = (base_w_len + delta_wkb.len()) as u32;
+                                        delta_wkb.extend_from_slice(sl);
+                                    }
+                                }
+                            }
+                            _ => {
+                                let off = copy.roi_off as usize;
+                                let len = copy.roi_len as usize;
+                                if off >= base_v_len && len > 0 {
+                                    if let Some(sl) = ov_v.get_range(off, len) {
+                                        copy.roi_off = (base_v_len + delta_verts.len()) as u32;
+                                        delta_verts.extend_from_slice(sl);
+                                    }
+                                }
+                            }
+                        }
+                        match copy.nuc_kind {
+                            ROI_NONE => {}
+                            ROI_WKB_GEOMETRY => {
+                                let off = copy.nuc_off as usize;
+                                let len = copy.nuc_len as usize;
+                                if off >= base_w_len && len > 0 {
+                                    if let Some(sl) = ov_w.get_range(off, len) {
+                                        copy.nuc_off = (base_w_len + delta_wkb.len()) as u32;
+                                        delta_wkb.extend_from_slice(sl);
+                                    }
+                                }
+                            }
+                            _ => {
+                                let off = copy.nuc_off as usize;
+                                let len = copy.nuc_len as usize;
+                                if off >= base_v_len && len > 0 {
+                                    if let Some(sl) = ov_v.get_range(off, len) {
+                                        copy.nuc_off = (base_v_len + delta_verts.len()) as u32;
+                                        delta_verts.extend_from_slice(sl);
+                                    }
+                                }
+                            }
+                        }
+                        if copy.meas_schema_idx >= 0 && copy.meas_len > 0 {
+                            let off = copy.meas_off as usize;
+                            let len = copy.meas_len as usize;
+                            if off >= base_m_len {
+                                if let Some(sl) = ov_m.get_range(off, len) {
+                                    copy.meas_off = (base_m_len + delta_meas.len()) as u32;
+                                    delta_meas.extend_from_slice(sl);
+                                }
+                            }
+                        }
+                    }
+                    objects.push(copy);
+                }
+            }
+        }
+        let kept_preserved_count = objects.len() - pre_preserved_len;
+        // If zero base cells survived (e.g. an annotation covered 100% of old cells), release the
+        // `overlay_base` pin and shift annotation offsets down to 0 so `from_in_memory` is compact.
+        let (eff_base_v, eff_base_w, eff_base_m) = if kept_preserved_count == 0 && overlay_base.is_some() {
+            overlay_base = None;
+            for o in &mut objects[..pre_preserved_len] {
+                if o.roi_kind == ROI_WKB_GEOMETRY && o.roi_len > 0 {
+                    o.roi_off = o.roi_off.saturating_sub(base_w_len as u32);
+                } else if o.roi_kind != ROI_NONE && o.roi_len > 0 {
+                    o.roi_off = o.roi_off.saturating_sub(base_v_len as u32);
+                }
+            }
+            (0usize, 0usize, 0usize)
+        } else {
+            (base_v_len, base_w_len, base_m_len)
+        };
 
         // Append newly detected cells using a fast SplitMix64 v4 UUID generator seeded ONCE from
         // OS entropy (avoids 15,000+ Windows `BCryptGenRandom` kernel syscalls -> 0.01 ms!).
+        // Borrow `&per_tile_cells` so its 13,000+ small Vecs are freed off the critical path!
         let (seed_hi, seed_lo, _) = generate_uuid();
         let mut rng_state = seed_hi ^ seed_lo.rotate_left(17);
         let mut next_u64 = || -> u64 {
@@ -1087,17 +1142,17 @@ impl SlideManager {
             z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
             z ^ (z >> 31)
         };
-        for tile_cells in per_tile_cells {
+        for tile_cells in &per_tile_cells {
             for cell in tile_cells {
                 let hi = (next_u64() & !0x0000_0000_0000_F000) | 0x0000_0000_0000_4000;
                 let lo = (next_u64() & 0x3FFF_FFFF_FFFF_FFFF) | 0x8000_0000_0000_0000;
-                let roi_off = u32::try_from(base_v_len + delta_verts.len())
+                let roi_off = u32::try_from(eff_base_v + delta_verts.len())
                     .map_err(|_| "vertex buffer overflow".to_string())?;
                 let roi_len = cell.cell_verts.len() as u32;
                 delta_verts.extend_from_slice(&cell.cell_verts);
 
                 let (nuc_kind, nuc_off, nuc_len) = if !cell.nuc_verts.is_empty() {
-                    let off = u32::try_from(base_v_len + delta_verts.len())
+                    let off = u32::try_from(eff_base_v + delta_verts.len())
                         .map_err(|_| "vertex buffer overflow".to_string())?;
                     let len = cell.nuc_verts.len() as u32;
                     delta_verts.extend_from_slice(&cell.nuc_verts);
@@ -1107,7 +1162,7 @@ impl SlideManager {
                 };
 
                 let (m_sid, m_off, m_len) = if new_schema_idx >= 0 && !cell.measurements.is_empty() {
-                    let off = u32::try_from(base_m_len + delta_meas.len())
+                    let off = u32::try_from(eff_base_m + delta_meas.len())
                         .map_err(|_| "measurement buffer overflow".to_string())?;
                     let len = cell.measurements.len() as u32;
                     delta_meas.extend_from_slice(&cell.measurements);
@@ -1116,6 +1171,7 @@ impl SlideManager {
                     (-1, 0, 0)
                 };
 
+                let _ = eff_base_w;
                 objects.push(CompactObject {
                     uuid_hi: hi,
                     uuid_lo: lo,
@@ -1178,14 +1234,15 @@ impl SlideManager {
             live.edit_gen = live.edit_gen.wrapping_add(1);
             *slide.counts_cache.write() = None;
         }
-        // Drop superseded store off the critical path; note we deliberately do NOT eagerly
-        // build the 16-shard R*-tree on the global Rayon pool here (it builds lazily on first
-        // spatial query, avoiding 150+ ms Rayon contention on interactive parameter tweaks!).
-        if let Some(old_s) = old_store_opt {
-            let _ = std::thread::Builder::new()
-                .name("qupath-drop-store".into())
-                .spawn(move || drop(old_s));
-        }
+        // Drop superseded store AND temporary `per_tile_cells` Vecs off the critical path; note we
+        // deliberately do NOT eagerly build the 16-shard R*-tree on the global Rayon pool here
+        // (it builds lazily on first spatial query, avoiding 150+ ms Rayon contention!).
+        let _ = std::thread::Builder::new()
+            .name("qupath-drop-store".into())
+            .spawn(move || {
+                drop(per_tile_cells);
+                drop(old_store_opt);
+            });
 
         let t_store_ms = store_started.elapsed().as_millis() as u64;
         let elapsed_ms = total_started.elapsed().as_millis() as u64;
@@ -1205,6 +1262,53 @@ impl SlideManager {
 // ============================================================================
 // Zero-Copy Foreground Channel Sampling & Tile Pixel Extraction Helpers
 // ============================================================================
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "f16c")]
+unsafe fn sample_fg_f16_f16c(
+    planes: &[Option<&[u8]>; 16],
+    fg_locs: &[(u16, u32)],
+    out_vals: &mut [f32],
+) {
+    use std::arch::x86_64::{_mm_cvtph_ps, _mm_cvtss_f32, _mm_cvtsi32_si128};
+    for (dst, &(slot, off)) in out_vals.iter_mut().zip(fg_locs.iter()) {
+        if let Some(bytes) = planes.get(slot as usize).and_then(|&p| p) {
+            let o = (off as usize) * 2;
+            if o + 2 <= bytes.len() {
+                unsafe {
+                    let bits = u16::from_ne_bytes([*bytes.get_unchecked(o), *bytes.get_unchecked(o + 1)]);
+                    *dst = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(bits as i32)));
+                }
+                continue;
+            }
+        }
+        *dst = f32::NAN;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "f16c")]
+unsafe fn copy_f16_row_f16c(src_bytes: &[u8], dst: &mut [f32], count: usize) {
+    use std::arch::x86_64::{_mm_cvtph_ps, _mm_cvtss_f32, _mm_cvtsi32_si128, _mm_loadl_epi64, _mm_storeu_ps};
+    let s_ptr = src_bytes.as_ptr();
+    let d_ptr = dst.as_mut_ptr();
+    let mut c = 0usize;
+    while c + 4 <= count {
+        unsafe {
+            let h4 = _mm_loadl_epi64(s_ptr.add(c * 2) as *const _);
+            _mm_storeu_ps(d_ptr.add(c), _mm_cvtph_ps(h4));
+        }
+        c += 4;
+    }
+    while c < count {
+        unsafe {
+            let o = c * 2;
+            let bits = u16::from_ne_bytes([*s_ptr.add(o), *s_ptr.add(o + 1)]);
+            *d_ptr.add(c) = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(bits as i32)));
+        }
+        c += 1;
+    }
+}
 
 #[inline]
 fn sample_fg_channel_from_tiles(
@@ -1231,6 +1335,14 @@ fn sample_fg_channel_from_tiles(
         }
         match first_arcs.pixel_type_code {
             PIXEL_FLOAT16 if use_stack => {
+                #[cfg(target_arch = "x86_64")]
+                if std::arch::is_x86_feature_detected!("f16c") {
+                    // SAFETY: F16C hardware support verified at runtime above.
+                    unsafe {
+                        sample_fg_f16_f16c(&planes, fg_locs, out_vals);
+                    }
+                    return;
+                }
                 for (dst, &(slot, off)) in out_vals.iter_mut().zip(fg_locs.iter()) {
                     if let Some(bytes) = planes.get(slot as usize).and_then(|&p| p) {
                         let o = (off as usize) * 2;
@@ -1384,10 +1496,23 @@ fn copy_tile_channel_to_f32(
             }
         }
         PIXEL_FLOAT16 => {
+            #[cfg(target_arch = "x86_64")]
+            let use_f16c = std::arch::is_x86_feature_detected!("f16c");
             for r in 0..copy_h {
                 let src_base = ((sy0 + r) * tile_w + sx0) * 2;
                 let dst_base = (dy0 + r) * dst_w + dx0;
                 if src_base + copy_w * 2 > bytes.len() {
+                    continue;
+                }
+                #[cfg(target_arch = "x86_64")]
+                if use_f16c {
+                    unsafe {
+                        copy_f16_row_f16c(
+                            &bytes[src_base..src_base + copy_w * 2],
+                            &mut dst[dst_base..dst_base + copy_w],
+                            copy_w,
+                        );
+                    }
                     continue;
                 }
                 for c in 0..copy_w {

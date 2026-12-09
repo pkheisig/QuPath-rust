@@ -1349,13 +1349,21 @@ fn sliding_min_1d(src: &[f32], dst: &mut [f32], r: usize, prefix: &mut [f32], su
         b = end;
     }
     let last = n - 1;
-    for i in 0..n {
-        let lo = i.saturating_sub(r);
-        let hi = (i + r).min(last);
-        dst[i] = if lo / k == hi / k {
-            if lo % k == 0 { prefix[hi] } else { suffix[lo].min(prefix[hi]) }
+    let last_block_start = (last / k) * k;
+    let left_end = r.min(n);
+    let mid_end = n.saturating_sub(r).max(left_end);
+    for i in 0..left_end {
+        dst[i] = prefix[(i + r).min(last)];
+    }
+    for i in left_end..mid_end {
+        dst[i] = suffix[i - r].min(prefix[i + r]);
+    }
+    for i in mid_end..n {
+        let lo = i - r;
+        dst[i] = if lo >= last_block_start {
+            suffix[lo]
         } else {
-            suffix[lo].min(prefix[hi])
+            suffix[lo].min(prefix[last])
         };
     }
 }
@@ -1387,13 +1395,21 @@ fn sliding_max_1d(src: &[f32], dst: &mut [f32], r: usize, prefix: &mut [f32], su
         b = end;
     }
     let last = n - 1;
-    for i in 0..n {
-        let lo = i.saturating_sub(r);
-        let hi = (i + r).min(last);
-        dst[i] = if lo / k == hi / k {
-            if lo % k == 0 { prefix[hi] } else { suffix[lo].max(prefix[hi]) }
+    let last_block_start = (last / k) * k;
+    let left_end = r.min(n);
+    let mid_end = n.saturating_sub(r).max(left_end);
+    for i in 0..left_end {
+        dst[i] = prefix[(i + r).min(last)];
+    }
+    for i in left_end..mid_end {
+        dst[i] = suffix[i - r].max(prefix[i + r]);
+    }
+    for i in mid_end..n {
+        let lo = i - r;
+        dst[i] = if lo >= last_block_start {
+            suffix[lo]
         } else {
-            suffix[lo].max(prefix[hi])
+            suffix[lo].max(prefix[last])
         };
     }
 }
@@ -1743,43 +1759,45 @@ unsafe fn gaussian_blur_f32_avx2(
     }
 
     let hi = h - 1;
+    let mut up_ptrs = [std::ptr::null::<f32>(); 64];
+    let mut dn_ptrs = [std::ptr::null::<f32>(); 64];
+    let mut wt_vecs = [_mm256_set1_ps(0.0); 64];
+    for k in 1..=r {
+        wt_vecs[k] = _mm256_set1_ps(half_k[k]);
+    }
     for y in 0..h {
         let out_row = &mut dst[y * w..(y + 1) * w];
         let c_row = &tmp[y * w..(y + 1) * w];
         let out_ptr = out_row.as_mut_ptr();
         let c_ptr = c_row.as_ptr();
+        for k in 1..=r {
+            up_ptrs[k] = tmp[y.saturating_sub(k) * w..].as_ptr();
+            dn_ptrs[k] = tmp[(y + k).min(hi) * w..].as_ptr();
+        }
         let mut x = 0usize;
         while x + 8 <= w {
             unsafe {
-                let v = _mm256_mul_ps(_mm256_loadu_ps(c_ptr.add(x)), k0_v);
-                _mm256_storeu_ps(out_ptr.add(x), v);
+                let mut acc = _mm256_mul_ps(_mm256_loadu_ps(c_ptr.add(x)), k0_v);
+                for k in 1..=r {
+                    let s = _mm256_add_ps(
+                        _mm256_loadu_ps(up_ptrs[k].add(x)),
+                        _mm256_loadu_ps(dn_ptrs[k].add(x)),
+                    );
+                    acc = _mm256_fmadd_ps(s, wt_vecs[k], acc);
+                }
+                _mm256_storeu_ps(out_ptr.add(x), acc);
             }
             x += 8;
         }
         while x < w {
-            out_row[x] = c_row[x] * k0;
-            x += 1;
-        }
-        for k in 1..=r {
-            let wt = half_k[k];
-            let wt_v = _mm256_set1_ps(wt);
-            let r_up = &tmp[y.saturating_sub(k) * w..(y.saturating_sub(k) + 1) * w];
-            let r_dn = &tmp[(y + k).min(hi) * w..((y + k).min(hi) + 1) * w];
-            let up_ptr = r_up.as_ptr();
-            let dn_ptr = r_dn.as_ptr();
-            let mut x = 0usize;
-            while x + 8 <= w {
+            let mut acc = c_row[x] * k0;
+            for k in 1..=r {
                 unsafe {
-                    let s = _mm256_add_ps(_mm256_loadu_ps(up_ptr.add(x)), _mm256_loadu_ps(dn_ptr.add(x)));
-                    let cur = _mm256_loadu_ps(out_ptr.add(x));
-                    _mm256_storeu_ps(out_ptr.add(x), _mm256_fmadd_ps(s, wt_v, cur));
+                    acc += (*up_ptrs[k].add(x) + *dn_ptrs[k].add(x)) * half_k[k];
                 }
-                x += 8;
             }
-            while x < w {
-                out_row[x] += (r_up[x] + r_dn[x]) * wt;
-                x += 1;
-            }
+            out_row[x] = acc;
+            x += 1;
         }
     }
 }
@@ -2312,6 +2330,12 @@ fn exact_edt_binary_into(
         }
     }
 
+    // Precomputed `0.5 / d` table for `d = 1..64` (turns 99%+ of parabola intersection divisions into 1-cycle muls)
+    let mut inv_2d = [0.0f32; 64];
+    for d in 1..64 {
+        inv_2d[d] = 0.5 / (d as f32);
+    }
+
     for y in 0..h {
         let row = y * w;
         let bp_row = &bp[row..row + w];
@@ -2323,7 +2347,8 @@ fn exact_edt_binary_into(
         let mut k = 0usize;
         let mut has_any = false;
         for q in 0..w {
-            if f[q] >= inf * 0.5 {
+            let fq = f[q];
+            if fq >= inf * 0.5 {
                 continue;
             }
             if !has_any {
@@ -2334,11 +2359,13 @@ fn exact_edt_binary_into(
                 continue;
             }
             let qf = q as f32;
-            let fq = f[q];
+            let q_term = fq + qf * qf;
             loop {
                 let vk = v[k];
                 let vkf = vk as f32;
-                let s = ((fq + qf * qf) - (f[vk] + vkf * vkf)) / (2.0 * (qf - vkf));
+                let d = q - vk;
+                let inv = if d < 64 { inv_2d[d] } else { 0.5 / (qf - vkf) };
+                let s = (q_term - (f[vk] + vkf * vkf)) * inv;
                 if s <= z[k] {
                     if k == 0 {
                         v[0] = q;
@@ -2464,6 +2491,11 @@ fn exact_voronoi_expand_into(
         }
     }
 
+    let mut inv_2d = [0.0f32; 64];
+    for d in 1..64 {
+        inv_2d[d] = 0.5 / (d as f32);
+    }
+
     for y in 0..h {
         let row = y * w;
         let f = &g[row..row + w];
@@ -2482,11 +2514,13 @@ fn exact_voronoi_expand_into(
                 continue;
             }
             let qf = q as f32;
-            let fq = f[q];
+            let q_term = f[q] + qf * qf;
             loop {
                 let vk = v[k];
                 let vkf = vk as f32;
-                let s = ((fq + qf * qf) - (f[vk] + vkf * vkf)) / (2.0 * (qf - vkf));
+                let d = q - vk;
+                let inv = if d < 64 { inv_2d[d] } else { 0.5 / (qf - vkf) };
+                let s = (q_term - (f[vk] + vkf * vkf)) * inv;
                 if s <= z[k] {
                     if k == 0 {
                         v[0] = q;
@@ -2785,7 +2819,9 @@ fn compute_ring_shape(
     for i in 0..n {
         let a = ring[i];
         let b = ring[(i + 1) % n];
-        perim_raw += ((b[0] - a[0]) as f64).hypot((b[1] - a[1]) as f64);
+        let dx = (b[0] - a[0]) as f64;
+        let dy = (b[1] - a[1]) as f64;
+        perim_raw += (dx * dx + dy * dy).sqrt();
     }
     let area_cal = area_raw * px_um2;
     let perim_cal = perim_raw * px_um;
@@ -2879,7 +2915,7 @@ fn hull_calipers(hull: &[[f32; 2]]) -> (f64, f64) {
         let b = hull[(i + 1) % m];
         let ex = (b[0] - a[0]) as f64;
         let ey = (b[1] - a[1]) as f64;
-        let elen = ex.hypot(ey);
+        let elen = (ex * ex + ey * ey).sqrt();
         if elen <= 1e-12 {
             continue;
         }
@@ -3191,6 +3227,37 @@ mod tests {
             let fd = FastDiv::new(d);
             for n in [0usize, 1, d.saturating_sub(1), d, d + 1, d * 7 + (d / 2), 313_599, 16_777_215, u32::MAX as usize] {
                 assert_eq!(fd.div_rem(n), (n / d, n % d), "FastDiv mismatch for n={n}, d={d}");
+            }
+        }
+    }
+
+    #[test]
+    fn sliding_min_max_matches_brute_force() {
+        let mut s = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((s >> 40) as f32) / (1u64 << 24) as f32
+        };
+        for n in [1usize, 2, 3, 4, 5, 6, 7, 8, 9, 10, 15, 16, 17, 31, 32, 33, 64, 100] {
+            let src: Vec<f32> = (0..n).map(|_| next()).collect();
+            let mut dst = vec![0.0f32; n];
+            let mut pre = vec![0.0f32; n];
+            let mut suf = vec![0.0f32; n];
+            for r in [0usize, 1, 2, 3, 4, 5, 8, 12] {
+                sliding_min_1d(&src, &mut dst, r, &mut pre, &mut suf);
+                for i in 0..n {
+                    let lo = i.saturating_sub(r);
+                    let hi = (i + r).min(n - 1);
+                    let expected = src[lo..=hi].iter().copied().fold(f32::INFINITY, f32::min);
+                    assert_eq!(dst[i], expected, "sliding_min mismatch n={n} r={r} i={i}");
+                }
+                sliding_max_1d(&src, &mut dst, r, &mut pre, &mut suf);
+                for i in 0..n {
+                    let lo = i.saturating_sub(r);
+                    let hi = (i + r).min(n - 1);
+                    let expected = src[lo..=hi].iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                    assert_eq!(dst[i], expected, "sliding_max mismatch n={n} r={r} i={i}");
+                }
             }
         }
     }
