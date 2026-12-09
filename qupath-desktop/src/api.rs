@@ -2164,7 +2164,7 @@ fn handle_slide_measurements(slide: &OpenedSlide, query: &str) -> ApiResponse {
         rows: Vec<MeasRowWire<'a>>,
     }
 
-    let meas_buf = store.meas();
+    let meas_buf = store.meas_seg();
     let empty_schema: &[String] = &[];
     let empty_slice: &[f32] = &[];
     let mut rows = Vec::with_capacity(page_indices.len());
@@ -2186,10 +2186,10 @@ fn handle_slide_measurements(slide: &OpenedSlide, query: &str) -> ApiResponse {
             if let Some(sc) = meta.measSchemas.get(sid) {
                 let off = o.meas_off as usize;
                 let len = (o.meas_len as usize).min(sc.len());
-                if off + len <= meas_buf.len() {
+                if let Some(sl) = meas_buf.get_range(off, len) {
                     (
                         sc.as_slice(),
-                        &meas_buf[off..off + len],
+                        sl,
                         schema_dedup.get(sid).and_then(|d| d.as_deref()),
                     )
                 } else {
@@ -2303,7 +2303,7 @@ fn handle_slide_export_csv(slide: &OpenedSlide, query: &str) -> ApiResponse {
 
         if let Some(ref store) = store_opt {
             let objs = store.objects();
-            let meas_buf = store.meas();
+            let meas_buf = store.meas_seg();
             // Pre-build schema -> output-column index table for fast CSV generation
             let schema_col_maps: Vec<Vec<Option<usize>>> = meta
                 .measSchemas
@@ -2355,13 +2355,13 @@ fn handle_slide_export_csv(slide: &OpenedSlide, query: &str) -> ApiResponse {
 
                 if o.meas_schema_idx >= 0 && (o.meas_schema_idx as usize) < schema_col_maps.len() {
                     let cmap = &schema_col_maps[o.meas_schema_idx as usize];
-                    let off = o.meas_off as usize;
-                    let len = o.meas_len as usize;
+                    let m_row = meas_buf
+                        .get_range(o.meas_off as usize, o.meas_len as usize)
+                        .unwrap_or(&[]);
                     for &src_col in cmap {
                         out.push(',');
                         if let Some(sc_idx) = src_col {
-                            if sc_idx < len && off + sc_idx < meas_buf.len() {
-                                let v = meas_buf[off + sc_idx];
+                            if let Some(&v) = m_row.get(sc_idx) {
                                 if v.is_finite() {
                                     out.push_str(&format!("{v}"));
                                 }

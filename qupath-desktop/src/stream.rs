@@ -1160,7 +1160,7 @@ fn cells_vector_bin(
     let (indices, truncated) =
         store.query_rect(min_x, min_y, max_x, max_y, z, t, det_mask, max_hits);
     let objs = store.objects();
-    let verts = store.verts();
+    let verts = store.verts_seg();
     let live = slide.live.read();
 
     push(&mut buf, indices.len() as u32);
@@ -1199,12 +1199,12 @@ fn cells_vector_bin(
             UNCLASSIFIED
         };
 
-        // Fast zero-allocation slice directly from mmap'd `store.verts()` for ROI_POLYGON (99.9%)
+        // Fast zero-allocation slice directly from mmap'd/overlay `store.verts_seg()` for ROI_POLYGON (99.9%)
         let roi_slice: Option<&[f32]> = if o.roi_kind == ROI_POLYGON {
             let off = o.roi_off as usize;
             let len = (o.roi_len as usize) & !1;
-            if len >= 6 && off + len <= verts.len() {
-                Some(&verts[off..off + len])
+            if len >= 6 {
+                Some(verts.get_range(off, len).unwrap_or(&[]))
             } else {
                 Some(&[])
             }
@@ -1219,8 +1219,8 @@ fn cells_vector_bin(
         } else if o.nuc_kind == ROI_POLYGON {
             let off = o.nuc_off as usize;
             let len = (o.nuc_len as usize) & !1;
-            if len >= 6 && off + len <= verts.len() {
-                Some(&verts[off..off + len])
+            if len >= 6 {
+                Some(verts.get_range(off, len).unwrap_or(&[]))
             } else {
                 Some(&[])
             }
@@ -1546,7 +1546,7 @@ fn stream_export_csv(
     if let Some(ref store) = store_opt {
         qupath_rust_core::init_rayon_once();
         let objs = store.objects();
-        let meas_buf = store.meas();
+        let meas_buf = store.meas_seg();
         let has_ov = overrides.len() == objs.len();
         let est_row_bytes = 96 + n_meas_cols * 9;
         let kind_str = |k: u8| -> &'static str {
@@ -1617,13 +1617,14 @@ fn stream_export_csv(
                                     && (o.meas_schema_idx as usize) < prod_maps.len()
                                 {
                                     let cmap = &prod_maps[o.meas_schema_idx as usize];
-                                    let off = o.meas_off as usize;
-                                    let len = o.meas_len as usize;
+                                    let m_row = prod_meas
+                                        .get_range(o.meas_off as usize, o.meas_len as usize)
+                                        .unwrap_or(&[]);
                                     for &src_col in cmap {
                                         s.push(',');
                                         if let Some(sc_idx) = src_col {
-                                            if sc_idx < len && off + sc_idx < prod_meas.len() {
-                                                push_f32_csv(&mut s, prod_meas[off + sc_idx], true);
+                                            if let Some(&v) = m_row.get(sc_idx) {
+                                                push_f32_csv(&mut s, v, true);
                                             }
                                         }
                                     }

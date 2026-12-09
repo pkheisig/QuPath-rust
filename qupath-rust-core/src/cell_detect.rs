@@ -172,6 +172,16 @@ struct TileScratch {
     fg_pix: Vec<u32>,
     fg_meta: Vec<(u32, u8)>,
     ch_vals: Vec<f32>,
+    /// Reusable row buffers for row-major EDT & Voronoi (L1-cache resident, zero column stride!)
+    edt_last_y: Vec<u32>,
+    edt_last_l: Vec<u32>,
+    bg_ds: Vec<f32>,
+    bg_tmp: Vec<f32>,
+    bg_out: Vec<f32>,
+    bg_line_in: Vec<f32>,
+    bg_line_out: Vec<f32>,
+    bg_pre: Vec<f32>,
+    bg_suf: Vec<f32>,
     contour: ContourScratch,
 }
 
@@ -319,6 +329,13 @@ where
             params.background_by_reconstruction,
             &mut sc.u8_q,
             &mut sc.queue,
+            &mut sc.bg_ds,
+            &mut sc.bg_tmp,
+            &mut sc.bg_out,
+            &mut sc.bg_line_in,
+            &mut sc.bg_line_out,
+            &mut sc.bg_pre,
+            &mut sc.bg_suf,
         );
         for i in 0..n_pix {
             sc.sub[i] = sc.work[i] - sc.f32_a[i];
@@ -366,10 +383,15 @@ where
 
     // Stage 4: Fast single-pass 3×3 local maxima on smooth LoG (`> 0.001`) + 4-connected seeds +
     // O(1) stack-headed intrusive linked-list bucket watershed!
-    // (Any touching domes inside one bright nucleus merge right back together in Stage 5 before EDT split.)
+    // Pre-skip pure background noise peaks whose smoothed AND subtracted intensity are far below
+    // threshold (`<= 0.20 * thresh` and `<= 0.40 * thresh`) so background noise never floods!
+    let seed_blur_floor = (params.threshold * 0.20).max(0.0) as f32;
+    let seed_sub_floor = (params.threshold * 0.40).max(0.0) as f32;
     sc.u8_b.resize(n_pix, 0);
     {
         let log_img = &sc.f32_b;
+        let blurred = &sc.f32_a;
+        let sub = &sc.sub;
         let seeds = &mut sc.u8_b;
         for y in 0..h {
             let ym = y.saturating_sub(1) * w;
@@ -378,7 +400,7 @@ where
             for x in 0..w {
                 let idx = y0 + x;
                 let v = log_img[idx];
-                if v <= 0.001 {
+                if v <= 0.001 || (blurred[idx] <= seed_blur_floor && sub[idx] <= seed_sub_floor) {
                     seeds[idx] = 0;
                     continue;
                 }
@@ -488,6 +510,7 @@ where
             &mut sc.f32_a,
             &mut sc.v_env,
             &mut sc.z_env,
+            &mut sc.edt_last_y,
             w,
             h,
         );
@@ -699,6 +722,8 @@ where
             &mut sc.u32_c,
             &mut sc.v_env,
             &mut sc.z_env,
+            &mut sc.edt_last_y,
+            &mut sc.edt_last_l,
             w,
             h,
             params.cell_expansion_px as f32,
@@ -795,39 +820,42 @@ where
                 let mut cyto = Vec::with_capacity(n_ch);
                 for c in 0..n_ch {
                     sample_channel(c, &sc.fg_pix, &mut sc.ch_vals);
-                    let mut ch_nuc = if params.include_nuclei || !has_expansion {
-                        vec![RunningStats::default(); n_owned]
-                    } else {
-                        Vec::new()
-                    };
-                    let mut ch_cell = if has_expansion {
-                        vec![RunningStats::default(); n_owned]
-                    } else {
-                        Vec::new()
-                    };
-                    let mut ch_cyto = if has_expansion {
-                        vec![RunningStats::default(); n_owned]
-                    } else {
-                        Vec::new()
-                    };
-                    for (&v, &(oi, flags)) in sc.ch_vals.iter().zip(sc.fg_meta.iter()) {
-                        let ou = oi as usize;
-                        if has_expansion {
-                            ch_cell[ou].push(v);
-                            if (flags & 1) != 0 {
-                                if params.include_nuclei {
-                                    ch_nuc[ou].push(v);
-                                }
-                            } else {
-                                ch_cyto[ou].push(v);
-                            }
-                        } else {
-                            ch_nuc[ou].push(v);
+                    if has_expansion {
+                        // Branchless accumulation into interleaved `[cyto_0, nuc_0, cyto_1, nuc_1, ...]`,
+                        // then derive `cell = nuc ∪ cyto` in O(n_owned) — zero branch mispredictions & halves L1 pressure!
+                        let mut ch_both = vec![RunningStats::default(); n_owned * 2];
+                        for (&v, &(oi, flags)) in sc.ch_vals.iter().zip(sc.fg_meta.iter()) {
+                            let slot = ((oi as usize) << 1) | ((flags & 1) as usize);
+                            unsafe { ch_both.get_unchecked_mut(slot) }.push(v);
                         }
+                        let mut ch_nuc = if params.include_nuclei {
+                            Vec::with_capacity(n_owned)
+                        } else {
+                            Vec::new()
+                        };
+                        let mut ch_cyto = Vec::with_capacity(n_owned);
+                        let mut ch_cell = Vec::with_capacity(n_owned);
+                        for ou in 0..n_owned {
+                            let cy = ch_both[ou * 2];
+                            let nu = ch_both[ou * 2 + 1];
+                            if params.include_nuclei {
+                                ch_nuc.push(nu);
+                            }
+                            ch_cyto.push(cy);
+                            ch_cell.push(RunningStats::merge(nu, cy));
+                        }
+                        nuc.push(ch_nuc);
+                        cell.push(ch_cell);
+                        cyto.push(ch_cyto);
+                    } else {
+                        let mut ch_nuc = vec![RunningStats::default(); n_owned];
+                        for (&v, &(oi, _)) in sc.ch_vals.iter().zip(sc.fg_meta.iter()) {
+                            unsafe { ch_nuc.get_unchecked_mut(oi as usize) }.push(v);
+                        }
+                        nuc.push(ch_nuc);
+                        cell.push(Vec::new());
+                        cyto.push(Vec::new());
                     }
-                    nuc.push(ch_nuc);
-                    cell.push(ch_cell);
-                    cyto.push(ch_cyto);
                 }
                 classic_stats = Some(ClassicChannelStats { nuc, cell, cyto });
             }
@@ -1142,6 +1170,41 @@ fn prefix_offsets(counts: &[u32]) -> (Vec<usize>, usize) {
     (off, cur)
 }
 
+/// Exact 3-cycle reciprocal unsigned divider for 2D tile coordinates (`idx / w`, `idx % w`).
+/// For every `n <= u32::MAX` and `2 <= d <= u32::MAX`, `m = ceil(2^64 / d)` satisfies
+/// `((n as u128 * m as u128) >> 64) == n / d` with zero rounding error (since `n * (d - 1) < 2^64`).
+#[derive(Clone, Copy)]
+struct FastDiv {
+    d: usize,
+    m: u64,
+}
+
+impl FastDiv {
+    #[inline(always)]
+    fn new(d: usize) -> Self {
+        debug_assert!(d >= 1 && d <= u32::MAX as usize);
+        let m = if d <= 1 {
+            0
+        } else {
+            (((1u128 << 64) + (d as u128) - 1) / (d as u128)) as u64
+        };
+        Self { d, m }
+    }
+
+    #[inline(always)]
+    fn div_rem(&self, n: usize) -> (usize, usize) {
+        if self.m == 0 {
+            return (n, 0);
+        }
+        if n <= u32::MAX as usize {
+            let q = (((n as u32 as u128) * (self.m as u128)) >> 64) as usize;
+            (q, n - q * self.d)
+        } else {
+            (n / self.d, n % self.d)
+        }
+    }
+}
+
 // ============================================================================
 // Fast Background Estimation (2× Smooth Pool for Large Radii + van Herk)
 // ============================================================================
@@ -1156,11 +1219,19 @@ fn estimate_background_fast_into(
     by_reconstruction: bool,
     in_queue: &mut Vec<u8>,
     queue: &mut Vec<u32>,
+    bg_ds: &mut Vec<f32>,
+    bg_tmp: &mut Vec<f32>,
+    bg_buf: &mut Vec<f32>,
+    line_in: &mut Vec<f32>,
+    line_out: &mut Vec<f32>,
+    pre: &mut Vec<f32>,
+    suf: &mut Vec<f32>,
 ) {
     if r >= 6 && w >= 32 && h >= 32 {
         let w2 = w.div_ceil(2);
         let h2 = h.div_ceil(2);
-        let mut ds_img = vec![0.0f32; w2 * h2];
+        let n2 = w2 * h2;
+        bg_ds.resize(n2, 0.0);
         for y2 in 0..h2 {
             let y0 = y2 * 2;
             let y1 = (y0 + 1).min(h - 1);
@@ -1170,20 +1241,43 @@ fn estimate_background_fast_into(
             for x2 in 0..w2 {
                 let x0 = x2 * 2;
                 let x1 = (x0 + 1).min(w - 1);
-                ds_img[out_row + x2] = src[r0 + x0]
+                bg_ds[out_row + x2] = src[r0 + x0]
                     .min(src[r0 + x1])
                     .min(src[r1 + x0])
                     .min(src[r1 + x1]);
             }
         }
         let r2 = (r / 2).max(2);
-        let mut bg2 = octagonal_erode_f32(&ds_img, w2, h2, r2);
+        octagonal_erode_f32_into(
+            &bg_ds[..n2],
+            bg_buf,
+            bg_tmp,
+            line_in,
+            line_out,
+            pre,
+            suf,
+            w2,
+            h2,
+            r2,
+        );
         if by_reconstruction {
-            morph_reconstruct_f32_inplace(&mut bg2, &ds_img, w2, h2, true, in_queue, queue);
+            morph_reconstruct_f32_inplace(&mut bg_buf[..n2], &bg_ds[..n2], w2, h2, true, in_queue, queue);
         } else {
-            bg2 = octagonal_dilate_f32(&bg2, w2, h2, r2);
+            bg_ds[..n2].copy_from_slice(&bg_buf[..n2]);
+            octagonal_dilate_f32_into(
+                &bg_ds[..n2],
+                bg_buf,
+                bg_tmp,
+                line_in,
+                line_out,
+                pre,
+                suf,
+                w2,
+                h2,
+                r2,
+            );
         }
-        let max_x2 = (w2 - 1) as f32;
+        let bg2 = &bg_buf[..n2];
         let max_y2 = (h2 - 1) as f32;
         for y in 0..h {
             let fy = ((y as f32 - 0.5) * 0.5).clamp(0.0, max_y2);
@@ -1191,29 +1285,41 @@ fn estimate_background_fast_into(
             let y1 = (y0 + 1).min(h2 - 1);
             let wy = fy - y0 as f32;
             let wy0 = 1.0 - wy;
-            let row0 = y0 * w2;
-            let row1 = y1 * w2;
-            let out_row = y * w;
-            for x in 0..w {
-                let fx = ((x as f32 - 0.5) * 0.5).clamp(0.0, max_x2);
-                let x0 = fx.floor() as usize;
-                let x1 = (x0 + 1).min(w2 - 1);
-                let wx = fx - x0 as f32;
-                let top = bg2[row0 + x0] * (1.0 - wx) + bg2[row0 + x1] * wx;
-                let bot = bg2[row1 + x0] * (1.0 - wx) + bg2[row1 + x1] * wx;
-                bg_out[out_row + x] = (top * wy0 + bot * wy).min(src[out_row + x]);
+            let r0 = &bg2[y0 * w2..(y0 + 1) * w2];
+            let r1 = &bg2[y1 * w2..(y1 + 1) * w2];
+            let src_row = &src[y * w..(y + 1) * w];
+            let out_row = &mut bg_out[y * w..(y + 1) * w];
+
+            // Exact piecewise-linear 2× upsample of `fx = ((x - 0.5) * 0.5).clamp(0, w2 - 1)`:
+            // x = 0 -> b[0]; for k in 0..w2-1: x = 2k+1 -> 0.75*b[k] + 0.25*b[k+1],
+            // x = 2k+2 -> 0.25*b[k] + 0.75*b[k+1]; trailing even x = 2*w2-1 -> b[w2-1].
+            let mut b0 = r0[0] * wy0 + r1[0] * wy;
+            out_row[0] = b0.min(src_row[0]);
+            for k in 0..(w2 - 1) {
+                let b1 = r0[k + 1] * wy0 + r1[k + 1] * wy;
+                let x_odd = k * 2 + 1;
+                let x_even = x_odd + 1;
+                out_row[x_odd] = (0.75 * b0 + 0.25 * b1).min(src_row[x_odd]);
+                out_row[x_even] = (0.25 * b0 + 0.75 * b1).min(src_row[x_even]);
+                b0 = b1;
+            }
+            if w == w2 * 2 {
+                out_row[w - 1] = b0.min(src_row[w - 1]);
             }
         }
         return;
     }
 
-    let mut bg = octagonal_erode_f32(src, w, h, r);
+    let n = w * h;
+    octagonal_erode_f32_into(src, bg_buf, bg_tmp, line_in, line_out, pre, suf, w, h, r);
     if by_reconstruction {
-        morph_reconstruct_f32_inplace(&mut bg, src, w, h, true, in_queue, queue);
+        morph_reconstruct_f32_inplace(&mut bg_buf[..n], src, w, h, true, in_queue, queue);
     } else {
-        bg = octagonal_dilate_f32(&bg, w, h, r);
+        bg_ds.resize(n, 0.0);
+        bg_ds[..n].copy_from_slice(&bg_buf[..n]);
+        octagonal_dilate_f32_into(&bg_ds[..n], bg_buf, bg_tmp, line_in, line_out, pre, suf, w, h, r);
     }
-    bg_out.copy_from_slice(&bg);
+    bg_out[..n].copy_from_slice(&bg_buf[..n]);
 }
 
 fn sliding_min_1d(src: &[f32], dst: &mut [f32], r: usize, prefix: &mut [f32], suffix: &mut [f32]) {
@@ -1292,19 +1398,33 @@ fn sliding_max_1d(src: &[f32], dst: &mut [f32], r: usize, prefix: &mut [f32], su
     }
 }
 
-fn octagonal_erode_f32(src: &[f32], w: usize, h: usize, r: usize) -> Vec<f32> {
+#[allow(clippy::too_many_arguments)]
+fn octagonal_erode_f32_into(
+    src: &[f32],
+    out: &mut Vec<f32>,
+    tmp: &mut Vec<f32>,
+    line_in: &mut Vec<f32>,
+    line_out: &mut Vec<f32>,
+    pre: &mut Vec<f32>,
+    suf: &mut Vec<f32>,
+    w: usize,
+    h: usize,
+    r: usize,
+) {
+    let n = w * h;
+    out.resize(n, 0.0);
     if r == 0 {
-        return src.to_vec();
+        out[..n].copy_from_slice(&src[..n]);
+        return;
     }
     let r_diag = ((r as f64) * 0.4142).round() as usize;
     let r_hv = r.saturating_sub(r_diag).max(1);
-    let mut tmp = vec![0.0f32; w * h];
-    let mut out = vec![0.0f32; w * h];
+    tmp.resize(n, 0.0);
     let max_dim = w.max(h);
-    let mut line_in = vec![0.0f32; max_dim];
-    let mut line_out = vec![0.0f32; max_dim];
-    let mut pre = vec![0.0f32; max_dim];
-    let mut suf = vec![0.0f32; max_dim];
+    line_in.resize(max_dim, 0.0);
+    line_out.resize(max_dim, 0.0);
+    pre.resize(max_dim, 0.0);
+    suf.resize(max_dim, 0.0);
 
     for y in 0..h {
         let row = y * w;
@@ -1316,7 +1436,7 @@ fn octagonal_erode_f32(src: &[f32], w: usize, h: usize, r: usize) -> Vec<f32> {
         for y in 0..h { out[y * w + x] = line_out[y]; }
     }
     if r_diag == 0 {
-        return out;
+        return;
     }
     for start_x in 0..w {
         let len = (w - start_x).min(h);
@@ -1342,22 +1462,35 @@ fn octagonal_erode_f32(src: &[f32], w: usize, h: usize, r: usize) -> Vec<f32> {
         sliding_min_1d(&line_in[..len], &mut line_out[..len], r_diag, &mut pre[..len], &mut suf[..len]);
         for i in 0..len { out[(start_y + i) * w + (w - 1 - i)] = line_out[i]; }
     }
-    out
 }
 
-fn octagonal_dilate_f32(src: &[f32], w: usize, h: usize, r: usize) -> Vec<f32> {
+#[allow(clippy::too_many_arguments)]
+fn octagonal_dilate_f32_into(
+    src: &[f32],
+    out: &mut Vec<f32>,
+    tmp: &mut Vec<f32>,
+    line_in: &mut Vec<f32>,
+    line_out: &mut Vec<f32>,
+    pre: &mut Vec<f32>,
+    suf: &mut Vec<f32>,
+    w: usize,
+    h: usize,
+    r: usize,
+) {
+    let n = w * h;
+    out.resize(n, 0.0);
     if r == 0 {
-        return src.to_vec();
+        out[..n].copy_from_slice(&src[..n]);
+        return;
     }
     let r_diag = ((r as f64) * 0.4142).round() as usize;
     let r_hv = r.saturating_sub(r_diag).max(1);
-    let mut tmp = vec![0.0f32; w * h];
-    let mut out = vec![0.0f32; w * h];
+    tmp.resize(n, 0.0);
     let max_dim = w.max(h);
-    let mut line_in = vec![0.0f32; max_dim];
-    let mut line_out = vec![0.0f32; max_dim];
-    let mut pre = vec![0.0f32; max_dim];
-    let mut suf = vec![0.0f32; max_dim];
+    line_in.resize(max_dim, 0.0);
+    line_out.resize(max_dim, 0.0);
+    pre.resize(max_dim, 0.0);
+    suf.resize(max_dim, 0.0);
 
     for y in 0..h {
         let row = y * w;
@@ -1369,7 +1502,7 @@ fn octagonal_dilate_f32(src: &[f32], w: usize, h: usize, r: usize) -> Vec<f32> {
         for y in 0..h { out[y * w + x] = line_out[y]; }
     }
     if r_diag == 0 {
-        return out;
+        return;
     }
     for start_x in 0..w {
         let len = (w - start_x).min(h);
@@ -1395,7 +1528,6 @@ fn octagonal_dilate_f32(src: &[f32], w: usize, h: usize, r: usize) -> Vec<f32> {
         sliding_max_1d(&line_in[..len], &mut line_out[..len], r_diag, &mut pre[..len], &mut suf[..len]);
         for i in 0..len { out[(start_y + i) * w + (w - 1 - i)] = line_out[i]; }
     }
-    out
 }
 
 fn median_filter_f32_into(src: &[f32], out: &mut [f32], w: usize, h: usize, r: usize) {
@@ -1507,13 +1639,13 @@ fn morph_reconstruct_f32_inplace(
         }
     }
 
+    let fdiv = FastDiv::new(w);
     let mut head = 0usize;
     while head < queue.len() {
         let idx = queue[head] as usize;
         head += 1;
         in_queue[idx] = 0;
-        let x = idx % w;
-        let y = idx / w;
+        let (y, x) = fdiv.div_rem(idx);
         let val = marker[idx];
         let mut try_nb = |nb: usize| {
             let mk = mask[nb];
@@ -1546,6 +1678,112 @@ fn morph_reconstruct_f32_inplace(
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn gaussian_blur_f32_avx2(
+    src: &[f32],
+    tmp: &mut [f32],
+    dst: &mut [f32],
+    w: usize,
+    h: usize,
+    half_k: &[f32; 64],
+    r: usize,
+) {
+    use std::arch::x86_64::{_mm256_add_ps, _mm256_fmadd_ps, _mm256_loadu_ps, _mm256_mul_ps, _mm256_set1_ps, _mm256_storeu_ps};
+    let wi = w - 1;
+    let k0 = half_k[0];
+    let k0_v = _mm256_set1_ps(k0);
+    for y in 0..h {
+        let in_row = &src[y * w..(y + 1) * w];
+        let out_row = &mut tmp[y * w..(y + 1) * w];
+        let left_end = r.min(w);
+        for x in 0..left_end {
+            let mut acc = in_row[x] * k0;
+            for k in 1..=r {
+                acc += (in_row[x.saturating_sub(k)] + in_row[(x + k).min(wi)]) * half_k[k];
+            }
+            out_row[x] = acc;
+        }
+        if w > r * 2 {
+            let right_start = w - r;
+            let in_ptr = in_row.as_ptr();
+            let out_ptr = out_row.as_mut_ptr();
+            let mut x = left_end;
+            while x + 8 <= right_start {
+                unsafe {
+                    let mut acc = _mm256_mul_ps(_mm256_loadu_ps(in_ptr.add(x)), k0_v);
+                    for k in 1..=r {
+                        let s = _mm256_add_ps(
+                            _mm256_loadu_ps(in_ptr.add(x - k)),
+                            _mm256_loadu_ps(in_ptr.add(x + k)),
+                        );
+                        acc = _mm256_fmadd_ps(s, _mm256_set1_ps(half_k[k]), acc);
+                    }
+                    _mm256_storeu_ps(out_ptr.add(x), acc);
+                }
+                x += 8;
+            }
+            while x < right_start {
+                let mut acc = unsafe { *in_row.get_unchecked(x) } * k0;
+                for k in 1..=r {
+                    let s = unsafe { *in_row.get_unchecked(x - k) + *in_row.get_unchecked(x + k) };
+                    acc += s * half_k[k];
+                }
+                out_row[x] = acc;
+                x += 1;
+            }
+            for x in right_start..w {
+                let mut acc = in_row[x] * k0;
+                for k in 1..=r {
+                    acc += (in_row[x.saturating_sub(k)] + in_row[(x + k).min(wi)]) * half_k[k];
+                }
+                out_row[x] = acc;
+            }
+        }
+    }
+
+    let hi = h - 1;
+    for y in 0..h {
+        let out_row = &mut dst[y * w..(y + 1) * w];
+        let c_row = &tmp[y * w..(y + 1) * w];
+        let out_ptr = out_row.as_mut_ptr();
+        let c_ptr = c_row.as_ptr();
+        let mut x = 0usize;
+        while x + 8 <= w {
+            unsafe {
+                let v = _mm256_mul_ps(_mm256_loadu_ps(c_ptr.add(x)), k0_v);
+                _mm256_storeu_ps(out_ptr.add(x), v);
+            }
+            x += 8;
+        }
+        while x < w {
+            out_row[x] = c_row[x] * k0;
+            x += 1;
+        }
+        for k in 1..=r {
+            let wt = half_k[k];
+            let wt_v = _mm256_set1_ps(wt);
+            let r_up = &tmp[y.saturating_sub(k) * w..(y.saturating_sub(k) + 1) * w];
+            let r_dn = &tmp[(y + k).min(hi) * w..((y + k).min(hi) + 1) * w];
+            let up_ptr = r_up.as_ptr();
+            let dn_ptr = r_dn.as_ptr();
+            let mut x = 0usize;
+            while x + 8 <= w {
+                unsafe {
+                    let s = _mm256_add_ps(_mm256_loadu_ps(up_ptr.add(x)), _mm256_loadu_ps(dn_ptr.add(x)));
+                    let cur = _mm256_loadu_ps(out_ptr.add(x));
+                    _mm256_storeu_ps(out_ptr.add(x), _mm256_fmadd_ps(s, wt_v, cur));
+                }
+                x += 8;
+            }
+            while x < w {
+                out_row[x] += (r_up[x] + r_dn[x]) * wt;
+                x += 1;
+            }
+        }
+    }
+}
+
 fn gaussian_blur_f32_into(src: &[f32], tmp: &mut [f32], dst: &mut [f32], w: usize, h: usize, sigma: f32) {
     if sigma <= 0.0 {
         dst[..w * h].copy_from_slice(&src[..w * h]);
@@ -1565,6 +1803,15 @@ fn gaussian_blur_f32_into(src: &[f32], tmp: &mut [f32], dst: &mut [f32], w: usiz
     let inv_sum = 1.0 / sum;
     for k in 0..=r {
         half_k[k] *= inv_sum;
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
+        // SAFETY: AVX2 + FMA verified at runtime above; all slices have length >= w * h.
+        unsafe {
+            gaussian_blur_f32_avx2(src, tmp, dst, w, h, &half_k, r);
+        }
+        return;
     }
 
     let wi = w - 1;
@@ -1618,7 +1865,92 @@ fn gaussian_blur_f32_into(src: &[f32], tmp: &mut [f32], dst: &mut [f32], w: usiz
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn gaussian_blur_sigma1_avx2(src: &[f32], tmp: &mut [f32], dst: &mut [f32], w: usize, h: usize) {
+    use std::arch::x86_64::{_mm256_add_ps, _mm256_fmadd_ps, _mm256_loadu_ps, _mm256_mul_ps, _mm256_set1_ps, _mm256_storeu_ps};
+    const K0: f32 = 0.40261996;
+    const K1: f32 = 0.24420135;
+    const K2: f32 = 0.05448868;
+    let k0_v = _mm256_set1_ps(K0);
+    let k1_v = _mm256_set1_ps(K1);
+    let k2_v = _mm256_set1_ps(K2);
+    let wi = w - 1;
+    for y in 0..h {
+        let r = &src[y * w..(y + 1) * w];
+        let o = &mut tmp[y * w..(y + 1) * w];
+        for x in 0..2.min(w) {
+            o[x] = r[x] * K0
+                + (r[x.saturating_sub(1)] + r[(x + 1).min(wi)]) * K1
+                + (r[x.saturating_sub(2)] + r[(x + 2).min(wi)]) * K2;
+        }
+        if w > 4 {
+            let r_ptr = r.as_ptr();
+            let o_ptr = o.as_mut_ptr();
+            let end = w - 2;
+            let mut x = 2usize;
+            while x + 8 <= end {
+                unsafe {
+                    let s0 = _mm256_mul_ps(_mm256_loadu_ps(r_ptr.add(x)), k0_v);
+                    let s1 = _mm256_add_ps(_mm256_loadu_ps(r_ptr.add(x - 1)), _mm256_loadu_ps(r_ptr.add(x + 1)));
+                    let s2 = _mm256_add_ps(_mm256_loadu_ps(r_ptr.add(x - 2)), _mm256_loadu_ps(r_ptr.add(x + 2)));
+                    let acc = _mm256_fmadd_ps(s2, k2_v, _mm256_fmadd_ps(s1, k1_v, s0));
+                    _mm256_storeu_ps(o_ptr.add(x), acc);
+                }
+                x += 8;
+            }
+            while x < end {
+                o[x] = r[x] * K0 + (r[x - 1] + r[x + 1]) * K1 + (r[x - 2] + r[x + 2]) * K2;
+                x += 1;
+            }
+            for x in end..w {
+                o[x] = r[x] * K0
+                    + (r[x.saturating_sub(1)] + r[(x + 1).min(wi)]) * K1
+                    + (r[x.saturating_sub(2)] + r[(x + 2).min(wi)]) * K2;
+            }
+        }
+    }
+    let hi = h - 1;
+    for y in 0..h {
+        let o = &mut dst[y * w..(y + 1) * w];
+        let r0 = &tmp[y * w..(y + 1) * w];
+        let ru1 = &tmp[y.saturating_sub(1) * w..(y.saturating_sub(1) + 1) * w];
+        let rd1 = &tmp[(y + 1).min(hi) * w..((y + 1).min(hi) + 1) * w];
+        let ru2 = &tmp[y.saturating_sub(2) * w..(y.saturating_sub(2) + 1) * w];
+        let rd2 = &tmp[(y + 2).min(hi) * w..((y + 2).min(hi) + 1) * w];
+        let o_ptr = o.as_mut_ptr();
+        let r0_ptr = r0.as_ptr();
+        let ru1_ptr = ru1.as_ptr();
+        let rd1_ptr = rd1.as_ptr();
+        let ru2_ptr = ru2.as_ptr();
+        let rd2_ptr = rd2.as_ptr();
+        let mut x = 0usize;
+        while x + 8 <= w {
+            unsafe {
+                let s0 = _mm256_mul_ps(_mm256_loadu_ps(r0_ptr.add(x)), k0_v);
+                let s1 = _mm256_add_ps(_mm256_loadu_ps(ru1_ptr.add(x)), _mm256_loadu_ps(rd1_ptr.add(x)));
+                let s2 = _mm256_add_ps(_mm256_loadu_ps(ru2_ptr.add(x)), _mm256_loadu_ps(rd2_ptr.add(x)));
+                let acc = _mm256_fmadd_ps(s2, k2_v, _mm256_fmadd_ps(s1, k1_v, s0));
+                _mm256_storeu_ps(o_ptr.add(x), acc);
+            }
+            x += 8;
+        }
+        while x < w {
+            o[x] = r0[x] * K0 + (ru1[x] + rd1[x]) * K1 + (ru2[x] + rd2[x]) * K2;
+            x += 1;
+        }
+    }
+}
+
 fn gaussian_blur_sigma1_into(src: &[f32], tmp: &mut [f32], dst: &mut [f32], w: usize, h: usize) {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
+        // SAFETY: AVX2 + FMA verified at runtime above; all slices have length >= w * h.
+        unsafe {
+            gaussian_blur_sigma1_avx2(src, tmp, dst, w, h);
+        }
+        return;
+    }
     const K0: f32 = 0.40261996;
     const K1: f32 = 0.24420135;
     const K2: f32 = 0.05448868;
@@ -1685,6 +2017,7 @@ fn label_connected_4_into(mask: &[u8], labels: &mut Vec<u32>, stack: &mut Vec<us
     labels.resize(n, 0);
     labels[..n].fill(0);
     stack.clear();
+    let fdiv = FastDiv::new(w);
     let mut next_lbl = 0u32;
     for i in 0..n {
         if mask[i] == 0 || labels[i] != 0 {
@@ -1694,8 +2027,7 @@ fn label_connected_4_into(mask: &[u8], labels: &mut Vec<u32>, stack: &mut Vec<us
         labels[i] = next_lbl;
         stack.push(i);
         while let Some(cur) = stack.pop() {
-            let x = cur % w;
-            let y = cur / w;
+            let (y, x) = fdiv.div_rem(cur);
             if x > 0 {
                 let nb = cur - 1;
                 if mask[nb] != 0 && labels[nb] == 0 { labels[nb] = next_lbl; stack.push(nb); }
@@ -1722,6 +2054,7 @@ fn label_connected_8_into(mask: &[u8], labels: &mut Vec<u32>, stack: &mut Vec<us
     labels.resize(n, 0);
     labels[..n].fill(0);
     stack.clear();
+    let fdiv = FastDiv::new(w);
     let mut next_lbl = 0u32;
     for i in 0..n {
         if mask[i] == 0 || labels[i] != 0 {
@@ -1731,8 +2064,7 @@ fn label_connected_8_into(mask: &[u8], labels: &mut Vec<u32>, stack: &mut Vec<us
         labels[i] = next_lbl;
         stack.push(i);
         while let Some(cur) = stack.pop() {
-            let x = cur % w;
-            let y = cur / w;
+            let (y, x) = fdiv.div_rem(cur);
             let y0 = y.saturating_sub(1);
             let y1 = (y + 1).min(h - 1);
             let x0 = x.saturating_sub(1);
@@ -1802,6 +2134,7 @@ fn watershed_intrusive_buckets(
         }
     }
 
+    let fdiv = FastDiv::new(w);
     let mut b = top_b;
     loop {
         while heads[b] != NIL {
@@ -1810,8 +2143,7 @@ fn watershed_intrusive_buckets(
             if labels[idx] != 0 {
                 continue;
             }
-            let x = idx % w;
-            let y = idx / w;
+            let (y, x) = fdiv.div_rem(idx);
             let mut chosen = 0u32;
             let mut conflict = false;
             let mut check_nb = |nb: usize| {
@@ -1885,9 +2217,9 @@ fn fill_holes_binary_into(bp: &mut [u8], vis: &mut Vec<u8>, stack: &mut Vec<usiz
         let r = l + w - 1;
         if bp[r] == 0 && vis[r] == 0 { vis[r] = 1; stack.push(r); }
     }
+    let fdiv = FastDiv::new(w);
     while let Some(cur) = stack.pop() {
-        let x = cur % w;
-        let y = cur / w;
+        let (y, x) = fdiv.div_rem(cur);
         if x > 0 {
             let nb = cur - 1;
             if bp[nb] == 0 && vis[nb] == 0 { vis[nb] = 1; stack.push(nb); }
@@ -1916,52 +2248,65 @@ fn fill_holes_binary_into(bp: &mut [u8], vis: &mut Vec<u8>, stack: &mut Vec<usiz
 // Exact O(N) Felzenszwalb-Huttenlocher EDT & Nearest-Seed Euclidean Voronoi
 // ============================================================================
 
+#[allow(clippy::too_many_arguments)]
 fn exact_edt_binary_into(
     bp: &[u8],
     g: &mut Vec<f32>,
     out: &mut Vec<f32>,
     v: &mut Vec<usize>,
     z: &mut Vec<f32>,
+    last_y: &mut Vec<u32>,
     w: usize,
     h: usize,
 ) {
     let n = w * h;
     let inf = 1.0e20f32;
     g.resize(n, inf);
-    g[..n].fill(inf);
     out.resize(n, 0.0);
     out[..n].fill(0.0);
     v.resize(w, 0);
     z.resize(w + 1, 0.0);
+    last_y.resize(w, u32::MAX);
+    last_y[..w].fill(u32::MAX);
 
-    for x in 0..w {
-        let mut d = if bp[x] == 0 { 0usize } else { h + w + 1 };
-        g[x] = if d == 0 { 0.0 } else { inf };
-        for y in 1..h {
-            let idx = y * w + x;
-            if bp[idx] == 0 {
-                d = 0;
-                g[idx] = 0.0;
+    // Row-major top-down + bottom-up 1D vertical EDT (L1-sequential instead of column-strided)
+    for y in 0..h {
+        let row = y * w;
+        let bp_row = &bp[row..row + w];
+        let g_row = &mut g[row..row + w];
+        let y32 = y as u32;
+        for x in 0..w {
+            if bp_row[x] == 0 {
+                last_y[x] = y32;
+                g_row[x] = 0.0;
             } else {
-                d += 1;
-                if d < h + w {
-                    let df = d as f32;
-                    g[idx] = df * df;
+                let ly = last_y[x];
+                if ly != u32::MAX {
+                    let df = (y32 - ly) as f32;
+                    g_row[x] = df * df;
+                } else {
+                    g_row[x] = inf;
                 }
             }
         }
-        let mut d = if bp[(h - 1) * w + x] == 0 { 0usize } else { h + w + 1 };
-        for y in (0..h.saturating_sub(1)).rev() {
-            let idx = y * w + x;
-            if bp[idx] == 0 {
-                d = 0;
-                g[idx] = 0.0;
+    }
+    last_y[..w].fill(u32::MAX);
+    for y in (0..h).rev() {
+        let row = y * w;
+        let bp_row = &bp[row..row + w];
+        let g_row = &mut g[row..row + w];
+        let y32 = y as u32;
+        for x in 0..w {
+            if bp_row[x] == 0 {
+                last_y[x] = y32;
             } else {
-                d += 1;
-                if d < h + w {
-                    let df = d as f32;
+                let ny = last_y[x];
+                if ny != u32::MAX {
+                    let df = (ny - y32) as f32;
                     let d2 = df * df;
-                    if d2 < g[idx] { g[idx] = d2; }
+                    if d2 < g_row[x] {
+                        g_row[x] = d2;
+                    }
                 }
             }
         }
@@ -1969,6 +2314,11 @@ fn exact_edt_binary_into(
 
     for y in 0..h {
         let row = y * w;
+        let bp_row = &bp[row..row + w];
+        // Rows with zero foreground pixels stay 0.0 in `out` — skip the entire parabola envelope!
+        if !bp_row.iter().any(|&b| b != 0) {
+            continue;
+        }
         let f = &g[row..row + w];
         let mut k = 0usize;
         let mut has_any = false;
@@ -2033,60 +2383,81 @@ fn exact_voronoi_expand_into(
     out: &mut Vec<u32>,
     v: &mut Vec<usize>,
     z: &mut Vec<f32>,
+    last_y: &mut Vec<u32>,
+    last_l: &mut Vec<u32>,
     w: usize,
     h: usize,
     max_radius: f32,
 ) {
     let n = w * h;
     let max_r2 = max_radius * max_radius;
-    let max_r_i = max_radius.ceil() as usize;
+    let max_r_i = max_radius.ceil() as u32;
     let inf = 1.0e20f32;
 
     g.resize(n, inf);
-    g[..n].fill(inf);
     col_lbl.resize(n, 0);
-    col_lbl[..n].fill(0);
     out.resize(n, 0);
     out[..n].fill(0);
     v.resize(w, 0);
     z.resize(w + 1, 0.0);
+    last_y.resize(w, u32::MAX);
+    last_y[..w].fill(u32::MAX);
+    last_l.resize(w, 0);
+    last_l[..w].fill(0);
 
-    for x in 0..w {
-        let mut last_y = usize::MAX;
-        let mut last_l = 0u32;
-        for y in 0..h {
-            let idx = y * w + x;
-            let l = nuc_labels[idx];
+    // Row-major top-down + bottom-up 1D vertical nearest-seed pass
+    for y in 0..h {
+        let row = y * w;
+        let nl_row = &nuc_labels[row..row + w];
+        let g_row = &mut g[row..row + w];
+        let cl_row = &mut col_lbl[row..row + w];
+        let y32 = y as u32;
+        for x in 0..w {
+            let l = nl_row[x];
             if l != 0 {
-                last_y = y;
-                last_l = l;
-                g[idx] = 0.0;
-                col_lbl[idx] = l;
-            } else if last_y != usize::MAX {
-                let dy = y - last_y;
-                if dy <= max_r_i {
-                    let dyf = dy as f32;
-                    g[idx] = dyf * dyf;
-                    col_lbl[idx] = last_l;
+                last_y[x] = y32;
+                last_l[x] = l;
+                g_row[x] = 0.0;
+                cl_row[x] = l;
+            } else {
+                let ly = last_y[x];
+                if ly != u32::MAX {
+                    let dy = y32 - ly;
+                    if dy <= max_r_i {
+                        let dyf = dy as f32;
+                        g_row[x] = dyf * dyf;
+                        cl_row[x] = last_l[x];
+                        continue;
+                    }
                 }
+                g_row[x] = inf;
+                cl_row[x] = 0;
             }
         }
-        let mut next_y = usize::MAX;
-        let mut next_l = 0u32;
-        for y in (0..h).rev() {
-            let idx = y * w + x;
-            let l = nuc_labels[idx];
+    }
+    last_y[..w].fill(u32::MAX);
+    for y in (0..h).rev() {
+        let row = y * w;
+        let nl_row = &nuc_labels[row..row + w];
+        let g_row = &mut g[row..row + w];
+        let cl_row = &mut col_lbl[row..row + w];
+        let y32 = y as u32;
+        for x in 0..w {
+            let l = nl_row[x];
             if l != 0 {
-                next_y = y;
-                next_l = l;
-            } else if next_y != usize::MAX {
-                let dy = next_y - y;
-                if dy <= max_r_i {
-                    let dyf = dy as f32;
-                    let d2 = dyf * dyf;
-                    if d2 < g[idx] {
-                        g[idx] = d2;
-                        col_lbl[idx] = next_l;
+                last_y[x] = y32;
+                last_l[x] = l;
+            } else {
+                let ny = last_y[x];
+                if ny != u32::MAX {
+                    let dy = ny - y32;
+                    if dy <= max_r_i {
+                        let dyf = dy as f32;
+                        let d2 = dyf * dyf;
+                        if d2 < g_row[x] {
+                            g_row[x] = d2;
+                            cl_row[x] = last_l[x];
+                        }
                     }
                 }
             }
@@ -2567,6 +2938,23 @@ impl RunningStats {
     }
 
     #[inline(always)]
+    fn merge(a: Self, b: Self) -> Self {
+        if a.count == 0 {
+            return b;
+        }
+        if b.count == 0 {
+            return a;
+        }
+        Self {
+            count: a.count + b.count,
+            sum: a.sum + b.sum,
+            sum_sq: a.sum_sq + b.sum_sq,
+            min: a.min.min(b.min),
+            max: a.max.max(b.max),
+        }
+    }
+
+    #[inline(always)]
     fn mean(&self) -> f32 {
         if self.count == 0 { f32::NAN } else { (self.sum / self.count as f64) as f32 }
     }
@@ -2767,7 +3155,9 @@ mod tests {
         let mut got = Vec::new();
         let mut v = Vec::new();
         let mut z = Vec::new();
-        exact_voronoi_expand_into(&seeds, &mut g, &mut cl, &mut got, &mut v, &mut z, w, h, r);
+        let mut ly = Vec::new();
+        let mut ll = Vec::new();
+        exact_voronoi_expand_into(&seeds, &mut g, &mut cl, &mut got, &mut v, &mut z, &mut ly, &mut ll, w, h, r);
         let pts = [(10isize, 10isize, 1u32), (25, 10, 2), (17, 24, 3)];
         for y in 0..h {
             for x in 0..w {
@@ -2791,6 +3181,16 @@ mod tests {
                 if !tie {
                     assert_eq!(got[y * w + x], best_l, "Voronoi mismatch at ({x},{y})");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn fast_div_exact_across_widths_and_bounds() {
+        for d in [1usize, 2, 3, 5, 7, 16, 63, 64, 255, 256, 511, 512, 560, 562, 600, 1023, 1024, 4096] {
+            let fd = FastDiv::new(d);
+            for n in [0usize, 1, d.saturating_sub(1), d, d + 1, d * 7 + (d / 2), 313_599, 16_777_215, u32::MAX as usize] {
+                assert_eq!(fd.div_rem(n), (n / d, n % d), "FastDiv mismatch for n={n}, d={d}");
             }
         }
     }

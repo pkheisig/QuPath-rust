@@ -678,7 +678,7 @@ pub fn run_classifier_on_store(
         },
     }
 
-    let meas = store.meas();
+    let meas = store.meas_seg();
     let dom_sid = store.dominant_schema_idx();
     let rows_free_of_f32_max = !store.has_f32_max();
     let mut max_rtrees_classes = 0usize;
@@ -803,7 +803,6 @@ pub fn run_classifier_on_store(
     const CHUNK: usize = 4096;
     const MICRO: usize = 512;
     let reset_existing = !is_composite;
-    let meas_total = meas.len();
 
     // Phase 1: L2-cache-blocked parallel evaluation over 4,096-object chunks processed in 512-cell
     // micro-batches, OUTER-looping over one forest/leaf at a time:
@@ -853,13 +852,10 @@ pub fn run_classifier_on_store(
                     seqs[slot].clear();
                     let sid = o.meas_schema_idx;
                     if sid >= 0 && (sid as usize) < n_schemas {
-                        let off_u = o.meas_off as usize;
-                        let end_u = off_u.saturating_add(o.meas_len as usize).min(meas_total);
-                        batch_rows.push(if off_u <= end_u {
-                            &meas[off_u..end_u]
-                        } else {
-                            &[]
-                        });
+                        batch_rows.push(
+                            meas.get_range(o.meas_off as usize, o.meas_len as usize)
+                                .unwrap_or(&[]),
+                        );
                         batch_sids.push(sid);
                     } else {
                         batch_rows.push(&[]);

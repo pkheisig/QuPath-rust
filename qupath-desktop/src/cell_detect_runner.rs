@@ -27,9 +27,20 @@ use qupath_rust_core::tiff::{
     f16_bits_to_f32, RawTileArcs, PIXEL_FLOAT16, PIXEL_FLOAT32, PIXEL_UINT16, PIXEL_UINT8,
 };
 use rayon::prelude::*;
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
+
+#[derive(Default)]
+struct RunnerTileScratch {
+    det_plane: Vec<f32>,
+    fg_locs: Vec<(u16, u32)>,
+}
+
+thread_local! {
+    static RUNNER_SCRATCH: RefCell<RunnerTileScratch> = RefCell::new(RunnerTileScratch::default());
+}
 
 /// Static 256 KB L2-resident lookup table for 1-load `f16 -> f32` conversion.
 fn f16_lut() -> &'static [f32; 65536] {
@@ -623,89 +634,94 @@ impl SlideManager {
 
                 // Small local grid of `Option<&RawTileArcs>` (typically 2×2 or 3×3) for O(1) indexing!
                 let mut local_tiles: Vec<Option<&RawTileArcs>> = vec![None; grid_nx * grid_ny];
-                let mut det_plane = vec![0.0f32; pw * ph];
+                RUNNER_SCRATCH.with(|cell| {
+                    let mut rsc = cell.borrow_mut();
+                    let n_px = pw * ph;
+                    rsc.det_plane.resize(n_px, 0.0);
+                    rsc.det_plane[..n_px].fill(0.0);
 
-                for gy_i in 0..grid_ny {
-                    let nty_i = nty0 + gy_i;
-                    let tile_gy0 = nty_i * th;
-                    for gx_i in 0..grid_nx {
-                        let ntx_i = ntx0 + gx_i;
-                        let Some(arcs) = tile_map.get(&(ntx_i as u32, nty_i as u32)) else {
-                            continue;
-                        };
-                        local_tiles[gy_i * grid_nx + gx_i] = Some(arcs);
-                        let tile_gx0 = ntx_i * tw;
-                        let tile_w = arcs.width as usize;
-                        let tile_h = arcs.height as usize;
-                        let ov_x0 = job.px0.max(tile_gx0);
-                        let ov_y0 = job.py0.max(tile_gy0);
-                        let ov_x1 = job.px1.min(tile_gx0 + tile_w);
-                        let ov_y1 = job.py1.min(tile_gy0 + tile_h);
-                        if ov_x0 >= ov_x1 || ov_y0 >= ov_y1 {
-                            continue;
-                        }
-                        copy_tile_channel_to_f32(
-                            arcs,
-                            det_plane_pos,
-                            req.channel,
-                            tile_w,
-                            ov_x0 - tile_gx0,
-                            ov_y0 - tile_gy0,
-                            ov_x1 - ov_x0,
-                            ov_y1 - ov_y0,
-                            &mut det_plane,
-                            pw,
-                            ov_x0 - job.px0,
-                            ov_y0 - job.py0,
-                            lut,
-                        );
-                    }
-                }
-
-                // Pre-resolved `(local_tile_slot, pixel_offset_within_tile)` cached once across all C channels!
-                let mut fg_locs: Vec<(u16, u32)> = Vec::new();
-                detect_cells_in_tile_with_sampler(
-                    pw,
-                    ph,
-                    job.px0 as f64,
-                    job.py0 as f64,
-                    core,
-                    &det_plane,
-                    n_meas_ch,
-                    job.roi_mask.as_deref(),
-                    &tile_params,
-                    |ch, fg_indices, out_vals| {
-                        // Fast-path: channel `req.channel` is ALREADY decoded in `det_plane`!
-                        if ch == req.channel {
-                            for (dst, &pi) in out_vals.iter_mut().zip(fg_indices.iter()) {
-                                *dst = unsafe { *det_plane.get_unchecked(pi as usize) };
+                    for gy_i in 0..grid_ny {
+                        let nty_i = nty0 + gy_i;
+                        let tile_gy0 = nty_i * th;
+                        for gx_i in 0..grid_nx {
+                            let ntx_i = ntx0 + gx_i;
+                            let Some(arcs) = tile_map.get(&(ntx_i as u32, nty_i as u32)) else {
+                                continue;
+                            };
+                            local_tiles[gy_i * grid_nx + gx_i] = Some(arcs);
+                            let tile_gx0 = ntx_i * tw;
+                            let tile_w = arcs.width as usize;
+                            let tile_h = arcs.height as usize;
+                            let ov_x0 = job.px0.max(tile_gx0);
+                            let ov_y0 = job.py0.max(tile_gy0);
+                            let ov_x1 = job.px1.min(tile_gx0 + tile_w);
+                            let ov_y1 = job.py1.min(tile_gy0 + tile_h);
+                            if ov_x0 >= ov_x1 || ov_y0 >= ov_y1 {
+                                continue;
                             }
-                            return;
+                            copy_tile_channel_to_f32(
+                                arcs,
+                                det_plane_pos,
+                                req.channel,
+                                tile_w,
+                                ov_x0 - tile_gx0,
+                                ov_y0 - tile_gy0,
+                                ov_x1 - ov_x0,
+                                ov_y1 - ov_y0,
+                                &mut rsc.det_plane[..n_px],
+                                pw,
+                                ov_x0 - job.px0,
+                                ov_y0 - job.py0,
+                                lut,
+                            );
                         }
-                        // Build `(local_tile_slot, pixel_offset)` ONCE on first non-det channel
-                        if fg_locs.len() != fg_indices.len() {
-                            fg_locs.clear();
-                            fg_locs.reserve(fg_indices.len());
-                            for &pi in fg_indices {
-                                let p = pi as usize;
-                                let gx = job.px0 + (p % pw);
-                                let gy = job.py0 + (p / pw);
-                                let txi = gx / tw;
-                                let tyi = gy / th;
-                                let slot = (tyi - nty0) * grid_nx + (txi - ntx0);
-                                if let Some(arcs) = local_tiles[slot] {
-                                    let lx = gx - txi * tw;
-                                    let ly = gy - tyi * th;
-                                    let off = (ly * (arcs.width as usize) + lx) as u32;
-                                    fg_locs.push((slot as u16, off));
-                                } else {
-                                    fg_locs.push((u16::MAX, 0));
+                    }
+
+                    let RunnerTileScratch { det_plane, fg_locs } = &mut *rsc;
+                    fg_locs.clear();
+                    detect_cells_in_tile_with_sampler(
+                        pw,
+                        ph,
+                        job.px0 as f64,
+                        job.py0 as f64,
+                        core,
+                        &det_plane[..n_px],
+                        n_meas_ch,
+                        job.roi_mask.as_deref(),
+                        &tile_params,
+                        |ch, fg_indices, out_vals| {
+                            // Fast-path: channel `req.channel` is ALREADY decoded in `det_plane`!
+                            if ch == req.channel {
+                                for (dst, &pi) in out_vals.iter_mut().zip(fg_indices.iter()) {
+                                    *dst = unsafe { *det_plane.get_unchecked(pi as usize) };
+                                }
+                                return;
+                            }
+                            // Build `(local_tile_slot, pixel_offset)` ONCE on first non-det channel
+                            if fg_locs.len() != fg_indices.len() {
+                                fg_locs.clear();
+                                fg_locs.reserve(fg_indices.len());
+                                for &pi in fg_indices {
+                                    let p = pi as usize;
+                                    let gx = job.px0 + (p % pw);
+                                    let gy = job.py0 + (p / pw);
+                                    let txi = gx / tw;
+                                    let tyi = gy / th;
+                                    let slot = (tyi - nty0) * grid_nx + (txi - ntx0);
+                                    if let Some(arcs) = local_tiles[slot] {
+                                        let lx = gx - txi * tw;
+                                        let ly = gy - tyi * th;
+                                        let off = (ly * (arcs.width as usize) + lx) as u32;
+                                        fg_locs.push((slot as u16, off));
+                                    } else {
+                                        fg_locs.push((u16::MAX, 0));
+                                    }
                                 }
                             }
-                        }
-                        sample_fg_channel_from_tiles(&local_tiles, ch, &fg_locs, out_vals, lut);
-                    },
-                )
+                            sample_fg_channel_from_tiles(&local_tiles, ch, fg_locs, out_vals, lut);
+                        },
+                    )
+                })
             })
             .collect();
 
@@ -862,67 +878,53 @@ impl SlideManager {
             .map(|a| a.rings.first().map_or(0, |r| r.len() * 2))
             .sum();
 
-        // Fast bulk parallel copy of existing base buffers ONLY when preserved cells exist and
-        // dead bytes stay bounded (<= 16 MiB); otherwise compact preserved slices so repeated ROI
-        // tweaks never grow RAM unboundedly.
+        // Zero-copy Overlay strategy when preserved cells exist in `old_store_opt`:
+        // Unchanged base cells keep their offsets directly into `flat_base` (0 MB copied, 0 page
+        // faults!), while any prior-delta preserved cells + live annotations + newly detected cells
+        // are packed into compact `delta_verts`/`delta_wkb`/`delta_meas` at offsets `>= base_*_len`!
         let mut preserved_objs = preserved_objs;
-        let (mut verts, mut wkb, mut meas) = if !preserved_objs.is_empty() {
-            if let Some(ref s) = old_store_opt {
-                let bv = s.verts();
-                let bw = s.wkb();
-                let bm = s.meas();
-                let mut used_v = 0usize;
-                let mut used_w = 0usize;
-                let mut used_m = 0usize;
-                for o in &preserved_objs {
-                    match o.roi_kind {
-                        ROI_NONE => {}
-                        ROI_WKB_GEOMETRY => used_w += o.roi_len as usize,
-                        _ => used_v += o.roi_len as usize,
-                    }
-                    match o.nuc_kind {
-                        ROI_NONE => {}
-                        ROI_WKB_GEOMETRY => used_w += o.nuc_len as usize,
-                        _ => used_v += o.nuc_len as usize,
-                    }
-                    if o.meas_schema_idx >= 0 {
-                        used_m += o.meas_len as usize;
-                    }
-                }
-                let dead_bytes = bv.len().saturating_sub(used_v) * 4
-                    + bw.len().saturating_sub(used_w)
-                    + bm.len().saturating_sub(used_m) * 4;
-                let near_u32 = bv.len() > (u32::MAX as usize) - 64 * 1024 * 1024
-                    || bm.len() > (u32::MAX as usize) - 64 * 1024 * 1024;
-                if dead_bytes <= 16 * 1024 * 1024 && !near_u32 {
-                    let mut v = Vec::with_capacity(bv.len() + ann_verts_est + new_verts_len);
-                    parallel_extend_f32(&mut v, bv);
-                    let mut w = Vec::with_capacity(bw.len() + 64 * 1024);
-                    w.extend_from_slice(bw);
-                    let mut m = Vec::with_capacity(bm.len() + new_meas_len);
-                    parallel_extend_f32(&mut m, bm);
-                    (v, w, m)
-                } else {
-                    let mut v = Vec::with_capacity(used_v + ann_verts_est + new_verts_len);
-                    let mut w = Vec::with_capacity(used_w + 64 * 1024);
-                    let mut m = Vec::with_capacity(used_m + new_meas_len);
+        let overlay_base: Option<Arc<QpRustStore>> = if !preserved_objs.is_empty() {
+            old_store_opt.as_ref().map(QpRustStore::flat_base_arc)
+        } else {
+            None
+        };
+        let (base_v_len, base_w_len, base_m_len) = match &overlay_base {
+            Some(fb) => (fb.verts().len(), fb.wkb().len(), fb.meas().len()),
+            None => (0, 0, 0),
+        };
+        let mut delta_verts: Vec<f32> = Vec::with_capacity(ann_verts_est + new_verts_len);
+        let mut delta_wkb: Vec<u8> = Vec::new();
+        let mut delta_meas: Vec<f32> = Vec::with_capacity(new_meas_len);
+
+        // If `old_store_opt` was already an Overlay, carry forward only the preserved objects whose
+        // geometry/measurements lived in its `delta` (offsets >= `base_*_len`) so memory never grows!
+        if overlay_base.is_some() {
+            if let Some(ref old_s) = old_store_opt {
+                let ov_v = old_s.verts_seg();
+                let ov_w = old_s.wkb_seg();
+                let ov_m = old_s.meas_seg();
+                if !ov_v.delta.is_empty() || !ov_w.delta.is_empty() || !ov_m.delta.is_empty() {
                     for o in &mut preserved_objs {
                         match o.roi_kind {
                             ROI_NONE => {}
                             ROI_WKB_GEOMETRY => {
                                 let off = o.roi_off as usize;
                                 let len = o.roi_len as usize;
-                                if len > 0 && off.saturating_add(len) <= bw.len() {
-                                    o.roi_off = w.len() as u32;
-                                    w.extend_from_slice(&bw[off..off + len]);
+                                if off >= base_w_len && len > 0 {
+                                    if let Some(sl) = ov_w.get_range(off, len) {
+                                        o.roi_off = (base_w_len + delta_wkb.len()) as u32;
+                                        delta_wkb.extend_from_slice(sl);
+                                    }
                                 }
                             }
                             _ => {
                                 let off = o.roi_off as usize;
                                 let len = o.roi_len as usize;
-                                if len > 0 && off.saturating_add(len) <= bv.len() {
-                                    o.roi_off = v.len() as u32;
-                                    v.extend_from_slice(&bv[off..off + len]);
+                                if off >= base_v_len && len > 0 {
+                                    if let Some(sl) = ov_v.get_range(off, len) {
+                                        o.roi_off = (base_v_len + delta_verts.len()) as u32;
+                                        delta_verts.extend_from_slice(sl);
+                                    }
                                 }
                             }
                         }
@@ -931,45 +933,38 @@ impl SlideManager {
                             ROI_WKB_GEOMETRY => {
                                 let off = o.nuc_off as usize;
                                 let len = o.nuc_len as usize;
-                                if len > 0 && off.saturating_add(len) <= bw.len() {
-                                    o.nuc_off = w.len() as u32;
-                                    w.extend_from_slice(&bw[off..off + len]);
+                                if off >= base_w_len && len > 0 {
+                                    if let Some(sl) = ov_w.get_range(off, len) {
+                                        o.nuc_off = (base_w_len + delta_wkb.len()) as u32;
+                                        delta_wkb.extend_from_slice(sl);
+                                    }
                                 }
                             }
                             _ => {
                                 let off = o.nuc_off as usize;
                                 let len = o.nuc_len as usize;
-                                if len > 0 && off.saturating_add(len) <= bv.len() {
-                                    o.nuc_off = v.len() as u32;
-                                    v.extend_from_slice(&bv[off..off + len]);
+                                if off >= base_v_len && len > 0 {
+                                    if let Some(sl) = ov_v.get_range(off, len) {
+                                        o.nuc_off = (base_v_len + delta_verts.len()) as u32;
+                                        delta_verts.extend_from_slice(sl);
+                                    }
                                 }
                             }
                         }
                         if o.meas_schema_idx >= 0 && o.meas_len > 0 {
                             let off = o.meas_off as usize;
                             let len = o.meas_len as usize;
-                            if off.saturating_add(len) <= bm.len() {
-                                o.meas_off = m.len() as u32;
-                                m.extend_from_slice(&bm[off..off + len]);
+                            if off >= base_m_len {
+                                if let Some(sl) = ov_m.get_range(off, len) {
+                                    o.meas_off = (base_m_len + delta_meas.len()) as u32;
+                                    delta_meas.extend_from_slice(sl);
+                                }
                             }
                         }
                     }
-                    (v, w, m)
                 }
-            } else {
-                (
-                    Vec::with_capacity(ann_verts_est + new_verts_len),
-                    Vec::new(),
-                    Vec::with_capacity(new_meas_len),
-                )
             }
-        } else {
-            (
-                Vec::with_capacity(ann_verts_est + new_verts_len),
-                Vec::new(),
-                Vec::with_capacity(new_meas_len),
-            )
-        };
+        }
 
         let mut objects: Vec<CompactObject> =
             Vec::with_capacity(1 + live_anns.len() + preserved_objs.len() + detected_count);
@@ -1024,20 +1019,20 @@ impl SlideManager {
             let (roi_kind, roi_off, roi_len) = if ann.rings.is_empty() {
                 (ROI_NONE, 0, 0)
             } else if ann.rings.len() == 1 && !ann.hole_flags.first().copied().unwrap_or(false) {
-                let off = u32::try_from(verts.len())
+                let off = u32::try_from(base_v_len + delta_verts.len())
                     .map_err(|_| "vertex buffer overflow".to_string())?;
                 for &[x, y] in &ann.rings[0] {
-                    verts.push(x);
-                    verts.push(y);
+                    delta_verts.push(x);
+                    delta_verts.push(y);
                 }
                 (ROI_POLYGON, off, (ann.rings[0].len() * 2) as u32)
             } else {
                 let encoded = encode_wkb_rings(&ann.rings, &ann.hole_flags);
-                let off = u32::try_from(wkb.len())
+                let off = u32::try_from(base_w_len + delta_wkb.len())
                     .map_err(|_| "WKB buffer overflow".to_string())?;
                 let len = u32::try_from(encoded.len())
                     .map_err(|_| "WKB geometry exceeds 4 GiB limit".to_string())?;
-                wkb.extend_from_slice(&encoded);
+                delta_wkb.extend_from_slice(&encoded);
                 (ROI_WKB_GEOMETRY, off, len)
             };
             let perimeter = ann.rings.iter().map(|r| ring_perimeter(r)).sum::<f64>() as f32;
@@ -1096,26 +1091,26 @@ impl SlideManager {
             for cell in tile_cells {
                 let hi = (next_u64() & !0x0000_0000_0000_F000) | 0x0000_0000_0000_4000;
                 let lo = (next_u64() & 0x3FFF_FFFF_FFFF_FFFF) | 0x8000_0000_0000_0000;
-                let roi_off = u32::try_from(verts.len())
+                let roi_off = u32::try_from(base_v_len + delta_verts.len())
                     .map_err(|_| "vertex buffer overflow".to_string())?;
                 let roi_len = cell.cell_verts.len() as u32;
-                verts.extend_from_slice(&cell.cell_verts);
+                delta_verts.extend_from_slice(&cell.cell_verts);
 
                 let (nuc_kind, nuc_off, nuc_len) = if !cell.nuc_verts.is_empty() {
-                    let off = u32::try_from(verts.len())
+                    let off = u32::try_from(base_v_len + delta_verts.len())
                         .map_err(|_| "vertex buffer overflow".to_string())?;
                     let len = cell.nuc_verts.len() as u32;
-                    verts.extend_from_slice(&cell.nuc_verts);
+                    delta_verts.extend_from_slice(&cell.nuc_verts);
                     (ROI_POLYGON, off, len)
                 } else {
                     (ROI_NONE, 0, 0)
                 };
 
                 let (m_sid, m_off, m_len) = if new_schema_idx >= 0 && !cell.measurements.is_empty() {
-                    let off = u32::try_from(meas.len())
+                    let off = u32::try_from(base_m_len + delta_meas.len())
                         .map_err(|_| "measurement buffer overflow".to_string())?;
                     let len = cell.measurements.len() as u32;
-                    meas.extend_from_slice(&cell.measurements);
+                    delta_meas.extend_from_slice(&cell.measurements);
                     (new_schema_idx, off, len)
                 } else {
                     (-1, 0, 0)
@@ -1161,14 +1156,12 @@ impl SlideManager {
         new_meta.measSchemas = meas_schemas;
         let meta_bytes = serde_json::to_vec(&new_meta).unwrap_or_else(|_| b"{}".to_vec());
 
-        // Zero-disk-I/O in-memory `QpRustStore`!
-        let new_store = Arc::new(QpRustStore::from_in_memory(
-            meta_bytes,
-            objects,
-            verts,
-            wkb,
-            meas,
-        ));
+        // Zero-disk-I/O & zero-base-copy `QpRustStore`!
+        let new_store = Arc::new(if let Some(fb) = overlay_base {
+            QpRustStore::from_overlay(fb, meta_bytes, objects, delta_verts, delta_wkb, delta_meas)
+        } else {
+            QpRustStore::from_in_memory(meta_bytes, objects, delta_verts, delta_wkb, delta_meas)
+        });
 
         // Swap atomically under canonical lock order (`store -> store_meta -> qprust_path -> live -> counts_cache`)
         {
@@ -1185,19 +1178,14 @@ impl SlideManager {
             live.edit_gen = live.edit_gen.wrapping_add(1);
             *slide.counts_cache.write() = None;
         }
-        // Drop superseded large in-memory store on a background thread so Windows `VirtualFree`
-        // never adds ~25 ms to the HTTP response latency.
+        // Drop superseded store off the critical path; note we deliberately do NOT eagerly
+        // build the 16-shard R*-tree on the global Rayon pool here (it builds lazily on first
+        // spatial query, avoiding 150+ ms Rayon contention on interactive parameter tweaks!).
         if let Some(old_s) = old_store_opt {
             let _ = std::thread::Builder::new()
                 .name("qupath-drop-store".into())
                 .spawn(move || drop(old_s));
         }
-
-        // Warm R*-tree in background so immediate hit-test / vector overlay is instant
-        let bg_store = Arc::clone(&new_store);
-        let _ = std::thread::Builder::new()
-            .name("qupath-rtree-detect".into())
-            .spawn(move || bg_store.warm_rtree());
 
         let t_store_ms = store_started.elapsed().as_millis() as u64;
         let elapsed_ms = total_started.elapsed().as_millis() as u64;
@@ -1211,34 +1199,6 @@ impl SlideManager {
             tiles_processed,
             downsample: ds,
         })
-    }
-}
-
-/// Parallel multi-threaded uninitialized bulk copy for large `f32` slices (eliminates the
-/// single-threaded zero-fill `resize` pass, cutting Windows page-fault latency in half!).
-fn parallel_extend_f32(dst: &mut Vec<f32>, src: &[f32]) {
-    if src.is_empty() {
-        return;
-    }
-    if src.len() < 262_144 {
-        dst.extend_from_slice(src);
-        return;
-    }
-    dst.reserve(src.len());
-    let start = dst.len();
-    let spare = &mut dst.spare_capacity_mut()[..src.len()];
-    spare
-        .par_chunks_mut(262_144)
-        .zip(src.par_chunks(262_144))
-        .for_each(|(d, s)| {
-            // SAFETY: `f32` is `Copy`; writing every element initializes `d` completely.
-            for (slot, &val) in d.iter_mut().zip(s.iter()) {
-                slot.write(val);
-            }
-        });
-    // SAFETY: all `src.len()` elements in `start..start + src.len()` were initialized above.
-    unsafe {
-        dst.set_len(start + src.len());
     }
 }
 
