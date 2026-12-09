@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../api/client';
 import type { ChannelHistogram, MeasurementTable } from '../api/types';
 import {
@@ -368,7 +368,7 @@ export function MeasurementsWindow({ kind }: { kind: 'cells' | 'annotations' }) 
   const scrollRaf = useRef(0);
   const [scrollPos, setScrollPos] = useState({ top: 0, left: 0, w: 820, h: 460 });
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const el = wrapRef.current;
     if (!el) return;
     const syncSize = () =>

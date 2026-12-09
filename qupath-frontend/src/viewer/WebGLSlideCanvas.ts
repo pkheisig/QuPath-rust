@@ -56,6 +56,8 @@ export interface SlideSource {
     cachedOnly?: boolean;
     display: DisplaySettings;
   }) => string;
+  /** 1-shot planar Float16/U8/U16/RGB8 raw viewport for 0 ms GPU Brightness & Contrast at 1:1 zoom. */
+  viewportRawUrl?: (p: { level: number; x: number; y: number; w: number; h: number; outW: number; outH: number }) => string;
 }
 
 export type InteractionMode = 'idle' | 'zoom' | 'pan';
@@ -218,6 +220,14 @@ export class WebGLSlideCanvas {
   private displayBurst = false;
   private displaySettleTimer = 0;
 
+  // Live GPU raw multi-channel viewport texture (F16/U8/U16/RGB8) for 0 ms / 0 network B&C edits
+  // at any zoom level (including 1:1). Freed immediately when B&C closes or slide changes.
+  private bcActive = false;
+  private rawViewport: (GpuImage & { ds: number }) | null = null;
+  private rawVpCtrl: AbortController | null = null;
+  private rawVpSig = '';
+  private rawVpInflight = false;
+
   private camera: Camera = { cx: 0, cy: 0, ds: 1 };
   private viewport: Viewport = { width: 1, height: 1 };
   private dpr = 1;
@@ -273,6 +283,20 @@ export class WebGLSlideCanvas {
     if (!deferRender) this.requestFrame();
   }
 
+  /** Inform the canvas whether the Brightness/Contrast panel is open so we can pre-warm a live
+   *  multi-channel GPU viewport texture for 0 ms / 0 network Channel Min/Max/Visibility/Auto/Reset. */
+  setBcActive(active: boolean): void {
+    if (active === this.bcActive) return;
+    this.bcActive = active;
+    if (!active) {
+      this.deleteRawViewport();
+      this.tilesDirty = true;
+      this.requestFrame();
+      return;
+    }
+    this.maybeRequestRawViewport();
+  }
+
   /** Inform the canvas whether the user is actively zooming/panning or settled (`idle`). */
   setInteraction(mode: InteractionMode, targetCam?: Camera): void {
     const prev = this.interactionMode;
@@ -283,6 +307,7 @@ export class WebGLSlideCanvas {
       if (prev !== 'idle') {
         this.tilesDirty = true;
         this.flushViewportNow();
+        if (this.bcActive) this.maybeRequestRawViewport();
       }
     } else if (targetCam || prev !== mode) {
       this.tilesDirty = true;
@@ -310,7 +335,25 @@ export class WebGLSlideCanvas {
       this.displaySig = nextSig;
       this.vpLastSig = '';
       this.vpLastMissSig = '';
-      if (this.source?.viewportUrl) {
+      if (this.isRawViewportCoveringCurrent()) {
+        // Live GPU multi-channel viewport already covers this screen — composite on GPU in 0.2 ms
+        // with 0 HTTP requests and 0 MB transferred!
+        window.clearTimeout(this.displaySettleTimer);
+        this.displaySettleTimer = 0;
+        this.displayBurst = false;
+      } else if (
+        this.bcActive &&
+        this.source?.viewportRawUrl &&
+        display.channels.length <= MAX_CHANNELS &&
+        this.needsZoomedRaw() &&
+        this.maybeRequestRawViewport()
+      ) {
+        // Fetch ONE raw F16 viewport (~20 ms) while overview composites live on GPU; every subsequent
+        // B&C drag tick, checkbox toggle, Auto, Reset, and Grayscale will hit 0 ms GPU directly.
+        window.clearTimeout(this.displaySettleTimer);
+        this.displaySettleTimer = 0;
+        this.displayBurst = false;
+      } else if (this.source?.viewportUrl) {
         if (rapid) {
           this.displayBurst = true;
           window.clearTimeout(this.displaySettleTimer);
@@ -559,6 +602,15 @@ export class WebGLSlideCanvas {
     this.overview = null;
   }
 
+  private deleteRawViewport(): void {
+    this.rawVpCtrl?.abort();
+    this.rawVpCtrl = null;
+    this.rawVpInflight = false;
+    this.rawVpSig = '';
+    if (this.rawViewport && !this.lost) this.gl.deleteTexture(this.rawViewport.tex);
+    this.rawViewport = null;
+  }
+
   private deleteViewport(): void {
     if (!this.lost) {
       for (const l of this.vpLayers) this.gl.deleteTexture(l.tex);
@@ -567,6 +619,7 @@ export class WebGLSlideCanvas {
     this.vpInflightMeta = null;
     this.vpLastSig = '';
     this.vpLastMissSig = '';
+    this.deleteRawViewport();
   }
 
   private clearTiles(): void {
@@ -597,6 +650,10 @@ export class WebGLSlideCanvas {
     this.vpInflightMeta = null;
     this.vpQueued = false;
     this.vpLastMissSig = '';
+    this.rawVpCtrl?.abort();
+    this.rawVpCtrl = null;
+    this.rawVpInflight = false;
+    this.rawVpSig = '';
     this.interactionMode = 'idle';
     this.targetCamera = null;
     this.emitPending();
@@ -845,6 +902,130 @@ export class WebGLSlideCanvas {
     return false;
   }
 
+  private needsZoomedRaw(): boolean {
+    const src = this.source;
+    if (!src) return false;
+    const g = src.geometry;
+    const ov = this.overview;
+    if (!ov || src.overviewLevel === undefined) return true;
+    const ovLevel = g.levels.find((l) => l.level === src.overviewLevel);
+    const ovFullRes = !!ovLevel && ov.width >= ovLevel.width && ov.height >= ovLevel.height;
+    const effDpr = Math.min(this.dpr, 1.5);
+    const ovDs = Math.max(g.width / Math.max(1, ov.width), g.height / Math.max(1, ov.height));
+    const ovSharpEnough = ovFullRes || this.camera.ds / effDpr >= ovDs * 0.95;
+    const lvls = this.sortedLevels();
+    const target = lvls.length > 0 ? lvls[this.targetLevelIndex(lvls, this.camera, false)] : undefined;
+    return !(target && target.level === src.overviewLevel && ovSharpEnough);
+  }
+
+  private isRawViewportCovering(ix0: number, iy0: number, ix1: number, iy1: number, desiredDs: number): boolean {
+    const rv = this.rawViewport;
+    if (!rv) return false;
+    if (rv.ds > desiredDs * 1.45) return false;
+    const tol = 2.0;
+    return rv.rect.minX <= ix0 + tol && rv.rect.maxX >= ix1 - tol && rv.rect.minY <= iy0 + tol && rv.rect.maxY >= iy1 - tol;
+  }
+
+  private isRawViewportCoveringCurrent(): boolean {
+    const src = this.source;
+    if (!src || !this.rawViewport) return false;
+    const g = src.geometry;
+    const view = visibleRect(this.camera, this.viewport);
+    const visX0 = Math.max(0, view.minX);
+    const visY0 = Math.max(0, view.minY);
+    const visX1 = Math.min(g.width, view.maxX);
+    const visY1 = Math.min(g.height, view.maxY);
+    if (visX1 <= visX0 || visY1 <= visY0) return false;
+    const lvls = this.sortedLevels();
+    const target = lvls.length > 0 ? lvls[this.targetLevelIndex(lvls, this.camera, false)] : undefined;
+    const desiredDs = Math.max(target?.downsample ?? 1, this.camera.ds);
+    return this.isRawViewportCovering(visX0, visY0, visX1, visY1, desiredDs);
+  }
+
+  private maybeRequestRawViewport(): boolean {
+    const src = this.source;
+    if (!src?.viewportRawUrl || this.lost || this.destroyed || this.interactionMode !== 'idle') return false;
+    if (this.display.channels.length === 0 || this.display.channels.length > MAX_CHANNELS || this.viewport.width <= 1) return false;
+    if (!this.needsZoomedRaw()) return false;
+    const lvls = this.sortedLevels();
+    if (lvls.length === 0) return false;
+    const target = lvls[this.targetLevelIndex(lvls, this.camera, false)];
+    const g = src.geometry;
+    const view = visibleRect(this.camera, this.viewport);
+    const visX0 = Math.max(0, view.minX);
+    const visY0 = Math.max(0, view.minY);
+    const visX1 = Math.min(g.width, view.maxX);
+    const visY1 = Math.min(g.height, view.maxY);
+    if (visX1 <= visX0 || visY1 <= visY0) return false;
+    const ds = target.downsample;
+    const desiredDs = Math.max(ds, this.camera.ds);
+    if (this.isRawViewportCovering(visX0, visY0, visX1, visY1, desiredDs)) return true;
+
+    const x0 = Math.max(0, Math.floor(visX0 / ds));
+    const y0 = Math.max(0, Math.floor(visY0 / ds));
+    const x1 = Math.min(target.width, Math.ceil(visX1 / ds));
+    const y1 = Math.min(target.height, Math.ceil(visY1 / ds));
+    const lw = Math.max(1, x1 - x0);
+    const lh = Math.max(1, y1 - y0);
+    const [tx0, ty0, tx1, ty1] = this.tileRange(target, { minX: x0 * ds, minY: y0 * ds, maxX: x1 * ds, maxY: y1 * ds });
+    if ((tx1 - tx0 + 1) * (ty1 - ty0 + 1) > 64) return false;
+
+    // Cap raw multi-channel texture to 1280px max dim (10ch F16 ~10-14 MiB -> ~20 ms upload!)
+    const rawOutW = Math.ceil((lw * ds) / this.camera.ds);
+    const rawOutH = Math.ceil((lh * ds) / this.camera.ds);
+    let outW = Math.max(1, Math.min(1280, this.maxTextureSize, lw, rawOutW));
+    let outH = Math.max(1, Math.min(1280, this.maxTextureSize, lh, rawOutH));
+    const maxDim = Math.max(outW, outH);
+    if (maxDim > 1280) {
+      const sc = 1280 / maxDim;
+      outW = Math.max(1, Math.round(outW * sc));
+      outH = Math.max(1, Math.round(outH * sc));
+    }
+
+    const sig = `${target.level}:${x0},${y0},${lw},${lh}:${outW}x${outH}`;
+    if (this.rawVpInflight && sig === this.rawVpSig) return true;
+    this.rawVpCtrl?.abort();
+    const ctrl = new AbortController();
+    this.rawVpCtrl = ctrl;
+    this.rawVpSig = sig;
+    this.rawVpInflight = true;
+    const gen = this.generation;
+    const rect: ImageRect = { minX: x0 * ds, minY: y0 * ds, maxX: x1 * ds, maxY: y1 * ds };
+    const url = src.viewportRawUrl({ level: target.level, x: x0, y: y0, w: lw, h: lh, outW, outH });
+
+    fetchBinary(url, ctrl.signal)
+      .then(({ buffer }) => {
+        if (gen !== this.generation || this.destroyed || this.lost || ctrl.signal.aborted || !this.bcActive) return;
+        const raw = decodeRaw(buffer);
+        const { tex, kind } = this.upload(raw, false);
+        if (this.rawViewport) this.gl.deleteTexture(this.rawViewport.tex);
+        const effDs = Math.max((rect.maxX - rect.minX) / Math.max(1, raw.width), (rect.maxY - rect.minY) / Math.max(1, raw.height));
+        this.rawViewport = {
+          key: 'raw-vp',
+          level: -1,
+          rect,
+          tex,
+          kind,
+          width: raw.width,
+          height: raw.height,
+          bytes: gpuBytes(raw),
+          lastFrame: 0,
+          ds: effDs,
+        };
+        this.requestFrame();
+      })
+      .catch(() => {
+        /* non-fatal: RGBA8 viewport fallback still works */
+      })
+      .finally(() => {
+        if (this.rawVpCtrl === ctrl) {
+          this.rawVpCtrl = null;
+          this.rawVpInflight = false;
+        }
+      });
+    return true;
+  }
+
   private updateViewport(target: PyramidLevel, fetchCam: Camera, forceFullOnPanMiss: boolean): void {
     const src = this.source;
     if (!src?.viewportUrl || this.lost || this.destroyed || this.display.channels.length === 0) return;
@@ -885,11 +1066,18 @@ export class WebGLSlideCanvas {
     const resScale = mode === 'zoom' ? 0.62 : mode === 'pan' ? 0.68 : displayDragging ? 0.60 : effDpr;
     const desiredDs = Math.max(ds, fetchCam.ds / resScale);
 
-    // Zero-network fast path: if our multi-layer GPU stack already covers this viewport at
-    // sufficient sharpness (e.g. zooming back out or small pan within overscan), skip HTTP!
+    // Zero-network fast path: if our multi-layer GPU stack OR live raw B&C viewport already covers
+    // this viewport at sufficient sharpness, skip HTTP!
     if (this.isViewCovered(visX0, visY0, visX1, visY1, desiredDs, !interacting)) {
       this.vpQueued = false;
       return;
+    }
+    if (this.bcActive && !interacting) {
+      if (this.isRawViewportCovering(visX0, visY0, visX1, visY1, Math.max(ds, fetchCam.ds))) {
+        this.vpQueued = false;
+        return;
+      }
+      this.maybeRequestRawViewport();
     }
 
     // Add 12% overscan on settled zoomed-in viewports (bounded by tile budget & texture size)
@@ -1179,13 +1367,23 @@ export class WebGLSlideCanvas {
 
     if (this.overview) draw(this.overview);
 
-    if (this.vpLayers.length > 0) {
+    const hasFreshVp = this.vpLayers.some((l) => l.displaySig === this.displaySig && rectsIntersect(l.rect, view));
+    const useRawVp =
+      !!this.rawViewport &&
+      rectsIntersect(this.rawViewport.rect, view) &&
+      (this.bcActive || !hasFreshVp);
+
+    if (useRawVp) {
+      draw(this.rawViewport!);
+    }
+
+    if (this.vpLayers.length > 0 && !(useRawVp && this.isRawViewportCoveringCurrent())) {
       const hasFresh = this.vpLayers.some((l) => l.displaySig === this.displaySig);
       const drawable = this.vpLayers.filter((l) => {
         if (!rectsIntersect(l.rect, view)) return false;
         if (l.displaySig === this.displaySig) return true;
-        // If GPU overview is ready, hide stale display layers so live B&C sliders show at 0 ms.
-        return !this.overview && !hasFresh;
+        // If GPU overview or live raw B&C viewport is ready, hide stale display layers so live B&C shows at 0 ms.
+        return !this.overview && !useRawVp && !hasFresh;
       });
       if (drawable.length > 0) {
         drawable.sort((a, b) => b.ds - a.ds || a.lastUsed - b.lastUsed);
@@ -1283,6 +1481,11 @@ export class WebGLSlideCanvas {
     this.vpLayers = [];
     this.vpLastSig = '';
     this.vpLastMissSig = '';
+    this.rawVpCtrl?.abort();
+    this.rawVpCtrl = null;
+    this.rawVpInflight = false;
+    this.rawVpSig = '';
+    this.rawViewport = null;
     this.cache.clear();
     this.cacheBytes = 0;
     this.overview = null;

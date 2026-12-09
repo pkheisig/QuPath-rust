@@ -570,7 +570,7 @@ pub fn threshold_overview_contours(
     let ds = downsample.max(1.0) as f32;
     let ds_area_scale = downsample.max(1.0) * downsample.max(1.0);
     let min_area = min_area_px.max(ds_area_scale);
-    let mut exteriors: Vec<(Ring, f64)> = Vec::new();
+    let mut raw_exteriors: Vec<(Ring, f64)> = Vec::new();
     let max_steps = gw * gh * 4;
 
     for sy in 0..gh {
@@ -622,14 +622,31 @@ pub fn threshold_overview_contours(
                 let signed = ring_signed_area(&corners);
                 // Only keep exterior loops (positive signed area in image coords y-down) above min_area
                 if signed > 0.0 && signed >= min_area {
-                    let smoothed = simplify_ring_rdp(&corners, ds * 0.5);
-                    if smoothed.len() >= 3 {
-                        exteriors.push((smoothed, signed));
-                    }
+                    raw_exteriors.push((corners, signed));
                 }
             }
         }
     }
+
+    // Simplify all exterior rings in parallel with Rayon (exact `ds * 0.5` tolerance parity!)
+    let mut exteriors: Vec<(Ring, f64)> = if raw_exteriors.len() >= 4 {
+        qupath_rust_core::init_rayon_once();
+        raw_exteriors
+            .into_par_iter()
+            .filter_map(|(corners, signed)| {
+                let smoothed = simplify_ring_rdp(&corners, ds * 0.5);
+                (smoothed.len() >= 3).then_some((smoothed, signed))
+            })
+            .collect()
+    } else {
+        raw_exteriors
+            .into_iter()
+            .filter_map(|(corners, signed)| {
+                let smoothed = simplify_ring_rdp(&corners, ds * 0.5);
+                (smoothed.len() >= 3).then_some((smoothed, signed))
+            })
+            .collect()
+    };
 
     // Largest tissue regions first
     exteriors.sort_by(|a, b| b.1.total_cmp(&a.1));

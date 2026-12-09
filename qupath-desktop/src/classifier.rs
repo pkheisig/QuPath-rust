@@ -12,11 +12,11 @@
 
 use qupath_rust_core::classify::eval_rtrees_flat;
 use qupath_rust_core::qpdata::{
-    CompactObject, QpRustStore, KIND_ANNOTATION, KIND_CELL, KIND_DETECTION, KIND_TILE,
+    QpRustStore, KIND_ANNOTATION, KIND_CELL, KIND_DETECTION, KIND_TILE,
 };
 use rayon::prelude::*;
 use serde_json::Value;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 
 use crate::project::parse_qupath_color_json;
@@ -648,13 +648,18 @@ pub fn run_classifier_on_store(
 
     let mut leaves = Vec::new();
     flatten_leaves(classifier, &mut leaves);
+    if leaves.is_empty() {
+        return Ok(ClassificationOutcome {
+            new_class_indices: live_idx,
+            updated_classes: classes,
+            classified_count: 0,
+            missing_features: Vec::new(),
+        });
+    }
     let is_composite = matches!(classifier, ParsedClassifier::Composite(_));
-
     let mut missing_set: BTreeSet<String> = BTreeSet::new();
-    let mut touched: Vec<bool> = vec![false; objs.len()];
 
-    // Pre-build flat row index tables ONCE per ObjectFilter across all composite leaves
-    // (eliminates rebuilding 4 x 417k-element unreserved Vecs per leaf!).
+    // Pre-build flat row index tables ONCE per ObjectFilter across all RTrees leaves
     struct FilterRows {
         target_indices: Vec<usize>,
         row_offsets: Vec<i32>,
@@ -674,70 +679,355 @@ pub fn run_classifier_on_store(
         }
     };
 
-    // For composite classifiers, reset all objects matching any leaf filter before applying leaves sequentially
-    if is_composite {
-        for (i, o) in objs.iter().enumerate() {
-            if leaves.iter().any(|leaf| leaf_filter(leaf).matches_kind(o.kind)) {
-                live_idx[i] = -1;
+    enum PreparedLeaf {
+        Threshold {
+            filter: ObjectFilter,
+            col_per_schema: Vec<i32>,
+            threshold: f64,
+            below_id: i32,
+            equals_id: i32,
+            above_id: i32,
+        },
+        RTrees {
+            filter: ObjectFilter,
+            /// Dense per-object predicted class ID (`-1` = none).
+            preds: Vec<i32>,
+        },
+    }
+
+    let meas = store.meas();
+    let mut prepared: Vec<PreparedLeaf> = Vec::with_capacity(leaves.len());
+    for leaf in &leaves {
+        match leaf {
+            ParsedClassifier::Threshold {
+                filter,
+                measurement,
+                threshold,
+                below,
+                equals,
+                above,
+            } => {
+                let col_per_schema: Vec<i32> = if schemas.is_empty() {
+                    vec![-1]
+                } else {
+                    schemas
+                        .iter()
+                        .map(|sc| resolve_col_in_schema(sc, measurement))
+                        .collect()
+                };
+                if col_per_schema.iter().all(|&c| c < 0) {
+                    missing_set.insert(measurement.clone());
+                }
+                let below_id = below
+                    .as_ref()
+                    .map(|s| ensure_class_id(&mut classes, &mut name_to_idx, s))
+                    .unwrap_or(-1);
+                let equals_id = equals
+                    .as_ref()
+                    .map(|s| ensure_class_id(&mut classes, &mut name_to_idx, s))
+                    .unwrap_or(-1);
+                let above_id = above
+                    .as_ref()
+                    .map(|s| ensure_class_id(&mut classes, &mut name_to_idx, s))
+                    .unwrap_or(-1);
+                prepared.push(PreparedLeaf::Threshold {
+                    filter: *filter,
+                    col_per_schema,
+                    threshold: *threshold,
+                    below_id,
+                    equals_id,
+                    above_id,
+                });
             }
+            ParsedClassifier::RTrees {
+                filter,
+                measurements,
+                path_classes,
+                forest,
+            } => {
+                let n_active = measurements.len();
+                let mut col_maps = vec![-1i32; n_schemas * n_active];
+                let mut found_anywhere = vec![false; n_active];
+                for (sid, sc) in schemas.iter().enumerate() {
+                    for (fi, feat_name) in measurements.iter().enumerate() {
+                        let col = resolve_col_in_schema(sc, feat_name);
+                        col_maps[sid * n_active + fi] = col;
+                        if col >= 0 {
+                            found_anywhere[fi] = true;
+                        }
+                    }
+                }
+                for (fi, &ok) in found_anywhere.iter().enumerate() {
+                    if !ok {
+                        missing_set.insert(measurements[fi].clone());
+                    }
+                }
+                let entry = filter_rows_cache.entry(filter_key(*filter)).or_insert_with(|| {
+                    let cap = objs.len();
+                    let mut target_indices = Vec::with_capacity(cap);
+                    let mut row_offsets = Vec::with_capacity(cap);
+                    let mut row_counts = Vec::with_capacity(cap);
+                    let mut row_schema_ids = Vec::with_capacity(cap);
+                    for (i, o) in objs.iter().enumerate() {
+                        if !filter.matches_kind(o.kind) {
+                            continue;
+                        }
+                        target_indices.push(i);
+                        if o.meas_schema_idx >= 0 && (o.meas_schema_idx as usize) < n_schemas {
+                            row_offsets.push(o.meas_off as i32);
+                            row_counts.push(o.meas_len as i32);
+                            row_schema_ids.push(o.meas_schema_idx);
+                        } else {
+                            row_offsets.push(-1);
+                            row_counts.push(0);
+                            row_schema_ids.push(-1);
+                        }
+                    }
+                    FilterRows {
+                        target_indices,
+                        row_offsets,
+                        row_counts,
+                        row_schema_ids,
+                    }
+                });
+                let class_ids: Vec<i32> = path_classes
+                    .iter()
+                    .map(|opt| {
+                        opt.as_ref()
+                            .map(|spec| ensure_class_id(&mut classes, &mut name_to_idx, spec))
+                            .unwrap_or(-1)
+                    })
+                    .collect();
+                let mut preds = vec![-1i32; objs.len()];
+                if !entry.target_indices.is_empty() {
+                    let labels = eval_rtrees_flat(
+                        meas,
+                        &entry.row_offsets,
+                        &entry.row_counts,
+                        if n_schemas > 1 {
+                            Some(entry.row_schema_ids.as_slice())
+                        } else {
+                            None
+                        },
+                        n_schemas,
+                        n_active,
+                        &col_maps,
+                        &forest.tree_roots,
+                        &forest.node_feat,
+                        &forest.node_thresh,
+                        &forest.node_left,
+                        &forest.node_right,
+                        &forest.node_missing_child,
+                        &forest.node_class_idx,
+                        forest.node_missing_subst.as_deref(),
+                        &forest.class_labels,
+                    )
+                    .map_err(|rc| format!("Native RTrees classifier evaluation failed (code {rc})"))?;
+                    for (&obj_i, &lbl) in entry.target_indices.iter().zip(labels.iter()) {
+                        if lbl >= 0 && (lbl as usize) < class_ids.len() {
+                            preds[obj_i] = class_ids[lbl as usize];
+                        }
+                    }
+                }
+                prepared.push(PreparedLeaf::RTrees {
+                    filter: *filter,
+                    preds,
+                });
+            }
+            ParsedClassifier::Composite(_) => {}
         }
     }
 
-    for leaf in &leaves {
-        let rows_opt = if let ParsedClassifier::RTrees { filter, .. } = leaf {
-            let entry = filter_rows_cache.entry(filter_key(*filter)).or_insert_with(|| {
-                let cap = objs.len();
-                let mut target_indices = Vec::with_capacity(cap);
-                let mut row_offsets = Vec::with_capacity(cap);
-                let mut row_counts = Vec::with_capacity(cap);
-                let mut row_schema_ids = Vec::with_capacity(cap);
-                for (i, o) in objs.iter().enumerate() {
-                    if !filter.matches_kind(o.kind) {
-                        continue;
-                    }
-                    target_indices.push(i);
-                    if o.meas_schema_idx >= 0 && (o.meas_schema_idx as usize) < n_schemas {
-                        row_offsets.push(o.meas_off as i32);
-                        row_counts.push(o.meas_len as i32);
-                        row_schema_ids.push(o.meas_schema_idx);
-                    } else {
-                        row_offsets.push(-1);
-                        row_counts.push(0);
-                        row_schema_ids.push(-1);
-                    }
-                }
-                FilterRows {
-                    target_indices,
-                    row_offsets,
-                    row_counts,
-                    row_schema_ids,
-                }
-            });
-            Some((
-                entry.target_indices.as_slice(),
-                entry.row_offsets.as_slice(),
-                entry.row_counts.as_slice(),
-                entry.row_schema_ids.as_slice(),
-            ))
-        } else {
-            None
-        };
-        apply_leaf(
-            store,
-            objs,
-            schemas,
-            leaf,
-            rows_opt,
-            !is_composite,
-            &mut classes,
-            &mut name_to_idx,
-            &mut live_idx,
-            &mut touched,
-            &mut missing_set,
-        )?;
+    // Precompute a 256-entry lookup table of whether `o.kind` matches ANY leaf filter (O(1) branchless!)
+    let mut kind_matches_any = [false; 256];
+    for (k, slot) in kind_matches_any.iter_mut().enumerate() {
+        *slot = prepared.iter().any(|l| match l {
+            PreparedLeaf::Threshold { filter, .. } | PreparedLeaf::RTrees { filter, .. } => {
+                filter.matches_kind(k as u8)
+            }
+        });
     }
 
-    let classified_count = touched.iter().filter(|&&t| t).count();
+    qupath_rust_core::init_rayon_once();
+    const CHUNK: usize = 8192;
+    let reset_existing = !is_composite;
+
+    // Phase 1: Fused parallel pass over 8,192-object chunks.
+    // Single-positive and unclassified objects write directly into `live_idx` with 0 HashMap lookups;
+    // multi-marker objects intern their ordered class sequence per chunk via sentinel `-(local_id) - 2`.
+    let chunk_results: Vec<(usize, Vec<Vec<i32>>)> = objs
+        .par_chunks(CHUNK)
+        .zip(live_idx.par_chunks_mut(CHUNK))
+        .enumerate()
+        .map(|(chunk_idx, (obj_chunk, out_chunk))| {
+            let base = chunk_idx * CHUNK;
+            let mut touched_cnt = 0usize;
+            let mut combo_map: HashMap<Vec<i32>, u32> = HashMap::new();
+            let mut combos: Vec<Vec<i32>> = Vec::new();
+            let mut seq: Vec<i32> = Vec::with_capacity(prepared.len().min(16));
+
+            for (local_i, (o, out_slot)) in obj_chunk.iter().zip(out_chunk.iter_mut()).enumerate() {
+                if !kind_matches_any[o.kind as usize] {
+                    continue;
+                }
+                let global_i = base + local_i;
+                let mut cur = -1i32;
+                let mut obj_touched = reset_existing;
+                seq.clear();
+
+                for leaf in &prepared {
+                    let add_id = match leaf {
+                        PreparedLeaf::Threshold {
+                            filter,
+                            col_per_schema,
+                            threshold,
+                            below_id,
+                            equals_id,
+                            above_id,
+                        } => {
+                            if !filter.matches_kind(o.kind) {
+                                -1
+                            } else {
+                                let sid = o.meas_schema_idx;
+                                if sid >= 0 && (sid as usize) < col_per_schema.len() {
+                                    let col = col_per_schema[sid as usize];
+                                    if col >= 0 && (col as u32) < o.meas_len {
+                                        let off = (o.meas_off as usize) + (col as usize);
+                                        if let Some(&raw_v) = meas.get(off) {
+                                            let val = raw_v as f64;
+                                            if val.is_finite() {
+                                                if val > *threshold {
+                                                    *above_id
+                                                } else if val < *threshold {
+                                                    *below_id
+                                                } else {
+                                                    *equals_id
+                                                }
+                                            } else {
+                                                -1
+                                            }
+                                        } else {
+                                            -1
+                                        }
+                                    } else {
+                                        -1
+                                    }
+                                } else {
+                                    -1
+                                }
+                            }
+                        }
+                        PreparedLeaf::RTrees { filter, preds } => {
+                            if filter.matches_kind(o.kind) {
+                                preds[global_i]
+                            } else {
+                                -1
+                            }
+                        }
+                    };
+                    if add_id < 0 {
+                        continue;
+                    }
+                    obj_touched = true;
+                    if seq.is_empty() {
+                        if cur < 0 || cur == add_id {
+                            cur = add_id;
+                        } else {
+                            seq.push(cur);
+                            seq.push(add_id);
+                        }
+                    } else if *seq.last().unwrap() != add_id {
+                        seq.push(add_id);
+                    }
+                }
+
+                if obj_touched {
+                    touched_cnt += 1;
+                }
+                if seq.is_empty() {
+                    *out_slot = cur;
+                } else {
+                    let cid = if let Some(&existing) = combo_map.get(&seq) {
+                        existing
+                    } else {
+                        let id = combos.len() as u32;
+                        combos.push(seq.clone());
+                        combo_map.insert(seq.clone(), id);
+                        id
+                    };
+                    *out_slot = -(cid as i32) - 2;
+                }
+            }
+            (touched_cnt, combos)
+        })
+        .collect();
+
+    let classified_count: usize = chunk_results.iter().map(|(cnt, _)| *cnt).sum();
+    let any_combos = chunk_results.iter().any(|(_, c)| !c.is_empty());
+
+    // Phase 2 & 3: Resolve only the tiny set of distinct multi-marker phenotypes sequentially using
+    // the exact `merge_class_names` semantics, then patch sentinel entries in parallel.
+    if any_combos {
+        let mut merge_cache: HashMap<(i32, i32), i32> = HashMap::new();
+        let remaps: Vec<Vec<i32>> = chunk_results
+            .into_iter()
+            .map(|(_, combos)| {
+                combos
+                    .into_iter()
+                    .map(|seq| {
+                        let mut cur = seq[0];
+                        for &add_id in &seq[1..] {
+                            if cur < 0 || cur == add_id {
+                                cur = add_id;
+                            } else if let Some(&cached) = merge_cache.get(&(cur, add_id)) {
+                                cur = cached;
+                            } else {
+                                let base_name = classes.get(cur as usize).map(|c| c.name.as_str());
+                                let add_name = classes
+                                    .get(add_id as usize)
+                                    .map(|c| c.name.as_str())
+                                    .unwrap_or("");
+                                let merged_name = merge_class_names(base_name, add_name);
+                                let merged_color = classes
+                                    .get(add_id as usize)
+                                    .map(|c| c.color)
+                                    .unwrap_or(-1);
+                                let mid = ensure_class_id(
+                                    &mut classes,
+                                    &mut name_to_idx,
+                                    &ClassSpec {
+                                        name: merged_name,
+                                        color: merged_color,
+                                    },
+                                );
+                                merge_cache.insert((cur, add_id), mid);
+                                cur = mid;
+                            }
+                        }
+                        cur
+                    })
+                    .collect()
+            })
+            .collect();
+
+        live_idx
+            .par_chunks_mut(CHUNK)
+            .zip(remaps.par_iter())
+            .for_each(|(out_chunk, remap)| {
+                if remap.is_empty() {
+                    return;
+                }
+                for slot in out_chunk.iter_mut() {
+                    if *slot <= -2 {
+                        let idx = (-*slot - 2) as usize;
+                        if let Some(&resolved) = remap.get(idx) {
+                            *slot = resolved;
+                        }
+                    }
+                }
+            });
+    }
+
     Ok(ClassificationOutcome {
         new_class_indices: live_idx,
         updated_classes: classes,
@@ -754,221 +1044,5 @@ fn flatten_leaves<'a>(c: &'a ParsedClassifier, out: &mut Vec<&'a ParsedClassifie
             }
         }
         other => out.push(other),
-    }
-}
-
-fn leaf_filter(leaf: &ParsedClassifier) -> ObjectFilter {
-    match leaf {
-        ParsedClassifier::RTrees { filter, .. } => *filter,
-        ParsedClassifier::Threshold { filter, .. } => *filter,
-        ParsedClassifier::Composite(_) => ObjectFilter::DetectionsAll,
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn apply_leaf(
-    store: &QpRustStore,
-    objs: &[CompactObject],
-    schemas: &[Vec<String>],
-    leaf: &ParsedClassifier,
-    precomputed_rows: Option<(&[usize], &[i32], &[i32], &[i32])>,
-    reset_existing: bool,
-    classes: &mut Vec<ClassSpec>,
-    name_to_idx: &mut HashMap<String, i32>,
-    live_idx: &mut [i32],
-    touched: &mut [bool],
-    missing_set: &mut BTreeSet<String>,
-) -> Result<(), String> {
-    let meas = store.meas();
-    let n_schemas = schemas.len().max(1);
-
-    match leaf {
-        ParsedClassifier::Threshold {
-            filter,
-            measurement,
-            threshold,
-            below,
-            equals,
-            above,
-        } => {
-            let col_per_schema: Vec<i32> = if schemas.is_empty() {
-                vec![-1]
-            } else {
-                schemas
-                    .iter()
-                    .map(|sc| resolve_col_in_schema(sc, measurement))
-                    .collect()
-            };
-            if col_per_schema.iter().all(|&c| c < 0) {
-                missing_set.insert(measurement.clone());
-            }
-
-            let below_id = below.as_ref().map(|s| ensure_class_id(classes, name_to_idx, s));
-            let equals_id = equals.as_ref().map(|s| ensure_class_id(classes, name_to_idx, s));
-            let above_id = above.as_ref().map(|s| ensure_class_id(classes, name_to_idx, s));
-
-            // Evaluate threshold in parallel across objects
-            let preds: Vec<Option<i32>> = objs
-                .par_iter()
-                .map(|o| {
-                    if !filter.matches_kind(o.kind) {
-                        return None;
-                    }
-                    let sid = o.meas_schema_idx;
-                    if sid < 0 || (sid as usize) >= col_per_schema.len() {
-                        return None;
-                    }
-                    let col = col_per_schema[sid as usize];
-                    if col < 0 || (col as u32) >= o.meas_len {
-                        return None;
-                    }
-                    let off = (o.meas_off as usize).checked_add(col as usize)?;
-                    let val = *meas.get(off)? as f64;
-                    if !val.is_finite() {
-                        return None;
-                    }
-                    if val > *threshold {
-                        above_id
-                    } else if val < *threshold {
-                        below_id
-                    } else {
-                        equals_id
-                    }
-                })
-                .collect();
-
-            assign_predictions(objs, *filter, &preds, reset_existing, classes, name_to_idx, live_idx, touched);
-            Ok(())
-        }
-        ParsedClassifier::RTrees {
-            filter,
-            measurements,
-            path_classes,
-            forest,
-        } => {
-            let n_active = measurements.len();
-            let mut col_maps = vec![-1i32; n_schemas * n_active];
-            let mut found_anywhere = vec![false; n_active];
-
-            for (sid, sc) in schemas.iter().enumerate() {
-                for (fi, feat_name) in measurements.iter().enumerate() {
-                    let col = resolve_col_in_schema(sc, feat_name);
-                    col_maps[sid * n_active + fi] = col;
-                    if col >= 0 {
-                        found_anywhere[fi] = true;
-                    }
-                }
-            }
-            for (fi, &ok) in found_anywhere.iter().enumerate() {
-                if !ok {
-                    missing_set.insert(measurements[fi].clone());
-                }
-            }
-
-            let (target_indices, row_offsets, row_counts, row_schema_ids) = precomputed_rows
-                .expect("RTrees leaf always has precomputed row index tables");
-
-            if target_indices.is_empty() {
-                return Ok(());
-            }
-
-            let labels = eval_rtrees_flat(
-                meas,
-                row_offsets,
-                row_counts,
-                if n_schemas > 1 { Some(row_schema_ids) } else { None },
-                n_schemas,
-                n_active,
-                &col_maps,
-                &forest.tree_roots,
-                &forest.node_feat,
-                &forest.node_thresh,
-                &forest.node_left,
-                &forest.node_right,
-                &forest.node_missing_child,
-                &forest.node_class_idx,
-                forest.node_missing_subst.as_deref(),
-                &forest.class_labels,
-            )
-            .map_err(|rc| format!("Native RTrees classifier evaluation failed (code {rc})"))?;
-
-            // Map label integers -> store class indices
-            let class_ids: Vec<Option<i32>> = path_classes
-                .iter()
-                .map(|opt| opt.as_ref().map(|spec| ensure_class_id(classes, name_to_idx, spec)))
-                .collect();
-
-            let mut preds = vec![None; objs.len()];
-            for (&obj_i, &lbl) in target_indices.iter().zip(labels.iter()) {
-                if lbl >= 0 && (lbl as usize) < class_ids.len() {
-                    preds[obj_i] = class_ids[lbl as usize];
-                }
-            }
-
-            assign_predictions(objs, *filter, &preds, reset_existing, classes, name_to_idx, live_idx, touched);
-            Ok(())
-        }
-        ParsedClassifier::Composite(_) => Ok(()),
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn assign_predictions(
-    objs: &[CompactObject],
-    filter: ObjectFilter,
-    preds: &[Option<i32>],
-    reset_existing: bool,
-    classes: &mut Vec<ClassSpec>,
-    name_to_idx: &mut HashMap<String, i32>,
-    live_idx: &mut [i32],
-    touched: &mut [bool],
-) {
-    // Cache merged class pairs (base_id, add_id) -> merged_id for O(1) composite merging
-    let mut merge_cache: HashMap<(i32, i32), i32> = HashMap::new();
-    let mut seen_names: HashSet<String> = HashSet::new();
-    let _ = &mut seen_names;
-
-    for (i, o) in objs.iter().enumerate() {
-        if !filter.matches_kind(o.kind) {
-            continue;
-        }
-        if reset_existing {
-            live_idx[i] = -1;
-        }
-        let Some(add_id) = preds[i] else {
-            if reset_existing {
-                touched[i] = true;
-            }
-            continue;
-        };
-        let cur = live_idx[i];
-        let next = if cur < 0 || cur == add_id {
-            add_id
-        } else if let Some(&cached) = merge_cache.get(&(cur, add_id)) {
-            cached
-        } else {
-            let base_name = classes.get(cur as usize).map(|c| c.name.as_str());
-            let add_name = classes
-                .get(add_id as usize)
-                .map(|c| c.name.as_str())
-                .unwrap_or("");
-            let merged_name = merge_class_names(base_name, add_name);
-            let merged_color = classes
-                .get(add_id as usize)
-                .map(|c| c.color)
-                .unwrap_or(-1);
-            let mid = ensure_class_id(
-                classes,
-                name_to_idx,
-                &ClassSpec {
-                    name: merged_name,
-                    color: merged_color,
-                },
-            );
-            merge_cache.insert((cur, add_id), mid);
-            mid
-        };
-        live_idx[i] = next;
-        touched[i] = true;
     }
 }

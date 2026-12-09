@@ -224,6 +224,23 @@ export const api = {
       disp: parts.length > 0 ? parts.join(',') : 'none',
     })}`;
   },
+  /** 1-shot planar Float16/U8/U16/RGB8 raw viewport for 0 ms GPU Brightness & Contrast at 1:1 zoom. */
+  viewportRawUrl: (
+    idx: number,
+    p: { level: number; x: number; y: number; w: number; h: number; outW: number; outH: number; z: number; t: number; channels: number[] },
+  ) =>
+    `${slide(idx)}/viewport-raw?${qs({
+      level: p.level,
+      x: p.x,
+      y: p.y,
+      w: p.w,
+      h: p.h,
+      out_w: p.outW,
+      out_h: p.outH,
+      z: p.z,
+      t: p.t,
+      channels: p.channels.join(','),
+    })}`,
   thumbnailUrl: (idx: number, z = 0, t = 0, live = false) =>
     `${slide(idx)}/thumbnail.png?${qs({ z, t, live: live ? 1 : undefined })}`,
   overlayTileUrl: (
@@ -291,7 +308,7 @@ export const api = {
       ...r,
       class_counts: (r.class_counts ?? []).map(withColor),
     })),
-  thresholdTissue: (idx: number, body: { channel: number; threshold: number; min_area_px: number; class_name: string }) =>
+  thresholdTissue: (idx: number, body: { channel: number; threshold: number; min_area_px: number; class_name: string; ds?: number }) =>
     postJson<AnnotationChange>(`${slide(idx)}/threshold-tissue`, body).then(normChange),
   save: (idx: number) => postJson<SaveResult>(`${slide(idx)}/save`),
   display: (idx: number, channels: Pick<ChannelInfo, 'index' | 'color' | 'min' | 'max' | 'visible'>[]) =>
@@ -316,7 +333,9 @@ function flattenMeasurements(t: MeasurementTable): MeasurementTable {
     const r = raw as Record<string, unknown>;
     const values = r.values;
     if (!values || typeof values !== 'object') return raw;
-    const out: Record<string, Cell> = { ...(values as Record<string, Cell>) };
+    // Attach the 7 fixed columns directly onto `values` (freshly JSON-parsed per response)
+    // to avoid copying 220 measurement keys x 100 rows = 22,000 properties on every page.
+    const out = values as Record<string, Cell>;
     for (const [col, field] of Object.entries(FIXED_COLUMNS)) {
       if (field in r) out[col] = (r[field] ?? null) as Cell;
     }

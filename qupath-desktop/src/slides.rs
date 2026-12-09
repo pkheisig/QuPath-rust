@@ -10,10 +10,11 @@ use parking_lot::{Mutex, RwLock};
 use qupath_rust_core::cache::{self, OverviewData};
 use qupath_rust_core::compositor::composite_overview_subregion;
 use qupath_rust_core::qpdata::{
-    patch_store_source_meta, write_store_file_rust, CompactObject, QpRustStore, KIND_ANNOTATION,
-    KIND_CELL, KIND_DETECTION, KIND_ROOT, KIND_TILE, ROI_ELLIPSE, ROI_NONE, ROI_POLYGON,
-    ROI_RECTANGLE, ROI_WKB_GEOMETRY,
+    patch_store_source_meta, write_store_file_appended_rust, CompactObject, QpRustStore,
+    KIND_ANNOTATION, KIND_CELL, KIND_DETECTION, KIND_ROOT, KIND_TILE, ROI_ELLIPSE, ROI_NONE,
+    ROI_POLYGON, ROI_RECTANGLE, ROI_WKB_GEOMETRY,
 };
+use rayon::prelude::*;
 use qupath_rust_core::qpdata_transcode::transcode_qpdata_to_qprust;
 use qupath_rust_core::qpdata_write::write_store_to_qpdata;
 use qupath_rust_core::tiff::{
@@ -1347,6 +1348,36 @@ impl SlideManager {
             .read_raw_tile(slide.handle_id, level, tx, ty, z, t, channels, false)
     }
 
+    /// Execute a foreground zero-copy tile arc read while signaling `is_foreground_busy()`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn read_tile_arcs_foreground(
+        &self,
+        slide: &OpenedSlide,
+        level: usize,
+        tx: u32,
+        ty: u32,
+        z: u32,
+        t: u32,
+        channels: &[u32],
+    ) -> Result<RawTileArcs, String> {
+        let prev = self.fg_active_tiles.fetch_add(1, Ordering::AcqRel);
+        if prev == 0 {
+            cache::set_foreground_busy(true);
+        }
+        struct FgGuard<'a>(&'a AtomicU64);
+        impl Drop for FgGuard<'_> {
+            fn drop(&mut self) {
+                if self.0.fetch_sub(1, Ordering::AcqRel) == 1 {
+                    cache::set_foreground_busy(false);
+                }
+            }
+        }
+        let _guard = FgGuard(&self.fg_active_tiles);
+        slide
+            .tiff()?
+            .read_raw_tile_arcs(slide.handle_id, level, tx, ty, z, t, channels, false)
+    }
+
     pub fn load_overview(&self, slide: &OpenedSlide, z: u32, t: u32) -> Result<Arc<OverviewData>, String> {
         slide.tiff()?.get_or_load_overview(slide.handle_id, z, t)
     }
@@ -1550,6 +1581,7 @@ impl SlideManager {
     }
 
     /// Generate a Tissue annotation by thresholding `channel` in `OVERVIEW_RAM`.
+    /// Returns `(pushed_ann_id_or_empty_ann, poly_count, total_area_px)` without cloning large rings.
     pub fn threshold_tissue(
         &self,
         slide: &OpenedSlide,
@@ -1557,7 +1589,7 @@ impl SlideManager {
         threshold: f64,
         min_area_px: f64,
         class_name: Option<String>,
-    ) -> Result<(LiveAnnotation, usize, f64), String> {
+    ) -> Result<(Option<String>, Option<LiveAnnotation>, usize, f64), String> {
         let _pin = slide.pin_store();
         let ov = self.load_overview(slide, 0, 0)?;
         let downsample = slide
@@ -1577,7 +1609,7 @@ impl SlideManager {
         };
         let (hi, lo, id) = generate_uuid();
         let mut ann = LiveAnnotation {
-            id,
+            id: id.clone(),
             uuid_hi: hi,
             uuid_lo: lo,
             name: Some(format!("Tissue (ch{channel} >= {threshold})")),
@@ -1596,15 +1628,15 @@ impl SlideManager {
         ann.recompute_metrics();
         let total_area = ann.area_px;
 
-        {
+        if !ann.rings.is_empty() {
             let mut live = slide.live.write();
-            if !ann.rings.is_empty() {
-                live.annotations.push(ann.clone());
-                live.dirty = true;
-                live.edit_gen = live.edit_gen.wrapping_add(1);
-            }
+            live.annotations.push(ann);
+            live.dirty = true;
+            live.edit_gen = live.edit_gen.wrapping_add(1);
+            Ok((Some(id), None, poly_count, total_area))
+        } else {
+            Ok((None, Some(ann), poly_count, total_area))
         }
-        Ok((ann, poly_count, total_area))
     }
 
     /// Save live annotations & cell classifications losslessly back to `data/<id>/data.qpdata`
@@ -1626,8 +1658,9 @@ impl SlideManager {
         // Assemble a fresh `.qprust` columnar store in a staging file combining:
         // - Root object
         // - Live annotations (added / updated / deleted / subtracted)
-        // - Existing detections/cells/tiles with live `object_class_overrides`
-        let (snap_gen, meta_bytes, objects, verts, wkb, meas) = build_updated_qprust_payload(slide);
+        // - Existing detections/cells/tiles with live `object_class_overrides` (zero-copy from mmap!)
+        let (snap_gen, base_store, meta_bytes, objects, extra_verts, extra_wkb) =
+            build_updated_qprust_payload(slide)?;
         let n_objects = objects.len();
 
         // Stage inside the `.qprust` cache directory so final rename is O(1) same-volume atomic
@@ -1636,16 +1669,34 @@ impl SlideManager {
             .and_then(|p| p.parent().map(PathBuf::from))
             .unwrap_or_else(|| self.data_dir.clone());
         let _ = fs::create_dir_all(&stage_dir);
+        static SAVE_STAGE_SEQ: AtomicU64 = AtomicU64::new(1);
         let stage_qprust = stage_dir.join(format!(
             "save_stage_{}_{}.qprust",
             std::process::id(),
-            self.lru_tick.fetch_add(1, Ordering::Relaxed)
+            SAVE_STAGE_SEQ.fetch_add(1, Ordering::Relaxed)
         ));
-        write_store_file_rust(&stage_qprust, 0, 0, &meta_bytes, &objects, &verts, &wkb, &meas)?;
+        let (base_verts, base_wkb, base_meas): (&[f32], &[u8], &[f32]) =
+            if let Some(ref s) = base_store {
+                (s.verts(), s.wkb(), s.meas())
+            } else {
+                (&[], &[], &[])
+            };
+        write_store_file_appended_rust(
+            &stage_qprust,
+            0,
+            0,
+            &meta_bytes,
+            &objects,
+            base_verts,
+            &extra_verts,
+            base_wkb,
+            &extra_wkb,
+            base_meas,
+        )?;
         drop(objects);
-        drop(verts);
-        drop(wkb);
-        drop(meas);
+        drop(extra_verts);
+        drop(extra_wkb);
+        drop(base_store);
 
         let staged_store = QpRustStore::open(&stage_qprust, 0, 0)?;
         let write_qp_res = write_store_to_qpdata(&staged_store, &qpdata_path, None, false);
@@ -2098,17 +2149,39 @@ fn extract_annotations_from_store(
 
 pub fn compute_object_counts(store: Option<&Arc<QpRustStore>>, live: &LiveSlideState) -> Value {
     let annotations = live.annotations.len();
-    let mut detections = 0usize;
-    let mut cells = 0usize;
-    if let Some(s) = store {
-        for o in s.objects() {
-            match o.kind {
-                KIND_CELL => cells += 1,
-                KIND_DETECTION | KIND_TILE => detections += 1,
-                _ => {}
+    let (detections, cells) = if let Some(s) = store {
+        let objs = s.objects();
+        if objs.len() >= 65_536 {
+            qupath_rust_core::init_rayon_once();
+            objs.par_chunks(16_384)
+                .map(|chunk| {
+                    let mut d = 0usize;
+                    let mut c = 0usize;
+                    for o in chunk {
+                        match o.kind {
+                            KIND_CELL => c += 1,
+                            KIND_DETECTION | KIND_TILE => d += 1,
+                            _ => {}
+                        }
+                    }
+                    (d, c)
+                })
+                .reduce(|| (0, 0), |a, b| (a.0 + b.0, a.1 + b.1))
+        } else {
+            let mut d = 0usize;
+            let mut c = 0usize;
+            for o in objs {
+                match o.kind {
+                    KIND_CELL => c += 1,
+                    KIND_DETECTION | KIND_TILE => d += 1,
+                    _ => {}
+                }
             }
+            (d, c)
         }
-    }
+    } else {
+        (0, 0)
+    };
     json!({
         "annotations": annotations,
         "detections": detections,
@@ -2119,23 +2192,60 @@ pub fn compute_object_counts(store: Option<&Arc<QpRustStore>>, live: &LiveSlideS
 
 pub fn compute_class_counts(store: Option<&Arc<QpRustStore>>, live: &LiveSlideState) -> Vec<Value> {
     let n_classes = live.classes.len();
-    let mut counts = vec![0usize; n_classes];
-    let mut unclassified = 0usize;
-    if let Some(s) = store {
+    let (counts, unclassified) = if let Some(s) = store {
+        let objs = s.objects();
         let overrides = live.object_class_overrides.as_slice();
-        let has_ov = overrides.len() == s.objects().len();
-        for (i, o) in s.objects().iter().enumerate() {
-            if !matches!(o.kind, KIND_CELL | KIND_DETECTION | KIND_TILE) {
-                continue;
+        let has_ov = overrides.len() == objs.len();
+        if objs.len() >= 65_536 {
+            qupath_rust_core::init_rayon_once();
+            objs.par_chunks(16_384)
+                .enumerate()
+                .map(|(ci, chunk)| {
+                    let base = ci * 16_384;
+                    let mut local = vec![0usize; n_classes];
+                    let mut uncls = 0usize;
+                    for (j, o) in chunk.iter().enumerate() {
+                        if !matches!(o.kind, KIND_CELL | KIND_DETECTION | KIND_TILE) {
+                            continue;
+                        }
+                        let cidx = if has_ov { overrides[base + j] } else { o.class_idx };
+                        if cidx >= 0 && (cidx as usize) < n_classes {
+                            local[cidx as usize] += 1;
+                        } else {
+                            uncls += 1;
+                        }
+                    }
+                    (local, uncls)
+                })
+                .reduce(
+                    || (vec![0usize; n_classes], 0usize),
+                    |mut a, b| {
+                        for (dst, src) in a.0.iter_mut().zip(b.0.iter()) {
+                            *dst += *src;
+                        }
+                        a.1 += b.1;
+                        a
+                    },
+                )
+        } else {
+            let mut counts = vec![0usize; n_classes];
+            let mut unclassified = 0usize;
+            for (i, o) in objs.iter().enumerate() {
+                if !matches!(o.kind, KIND_CELL | KIND_DETECTION | KIND_TILE) {
+                    continue;
+                }
+                let cidx = if has_ov { overrides[i] } else { o.class_idx };
+                if cidx >= 0 && (cidx as usize) < n_classes {
+                    counts[cidx as usize] += 1;
+                } else {
+                    unclassified += 1;
+                }
             }
-            let cidx = if has_ov { overrides[i] } else { o.class_idx };
-            if cidx >= 0 && (cidx as usize) < n_classes {
-                counts[cidx as usize] += 1;
-            } else {
-                unclassified += 1;
-            }
+            (counts, unclassified)
         }
-    }
+    } else {
+        (vec![0usize; n_classes], 0usize)
+    };
     let mut rows: Vec<(String, i32, usize)> = Vec::new();
     for (ci, spec) in live.classes.iter().enumerate() {
         let cnt = counts[ci];
@@ -2207,9 +2317,16 @@ pub fn subtract_artefact_from_annotations(
     updated_ids
 }
 
-fn build_updated_qprust_payload(
-    slide: &OpenedSlide,
-) -> (u64, Vec<u8>, Vec<CompactObject>, Vec<f32>, Vec<u8>, Vec<f32>) {
+type UpdatedStorePayload = (
+    u64,
+    Option<Arc<QpRustStore>>,
+    Vec<u8>,
+    Vec<CompactObject>,
+    Vec<f32>,
+    Vec<u8>,
+);
+
+fn build_updated_qprust_payload(slide: &OpenedSlide) -> Result<UpdatedStorePayload, String> {
     let store_opt = slide.store.read().clone();
     let old_meta = slide.store_meta.read().clone();
     let live = slide.live.read();
@@ -2235,20 +2352,12 @@ fn build_updated_qprust_payload(
         .iter()
         .map(|a| a.rings.first().map_or(0, |r| r.len() * 2))
         .sum();
-    let (cap_objs, cap_verts, cap_wkb, cap_meas) = if let Some(ref s) = store_opt {
-        (
-            s.objects().len() + live.annotations.len() + 1,
-            s.verts().len() + ann_verts_est,
-            s.wkb().len() + 64 * 1024,
-            s.meas().len(),
-        )
-    } else {
-        (live.annotations.len() + 1, ann_verts_est, 64 * 1024, 0)
-    };
+    let base_verts_len = store_opt.as_ref().map_or(0, |s| s.verts().len());
+    let base_wkb_len = store_opt.as_ref().map_or(0, |s| s.wkb().len());
+    let cap_objs = store_opt.as_ref().map_or(0, |s| s.objects().len()) + live.annotations.len() + 1;
     let mut objects = Vec::with_capacity(cap_objs);
-    let mut verts = Vec::with_capacity(cap_verts);
-    let mut wkb = Vec::with_capacity(cap_wkb);
-    let mut meas = Vec::with_capacity(cap_meas);
+    let mut extra_verts: Vec<f32> = Vec::with_capacity(ann_verts_est);
+    let mut extra_wkb: Vec<u8> = Vec::with_capacity(64 * 1024);
 
     // 1. Root object (index 0)
     let (root_hi, root_lo) = store_opt
@@ -2273,7 +2382,7 @@ fn build_updated_qprust_payload(
         ..Zeroable::zeroed()
     });
 
-    // 2. Live annotations (parent = root 0)
+    // 2. Live annotations (parent = root 0); appended after existing mmap'd verts/wkb
     for ann in &live.annotations {
         let class_idx = if let Some(ref cn) = ann.class_name {
             if let Some(&idx) = class_name_to_idx.get(cn) {
@@ -2302,17 +2411,26 @@ fn build_updated_qprust_payload(
         let (roi_kind, roi_off, roi_len) = if ann.rings.is_empty() {
             (ROI_NONE, 0, 0)
         } else if ann.rings.len() == 1 && !ann.hole_flags.first().copied().unwrap_or(false) {
-            let off = verts.len() as u32;
+            let off_usize = base_verts_len
+                .checked_add(extra_verts.len())
+                .ok_or_else(|| "vertex buffer overflow".to_string())?;
+            let off = u32::try_from(off_usize)
+                .map_err(|_| "vertex buffer exceeds 4 GiB f32 offset limit".to_string())?;
             for &[x, y] in &ann.rings[0] {
-                verts.push(x);
-                verts.push(y);
+                extra_verts.push(x);
+                extra_verts.push(y);
             }
             (ROI_POLYGON, off, (ann.rings[0].len() * 2) as u32)
         } else {
             let encoded = encode_wkb_rings(&ann.rings, &ann.hole_flags);
-            let off = wkb.len() as u32;
-            let len = encoded.len() as u32;
-            wkb.extend_from_slice(&encoded);
+            let off_usize = base_wkb_len
+                .checked_add(extra_wkb.len())
+                .ok_or_else(|| "WKB buffer overflow".to_string())?;
+            let off = u32::try_from(off_usize)
+                .map_err(|_| "WKB buffer exceeds 4 GiB offset limit".to_string())?;
+            let len = u32::try_from(encoded.len())
+                .map_err(|_| "WKB geometry exceeds 4 GiB limit".to_string())?;
+            extra_wkb.extend_from_slice(&encoded);
             (ROI_WKB_GEOMETRY, off, len)
         };
 
@@ -2360,17 +2478,15 @@ fn build_updated_qprust_payload(
         });
     }
 
-    // 3. Copy all detections/cells/tiles from existing store with updated `class_idx`
+    // 3. Copy all detection/cell/tile headers with updated `class_idx` — existing `roi_off`,
+    //    `nuc_off`, and `meas_off` stay 100% valid against `base_verts` / `base_wkb` / `base_meas`
+    //    so zero vertex/WKB/measurement bytes are copied in RAM!
     if let Some(ref s) = store_opt {
-        let old_verts = s.verts();
-        let old_wkb = s.wkb();
-        let old_meas = s.meas();
         let overrides = if live.object_class_overrides.len() == s.objects().len() {
             Some(live.object_class_overrides.as_slice())
         } else {
             None
         };
-
         for (i, o) in s.objects().iter().enumerate() {
             if o.kind == KIND_ROOT || o.kind == KIND_ANNOTATION {
                 continue;
@@ -2380,59 +2496,6 @@ fn build_updated_qprust_payload(
             copy.class_idx = overrides
                 .and_then(|ov| ov.get(i).copied())
                 .unwrap_or(o.class_idx);
-
-            // Remap ROI vertices/WKB
-            match o.roi_kind {
-                ROI_POLYGON | ROI_RECTANGLE | ROI_ELLIPSE => {
-                    let off = o.roi_off as usize;
-                    let len = o.roi_len as usize;
-                    if len > 0 && off + len <= old_verts.len() {
-                        copy.roi_off = verts.len() as u32;
-                        verts.extend_from_slice(&old_verts[off..off + len]);
-                    }
-                }
-                ROI_WKB_GEOMETRY => {
-                    let off = o.roi_off as usize;
-                    let len = o.roi_len as usize;
-                    if len > 0 && off + len <= old_wkb.len() {
-                        copy.roi_off = wkb.len() as u32;
-                        wkb.extend_from_slice(&old_wkb[off..off + len]);
-                    }
-                }
-                _ => {}
-            }
-
-            // Remap nucleus vertices/WKB
-            match o.nuc_kind {
-                ROI_POLYGON | ROI_RECTANGLE | ROI_ELLIPSE => {
-                    let off = o.nuc_off as usize;
-                    let len = o.nuc_len as usize;
-                    if len > 0 && off + len <= old_verts.len() {
-                        copy.nuc_off = verts.len() as u32;
-                        verts.extend_from_slice(&old_verts[off..off + len]);
-                    }
-                }
-                ROI_WKB_GEOMETRY => {
-                    let off = o.nuc_off as usize;
-                    let len = o.nuc_len as usize;
-                    if len > 0 && off + len <= old_wkb.len() {
-                        copy.nuc_off = wkb.len() as u32;
-                        wkb.extend_from_slice(&old_wkb[off..off + len]);
-                    }
-                }
-                _ => {}
-            }
-
-            // Remap measurements
-            if o.meas_schema_idx >= 0 && o.meas_len > 0 {
-                let off = o.meas_off as usize;
-                let len = o.meas_len as usize;
-                if off + len <= old_meas.len() {
-                    copy.meas_off = meas.len() as u32;
-                    meas.extend_from_slice(&old_meas[off..off + len]);
-                }
-            }
-
             objects.push(copy);
         }
     }
@@ -2441,5 +2504,5 @@ fn build_updated_qprust_payload(
     new_meta.classes = classes;
     new_meta.names = names;
     let meta_bytes = serde_json::to_vec(&new_meta).unwrap_or_else(|_| b"{}".to_vec());
-    (snap_gen, meta_bytes, objects, verts, wkb, meas)
+    Ok((snap_gen, store_opt, meta_bytes, objects, extra_verts, extra_wkb))
 }

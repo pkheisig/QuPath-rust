@@ -2650,4 +2650,154 @@ mod tests {
         let _ = server_thread.join();
         let _ = fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn viewport_raw_returns_valid_f16_and_composite_classifier_merges_multi_marker() {
+        let base = std::env::temp_dir().join(format!(
+            "qp_vpraw_cls_{}_{}",
+            std::process::id(),
+            &random_token_hex()[..8]
+        ));
+        let proj_dir = base.join("proj");
+        let data_dir = base.join("appdata");
+        fs::create_dir_all(proj_dir.join("data").join("1")).unwrap();
+        fs::create_dir_all(&data_dir).unwrap();
+
+        let tiff_path = proj_dir.join("slide.ome.tif");
+        write_synthetic_10ch_f32_bigtiff(&tiff_path);
+        let qprust_path = proj_dir.join("data").join("1").join("data.qprust");
+        write_synthetic_qprust(&qprust_path);
+        let qpdata_path = proj_dir.join("data").join("1").join("data.qpdata");
+        {
+            let st = qupath_rust_core::qpdata::QpRustStore::open(&qprust_path, 0, 0).unwrap();
+            qupath_rust_core::qpdata_write::write_store_to_qpdata(&st, &qpdata_path, None, false)
+                .unwrap();
+        }
+        let _ = fs::remove_file(&qprust_path);
+
+        let qpproj = json!({
+            "version": "0.7.0",
+            "images": [{
+                "entryID": 1,
+                "imageName": "slide.ome.tif",
+                "serverBuilder": { "builderType": "uri", "uri": "slide.ome.tif" }
+            }]
+        });
+        fs::write(
+            proj_dir.join("project.qpproj"),
+            serde_json::to_vec_pretty(&qpproj).unwrap(),
+        )
+        .unwrap();
+
+        let (port, state, server_thread) =
+            start_headless_server(0, data_dir.clone(), None, Some(&proj_dir)).unwrap();
+        let origin = format!("http://127.0.0.1:{port}");
+        let hdr = [
+            ("Origin", origin.as_str()),
+            ("Sec-Fetch-Site", "same-origin"),
+            ("X-QuPath-Token", state.token.as_str()),
+        ];
+
+        // 1. Verify /viewport-raw returns valid F16 planar header + pixels
+        let r_vp = http_call(
+            port,
+            "GET",
+            "/api/slide/0/viewport-raw?level=0&x=0&y=0&w=64&h=64&out_w=32&out_h=32&z=0&t=0&channels=0,1,2,3",
+            &hdr,
+            &[],
+        );
+        assert_eq!(r_vp.status, 200);
+        assert_eq!(r_vp.body.len(), 16 + 32 * 32 * 4 * 2);
+        assert_eq!(u32::from_le_bytes(r_vp.body[0..4].try_into().unwrap()), 32);
+        assert_eq!(u32::from_le_bytes(r_vp.body[4..8].try_into().unwrap()), 32);
+        assert_eq!(u32::from_le_bytes(r_vp.body[8..12].try_into().unwrap()), 4);
+        assert_eq!(
+            u32::from_le_bytes(r_vp.body[12..16].try_into().unwrap()),
+            api::WIRE_FLOAT16
+        );
+        let mut max_v = 0.0f32;
+        for ch in r_vp.body[16..].chunks_exact(2) {
+            let v = qupath_rust_core::tiff::f16_bits_to_f32(u16::from_le_bytes([ch[0], ch[1]]));
+            assert!(v.is_finite());
+            if v > max_v {
+                max_v = v;
+            }
+        }
+        assert!(max_v > 1.0, "expected positive fluorescence signal in viewport-raw, got {max_v}");
+
+        // 2. Verify fused parallel composite classifier merges multi-marker phenotypes identically
+        //    Cells 0..5: CD3=20..24 (<25 -> Low), Area=64 (>=50 -> Large) => "Low: Large"
+        //    Cells 5..10: CD3=25..29 (no CD3 class), Area=64 => "Large"
+        //    Cells 10..20: CD3=150..159 (>100 -> CD3+), Area=64 => "CD3+: Large"
+        let comp_json = json!({
+            "object_classifier_type": "CompositeClassifier",
+            "classifiers": [
+                {
+                    "object_classifier_type": "SimpleThresholdClassifier",
+                    "function": {
+                        "measurement": "CD3: Cell: Mean",
+                        "threshold": 100.0,
+                        "pathClassAbove": { "name": "CD3+", "color": [0, 255, 0] }
+                    },
+                    "filter": "CELLS"
+                },
+                {
+                    "object_classifier_type": "SimpleThresholdClassifier",
+                    "function": {
+                        "measurement": "CD3: Cell: Mean",
+                        "threshold": 25.0,
+                        "pathClassBelow": { "name": "Low", "color": [0, 0, 255] }
+                    },
+                    "filter": "CELLS"
+                },
+                {
+                    "object_classifier_type": "SimpleThresholdClassifier",
+                    "function": {
+                        "measurement": "Nucleus: Area",
+                        "threshold": 50.0,
+                        "pathClassAbove": { "name": "Large", "color": [255, 0, 0] }
+                    },
+                    "filter": "CELLS"
+                }
+            ]
+        });
+        let cls_path = base.join("comp.json");
+        fs::write(&cls_path, serde_json::to_vec(&comp_json).unwrap()).unwrap();
+        let parsed = classifier::load_classifier_file(&cls_path).unwrap();
+        let slide = state.slides.get_or_open_slide(0).unwrap();
+        let (cnt, _ms, class_counts, missing) = state.slides.classify_slide(&slide, &parsed).unwrap();
+        assert_eq!(cnt, 20);
+        assert!(missing.is_empty());
+        let counts_map: HashMap<String, u64> = class_counts
+            .iter()
+            .map(|v| {
+                (
+                    v["name"].as_str().unwrap().to_string(),
+                    v["count"].as_u64().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(counts_map.get("CD3+: Large").copied(), Some(10));
+        assert_eq!(counts_map.get("Low: Large").copied(), Some(5));
+        assert_eq!(counts_map.get("Large").copied(), Some(5));
+
+        // 3. Verify zero-alloc GET /measurements returns exact columns, total & finite values
+        let r_meas = http_call(
+            port,
+            "GET",
+            "/api/slide/0/measurements?kind=cells&offset=0&limit=5&class_filter=Low%3A%20Large",
+            &hdr,
+            &[],
+        );
+        assert_eq!(r_meas.status, 200);
+        let mv: Value = serde_json::from_slice(&r_meas.body).unwrap();
+        assert_eq!(mv["total"].as_u64().unwrap(), 5);
+        assert_eq!(mv["rows"].as_array().unwrap().len(), 5);
+        assert_eq!(mv["rows"][0]["class_name"].as_str(), Some("Low: Large"));
+        assert!(mv["rows"][0]["values"]["CD3: Cell: Mean"].as_f64().unwrap() < 25.0);
+
+        request_shutdown(&state);
+        let _ = server_thread.join();
+        let _ = fs::remove_dir_all(&base);
+    }
 }
