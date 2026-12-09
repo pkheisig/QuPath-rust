@@ -16,8 +16,8 @@ use crate::geometry::{encode_wkb_rings, ring_perimeter, Ring};
 use crate::slides::{generate_uuid, LiveAnnotation, OpenedSlide, SlideManager, StoreClassEntry};
 use bytemuck::Zeroable;
 use qupath_rust_core::cell_detect::{
-    build_measurement_schema, detect_cells_in_tile_with_sampler, CellDetectTileParams,
-    DetectedCell, MeasurementSchemaMode,
+    build_measurement_schema, detect_cells_in_tile_with_run_sampler, CellDetectTileParams,
+    ClassicRun, DetectedCell, MeasurementSchemaMode, RunningStats,
 };
 use qupath_rust_core::qpdata::{
     CompactObject, QpRustStore, KIND_ANNOTATION, KIND_CELL, KIND_DETECTION, KIND_ROOT, ROI_NONE,
@@ -32,10 +32,19 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
+#[derive(Clone, Copy)]
+struct TileClassicRun {
+    tile_slot: u16,
+    len: u16,
+    pix_off: u32,
+    comp_slot: u32,
+}
+
 #[derive(Default)]
 struct RunnerTileScratch {
     det_plane: Vec<f32>,
     fg_locs: Vec<(u16, u32)>,
+    tile_runs: Vec<TileClassicRun>,
 }
 
 thread_local! {
@@ -754,9 +763,11 @@ impl SlideManager {
                         }
                     }
 
-                    let RunnerTileScratch { det_plane, fg_locs } = &mut *rsc;
+                    let RunnerTileScratch { det_plane, fg_locs, tile_runs } = &mut *rsc;
                     fg_locs.clear();
-                    detect_cells_in_tile_with_sampler(
+                    tile_runs.clear();
+                    let mut tile_runs_built = false;
+                    detect_cells_in_tile_with_run_sampler(
                         pw,
                         ph,
                         job.px0 as f64,
@@ -818,6 +829,33 @@ impl SlideManager {
                                 }
                             }
                             sample_fg_channel_from_tiles(&local_tiles, ch, fg_locs, out_vals, lut);
+                        },
+                        |ch, runs, stats_out| {
+                            // Fast-path: channel `req.channel` is ALREADY decoded in `det_plane`!
+                            if ch == req.channel {
+                                for r in runs {
+                                    let base = (r.y as usize) * pw + (r.x as usize);
+                                    let slice = &det_plane[base..base + (r.len as usize)];
+                                    unsafe { stats_out.get_unchecked_mut(r.slot as usize) }.push_slice(slice);
+                                }
+                                return;
+                            }
+                            if !tile_runs_built {
+                                build_tile_classic_runs(
+                                    runs,
+                                    &local_tiles,
+                                    job.px0,
+                                    job.py0,
+                                    tw,
+                                    th,
+                                    ntx0,
+                                    nty0,
+                                    grid_nx,
+                                    tile_runs,
+                                );
+                                tile_runs_built = true;
+                            }
+                            accumulate_classic_runs_from_tiles(&local_tiles, ch, tile_runs, stats_out, lut);
                         },
                     )
                 })
@@ -1339,6 +1377,312 @@ impl SlideManager {
 // ============================================================================
 // Zero-Copy Foreground Channel Sampling & Tile Pixel Extraction Helpers
 // ============================================================================
+
+#[allow(clippy::too_many_arguments)]
+fn build_tile_classic_runs(
+    runs: &[ClassicRun],
+    local_tiles: &[Option<&RawTileArcs>],
+    px0: usize,
+    py0: usize,
+    tw: usize,
+    th: usize,
+    ntx0: usize,
+    nty0: usize,
+    grid_nx: usize,
+    out: &mut Vec<TileClassicRun>,
+) {
+    out.clear();
+    out.reserve(runs.len() + 32);
+    let tw_p2 = tw.is_power_of_two();
+    let th_p2 = th.is_power_of_two();
+    let tw_sh = tw.trailing_zeros();
+    let th_sh = th.trailing_zeros();
+    let tw_mask = tw - 1;
+    let th_mask = th - 1;
+    for r in runs {
+        let gy = py0 + (r.y as usize);
+        let (tyi, ly) = if th_p2 {
+            (gy >> th_sh, gy & th_mask)
+        } else {
+            let t = gy / th;
+            (t, gy - t * th)
+        };
+        let mut gx = px0 + (r.x as usize);
+        let mut rem = r.len as usize;
+        while rem > 0 {
+            let (txi, lx) = if tw_p2 {
+                (gx >> tw_sh, gx & tw_mask)
+            } else {
+                let t = gx / tw;
+                (t, gx - t * tw)
+            };
+            let take = rem.min(tw - lx);
+            let slot = (tyi - nty0) * grid_nx + (txi - ntx0);
+            if let Some(arcs) = local_tiles[slot] {
+                let aw = arcs.width as usize;
+                let ah = arcs.height as usize;
+                if ly < ah && lx < aw {
+                    let safe_take = take.min(aw - lx);
+                    out.push(TileClassicRun {
+                        tile_slot: slot as u16,
+                        len: safe_take as u16,
+                        pix_off: (ly * aw + lx) as u32,
+                        comp_slot: r.slot,
+                    });
+                }
+            }
+            gx += take;
+            rem -= take;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "f16c")]
+unsafe fn accumulate_classic_runs_f16_f16c(
+    planes: &[Option<&[u8]>; 16],
+    tile_runs: &[TileClassicRun],
+    stats_out: &mut [RunningStats],
+) {
+    use std::arch::x86_64::{_mm_cvtph_ps, _mm_cvtss_f32, _mm_cvtsi32_si128, _mm_loadl_epi64, _mm_storeu_ps};
+    let mut tmp4 = [0.0f32; 4];
+    for r in tile_runs {
+        let Some(bytes) = planes[r.tile_slot as usize] else {
+            continue;
+        };
+        let len = r.len as usize;
+        let byte_start = (r.pix_off as usize) * 2;
+        if byte_start + len * 2 > bytes.len() {
+            continue;
+        }
+        let st = unsafe { stats_out.get_unchecked_mut(r.comp_slot as usize) };
+        let mut cnt = st.count;
+        let mut sum = st.sum;
+        let mut sum_sq = st.sum_sq;
+        let mut mn = st.min;
+        let mut mx = st.max;
+        let ptr = unsafe { bytes.as_ptr().add(byte_start) };
+        let mut i = 0usize;
+        while i + 4 <= len {
+            unsafe {
+                let h4 = _mm_loadl_epi64(ptr.add(i * 2) as *const _);
+                _mm_storeu_ps(tmp4.as_mut_ptr(), _mm_cvtph_ps(h4));
+            }
+            for &v in &tmp4 {
+                if v.is_finite() {
+                    let vf = v as f64;
+                    cnt += 1;
+                    sum += vf;
+                    sum_sq += vf * vf;
+                    if v < mn { mn = v; }
+                    if v > mx { mx = v; }
+                }
+            }
+            i += 4;
+        }
+        while i < len {
+            let v = unsafe {
+                let o = i * 2;
+                let bits = u16::from_ne_bytes([*ptr.add(o), *ptr.add(o + 1)]);
+                _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(bits as i32)))
+            };
+            if v.is_finite() {
+                let vf = v as f64;
+                cnt += 1;
+                sum += vf;
+                sum_sq += vf * vf;
+                if v < mn { mn = v; }
+                if v > mx { mx = v; }
+            }
+            i += 1;
+        }
+        st.count = cnt;
+        st.sum = sum;
+        st.sum_sq = sum_sq;
+        st.min = mn;
+        st.max = mx;
+    }
+}
+
+#[inline]
+fn accumulate_classic_runs_from_tiles(
+    local_tiles: &[Option<&RawTileArcs>],
+    ch_idx: usize,
+    tile_runs: &[TileClassicRun],
+    stats_out: &mut [RunningStats],
+    lut: &[f32; 65536],
+) {
+    let Some(first_arcs) = local_tiles.iter().flatten().next().copied() else {
+        return;
+    };
+    if !first_arcs.is_rgb && local_tiles.len() <= 16 {
+        let mut planes: [Option<&[u8]>; 16] = [None; 16];
+        for (i, t) in local_tiles.iter().enumerate() {
+            if let Some(a) = t {
+                planes[i] = a.planes.get(ch_idx).map(|p| p.as_slice());
+            }
+        }
+        match first_arcs.pixel_type_code {
+            PIXEL_FLOAT16 => {
+                #[cfg(target_arch = "x86_64")]
+                if std::arch::is_x86_feature_detected!("f16c") {
+                    // SAFETY: F16C hardware support verified at runtime above; `tile_slot < 16`.
+                    unsafe {
+                        accumulate_classic_runs_f16_f16c(&planes, tile_runs, stats_out);
+                    }
+                    return;
+                }
+                for r in tile_runs {
+                    let Some(bytes) = planes[r.tile_slot as usize] else {
+                        continue;
+                    };
+                    let len = r.len as usize;
+                    let byte_start = (r.pix_off as usize) * 2;
+                    if byte_start + len * 2 > bytes.len() {
+                        continue;
+                    }
+                    let st = unsafe { stats_out.get_unchecked_mut(r.comp_slot as usize) };
+                    let mut cnt = st.count;
+                    let mut sum = st.sum;
+                    let mut sum_sq = st.sum_sq;
+                    let mut mn = st.min;
+                    let mut mx = st.max;
+                    for i in 0..len {
+                        let o = byte_start + i * 2;
+                        let bits = u16::from_ne_bytes(unsafe {
+                            [*bytes.get_unchecked(o), *bytes.get_unchecked(o + 1)]
+                        });
+                        let v = unsafe { *lut.get_unchecked(bits as usize) };
+                        if v.is_finite() {
+                            let vf = v as f64;
+                            cnt += 1;
+                            sum += vf;
+                            sum_sq += vf * vf;
+                            if v < mn { mn = v; }
+                            if v > mx { mx = v; }
+                        }
+                    }
+                    st.count = cnt;
+                    st.sum = sum;
+                    st.sum_sq = sum_sq;
+                    st.min = mn;
+                    st.max = mx;
+                }
+                return;
+            }
+            PIXEL_FLOAT32 => {
+                for r in tile_runs {
+                    let Some(bytes) = planes[r.tile_slot as usize] else {
+                        continue;
+                    };
+                    let len = r.len as usize;
+                    let byte_start = (r.pix_off as usize) * 4;
+                    if byte_start + len * 4 > bytes.len() {
+                        continue;
+                    }
+                    let st = unsafe { stats_out.get_unchecked_mut(r.comp_slot as usize) };
+                    let mut cnt = st.count;
+                    let mut sum = st.sum;
+                    let mut sum_sq = st.sum_sq;
+                    let mut mn = st.min;
+                    let mut mx = st.max;
+                    for i in 0..len {
+                        let o = byte_start + i * 4;
+                        let v = f32::from_ne_bytes(unsafe {
+                            [
+                                *bytes.get_unchecked(o),
+                                *bytes.get_unchecked(o + 1),
+                                *bytes.get_unchecked(o + 2),
+                                *bytes.get_unchecked(o + 3),
+                            ]
+                        });
+                        if v.is_finite() {
+                            let vf = v as f64;
+                            cnt += 1;
+                            sum += vf;
+                            sum_sq += vf * vf;
+                            if v < mn { mn = v; }
+                            if v > mx { mx = v; }
+                        }
+                    }
+                    st.count = cnt;
+                    st.sum = sum;
+                    st.sum_sq = sum_sq;
+                    st.min = mn;
+                    st.max = mx;
+                }
+                return;
+            }
+            _ => {}
+        }
+    }
+
+    // Generic fallback for RGB, UINT16, UINT8, or >16 local tiles
+    for r in tile_runs {
+        let Some(Some(arcs)) = local_tiles.get(r.tile_slot as usize) else {
+            continue;
+        };
+        let st = unsafe { stats_out.get_unchecked_mut(r.comp_slot as usize) };
+        let len = r.len as usize;
+        let off0 = r.pix_off as usize;
+        if arcs.is_rgb {
+            let Some(plane) = arcs.planes.first() else { continue };
+            let bpp = (arcs.bytes_per_sample as usize).max(1);
+            let n_px = (arcs.width as usize) * (arcs.height as usize);
+            let stride: usize = if plane.len() >= n_px * 3 * bpp { 3 } else { 1 };
+            let ch = ch_idx.min(stride.saturating_sub(1));
+            for i in 0..len {
+                let o = ((off0 + i) * stride + ch) * bpp;
+                let v = if bpp == 1 && o < plane.len() {
+                    plane[o] as f32
+                } else if bpp == 2 && o + 2 <= plane.len() {
+                    u16::from_ne_bytes([plane[o], plane[o + 1]]) as f32
+                } else {
+                    continue;
+                };
+                st.push(v);
+            }
+            continue;
+        }
+        let Some(bytes) = arcs.planes.get(ch_idx).map(|p| p.as_slice()) else {
+            continue;
+        };
+        match arcs.pixel_type_code {
+            PIXEL_FLOAT32 => {
+                for i in 0..len {
+                    let o = (off0 + i) * 4;
+                    if o + 4 <= bytes.len() {
+                        st.push(f32::from_ne_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]]));
+                    }
+                }
+            }
+            PIXEL_FLOAT16 => {
+                for i in 0..len {
+                    let o = (off0 + i) * 2;
+                    if o + 2 <= bytes.len() {
+                        st.push(lut[u16::from_ne_bytes([bytes[o], bytes[o + 1]]) as usize]);
+                    }
+                }
+            }
+            PIXEL_UINT16 => {
+                for i in 0..len {
+                    let o = (off0 + i) * 2;
+                    if o + 2 <= bytes.len() {
+                        st.push(u16::from_ne_bytes([bytes[o], bytes[o + 1]]) as f32);
+                    }
+                }
+            }
+            PIXEL_UINT8 => {
+                for i in 0..len {
+                    if let Some(&b) = bytes.get(off0 + i) {
+                        st.push(b as f32);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "f16c")]

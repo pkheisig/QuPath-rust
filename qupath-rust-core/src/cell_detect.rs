@@ -150,6 +150,16 @@ pub fn build_measurement_schema(
 }
 
 /// Reusable per-thread working buffers eliminating all large heap/VM allocations inside tile loops.
+/// Contiguous horizontal scanline run of foreground pixels sharing one owned cell compartment.
+/// `slot` is `(owned_idx << 1) | is_nuc` when cell expansion is enabled, else `owned_idx`.
+#[derive(Clone, Copy, Debug)]
+pub struct ClassicRun {
+    pub x: u16,
+    pub y: u16,
+    pub len: u16,
+    pub slot: u32,
+}
+
 #[derive(Default)]
 struct TileScratch {
     work: Vec<f32>,
@@ -171,6 +181,7 @@ struct TileScratch {
     z_env: Vec<f32>,
     fg_pix: Vec<u32>,
     fg_meta: Vec<(u32, u8)>,
+    classic_runs: Vec<ClassicRun>,
     ch_vals: Vec<f32>,
     /// Reusable row buffers for row-major EDT & Voronoi (L1-cache resident, zero column stride!)
     edt_last_y: Vec<u32>,
@@ -251,10 +262,86 @@ pub fn detect_cells_in_tile_with_sampler<F>(
     n_meas_channels: usize,
     roi_mask: Option<&[u8]>,
     params: &CellDetectTileParams,
-    sample_channel: F,
+    mut sample_channel: F,
 ) -> Vec<DetectedCell>
 where
     F: FnMut(usize, &[u32], &mut [f32]),
+{
+    TILE_SCRATCH.with(|cell| {
+        let mut sc = cell.borrow_mut();
+        if params.schema_mode == MeasurementSchemaMode::Classic {
+            let mut pix_buf: Vec<u32> = Vec::new();
+            let mut val_buf: Vec<f32> = Vec::new();
+            detect_cells_in_tile_inner(
+                &mut sc,
+                w,
+                h,
+                origin_x,
+                origin_y,
+                core,
+                det_plane,
+                n_meas_channels,
+                roi_mask,
+                params,
+                &mut |_, _, _| {},
+                |ch, runs, stats_out| {
+                    pix_buf.clear();
+                    for r in runs {
+                        let base = (r.y as usize) * w + (r.x as usize);
+                        for dx in 0..(r.len as usize) {
+                            pix_buf.push((base + dx) as u32);
+                        }
+                    }
+                    val_buf.resize(pix_buf.len(), 0.0);
+                    sample_channel(ch, &pix_buf, &mut val_buf);
+                    let mut pos = 0usize;
+                    for r in runs {
+                        let st = unsafe { stats_out.get_unchecked_mut(r.slot as usize) };
+                        let n = r.len as usize;
+                        st.push_slice(&val_buf[pos..pos + n]);
+                        pos += n;
+                    }
+                },
+            )
+        } else {
+            detect_cells_in_tile_inner(
+                &mut sc,
+                w,
+                h,
+                origin_x,
+                origin_y,
+                core,
+                det_plane,
+                n_meas_channels,
+                roi_mask,
+                params,
+                &mut sample_channel,
+                |_, _, _| {},
+            )
+        }
+    })
+}
+
+/// High-throughput entry point that feeds Classic measurements directly as contiguous scanline
+/// runs (`ClassicRun`) into a caller-supplied accumulator, eliminating intermediate pixel buffers
+/// and per-pixel tile lookups. Extended mode continues to use `sample_channel`.
+#[allow(clippy::too_many_arguments)]
+pub fn detect_cells_in_tile_with_run_sampler<F, R>(
+    w: usize,
+    h: usize,
+    origin_x: f64,
+    origin_y: f64,
+    core: [usize; 4],
+    det_plane: &[f32],
+    n_meas_channels: usize,
+    roi_mask: Option<&[u8]>,
+    params: &CellDetectTileParams,
+    mut sample_channel: F,
+    accumulate_classic_runs: R,
+) -> Vec<DetectedCell>
+where
+    F: FnMut(usize, &[u32], &mut [f32]),
+    R: FnMut(usize, &[ClassicRun], &mut [RunningStats]),
 {
     TILE_SCRATCH.with(|cell| {
         let mut sc = cell.borrow_mut();
@@ -269,13 +356,14 @@ where
             n_meas_channels,
             roi_mask,
             params,
-            sample_channel,
+            &mut sample_channel,
+            accumulate_classic_runs,
         )
     })
 }
 
 #[allow(clippy::too_many_arguments)]
-fn detect_cells_in_tile_inner<F>(
+fn detect_cells_in_tile_inner<F, R>(
     sc: &mut TileScratch,
     w: usize,
     h: usize,
@@ -286,10 +374,12 @@ fn detect_cells_in_tile_inner<F>(
     n_meas_channels: usize,
     roi_mask: Option<&[u8]>,
     params: &CellDetectTileParams,
-    mut sample_channel: F,
+    sample_channel: &mut F,
+    mut accumulate_classic_runs: R,
 ) -> Vec<DetectedCell>
 where
     F: FnMut(usize, &[u32], &mut [f32]),
+    R: FnMut(usize, &[ClassicRun], &mut [RunningStats]),
 {
     let n_pix = w * h;
     if w < 3 || h < 3 || det_plane.len() < n_pix {
@@ -753,21 +843,44 @@ where
     let mut nuc_mom = vec![PixelMoments::default(); n_owned];
     let mut cell_mom = vec![PixelMoments::default(); n_owned];
     let do_meas = params.make_measurements && n_meas_channels > 0;
+    let is_classic_meas = do_meas && params.schema_mode == MeasurementSchemaMode::Classic;
     let need_memb = do_meas && params.schema_mode == MeasurementSchemaMode::Extended && has_expansion;
     sc.fg_pix.clear();
     sc.fg_meta.clear();
+    sc.classic_runs.clear();
 
     for y in 0..h {
         let row = y * w;
         let yf = y as f64 + 0.5;
+        let mut run_slot = u32::MAX;
+        let mut run_x0 = 0u16;
+        let mut run_len = 0u16;
         for x in 0..w {
             let idx = row + x;
             let cl = sc.u32_c[idx];
             if cl == 0 {
+                if run_slot != u32::MAX {
+                    sc.classic_runs.push(ClassicRun {
+                        x: run_x0,
+                        y: y as u16,
+                        len: run_len,
+                        slot: run_slot,
+                    });
+                    run_slot = u32::MAX;
+                }
                 continue;
             }
             let oi = label_to_owned[cl as usize];
             if oi == u32::MAX {
+                if run_slot != u32::MAX {
+                    sc.classic_runs.push(ClassicRun {
+                        x: run_x0,
+                        y: y as u16,
+                        len: run_len,
+                        slot: run_slot,
+                    });
+                    run_slot = u32::MAX;
+                }
                 continue;
             }
             let ou = oi as usize;
@@ -782,7 +895,28 @@ where
             if is_nuc {
                 nuc_mom[ou].add(xf, yf);
             }
-            if do_meas {
+            if is_classic_meas {
+                let slot = if has_expansion {
+                    (oi << 1) | u32::from(is_nuc)
+                } else {
+                    oi
+                };
+                if slot == run_slot {
+                    run_len += 1;
+                } else {
+                    if run_slot != u32::MAX {
+                        sc.classic_runs.push(ClassicRun {
+                            x: run_x0,
+                            y: y as u16,
+                            len: run_len,
+                            slot: run_slot,
+                        });
+                    }
+                    run_slot = slot;
+                    run_x0 = x as u16;
+                    run_len = 1;
+                }
+            } else if do_meas {
                 let mut flags = if is_nuc { 1u8 } else { 2u8 };
                 if need_memb {
                     let on_edge = x == 0
@@ -801,6 +935,14 @@ where
                 sc.fg_meta.push((oi, flags));
             }
         }
+        if run_slot != u32::MAX {
+            sc.classic_runs.push(ClassicRun {
+                x: run_x0,
+                y: y as u16,
+                len: run_len,
+                slot: run_slot,
+            });
+        }
     }
 
     // Stage 10: Zero-copy foreground-only multi-channel intensity stats (zero per-cell Vec allocs!)
@@ -808,22 +950,17 @@ where
     let mut classic_stats: Option<ClassicChannelStats> = None;
     let mut extended_stats: Option<ExtendedChannelStats> = None;
     if n_ch > 0 {
-        sc.ch_vals.resize(sc.fg_pix.len(), 0.0);
         match params.schema_mode {
             MeasurementSchemaMode::Classic => {
                 let mut nuc = Vec::with_capacity(n_ch);
                 let mut cell = Vec::with_capacity(n_ch);
                 let mut cyto = Vec::with_capacity(n_ch);
+                let n_slots = if has_expansion { n_owned * 2 } else { n_owned };
+                let mut ch_both = vec![RunningStats::default(); n_slots];
                 for c in 0..n_ch {
-                    sample_channel(c, &sc.fg_pix, &mut sc.ch_vals);
+                    ch_both.fill(RunningStats::default());
+                    accumulate_classic_runs(c, &sc.classic_runs, &mut ch_both);
                     if has_expansion {
-                        // Branchless accumulation into interleaved `[cyto_0, nuc_0, cyto_1, nuc_1, ...]`,
-                        // then derive `cell = nuc ∪ cyto` in O(n_owned) — zero branch mispredictions & halves L1 pressure!
-                        let mut ch_both = vec![RunningStats::default(); n_owned * 2];
-                        for (&v, &(oi, flags)) in sc.ch_vals.iter().zip(sc.fg_meta.iter()) {
-                            let slot = ((oi as usize) << 1) | ((flags & 1) as usize);
-                            unsafe { ch_both.get_unchecked_mut(slot) }.push(v);
-                        }
                         let mut ch_nuc = if params.include_nuclei {
                             Vec::with_capacity(n_owned)
                         } else {
@@ -844,11 +981,7 @@ where
                         cell.push(ch_cell);
                         cyto.push(ch_cyto);
                     } else {
-                        let mut ch_nuc = vec![RunningStats::default(); n_owned];
-                        for (&v, &(oi, _)) in sc.ch_vals.iter().zip(sc.fg_meta.iter()) {
-                            unsafe { ch_nuc.get_unchecked_mut(oi as usize) }.push(v);
-                        }
-                        nuc.push(ch_nuc);
+                        nuc.push(ch_both.clone());
                         cell.push(Vec::new());
                         cyto.push(Vec::new());
                     }
@@ -856,6 +989,7 @@ where
                 classic_stats = Some(ClassicChannelStats { nuc, cell, cyto });
             }
             MeasurementSchemaMode::Extended => {
+                sc.ch_vals.resize(sc.fg_pix.len(), 0.0);
                 // Precompute flat CSR offsets ONCE across all channels (0 per-cell Vec allocs!)
                 let need_nuc = params.include_nuclei || !has_expansion;
                 let mut nuc_cnt = vec![0u32; n_owned];
@@ -1697,18 +1831,17 @@ fn morph_reconstruct_f32_inplace(
                 let val = m.min(mk);
                 marker[idx] = val;
 
-                let tol = 1e-4 * (1.0 + val.abs());
                 let mut push = false;
                 if x + 1 < w {
                     let n = idx + 1;
-                    if marker[n] + tol < val && marker[n] + tol < mask[n] { push = true; }
+                    if marker[n] < val && marker[n] < mask[n] { push = true; }
                 }
                 if !push && y + 1 < h {
                     let dn = idx + w;
-                    if marker[dn] + tol < val && marker[dn] + tol < mask[dn] { push = true; }
+                    if marker[dn] < val && marker[dn] < mask[dn] { push = true; }
                     if !push && c8 {
-                        if x > 0 && marker[dn - 1] + tol < val && marker[dn - 1] + tol < mask[dn - 1] { push = true; }
-                        if x + 1 < w && marker[dn + 1] + tol < val && marker[dn + 1] + tol < mask[dn + 1] { push = true; }
+                        if x > 0 && marker[dn - 1] < val && marker[dn - 1] < mask[dn - 1] { push = true; }
+                        if x + 1 < w && marker[dn + 1] < val && marker[dn + 1] < mask[dn + 1] { push = true; }
                     }
                 }
                 if push {
@@ -1727,12 +1860,10 @@ fn morph_reconstruct_f32_inplace(
         in_queue[idx] = 0;
         let (y, x) = fdiv.div_rem(idx);
         let val = marker[idx];
-        let tol = 1e-4 * (1.0 + val.abs());
         let mut try_nb = |nb: usize| {
             let mk = mask[nb];
-            let next_v = val.min(mk);
-            if next_v > marker[nb] + tol {
-                marker[nb] = next_v;
+            if marker[nb] < val && marker[nb] < mk {
+                marker[nb] = val.min(mk);
                 if in_queue[nb] == 0 {
                     in_queue[nb] = 1;
                     queue.push(nb as u32);
@@ -3010,12 +3141,12 @@ fn hull_calipers(hull: &[[f32; 2]]) -> (f64, f64) {
 // ============================================================================
 
 #[derive(Clone, Copy)]
-struct RunningStats {
-    count: u32,
-    sum: f64,
-    sum_sq: f64,
-    min: f32,
-    max: f32,
+pub struct RunningStats {
+    pub count: u32,
+    pub sum: f64,
+    pub sum_sq: f64,
+    pub min: f32,
+    pub max: f32,
 }
 
 impl Default for RunningStats {
@@ -3032,7 +3163,7 @@ impl Default for RunningStats {
 
 impl RunningStats {
     #[inline(always)]
-    fn push(&mut self, v: f32) {
+    pub fn push(&mut self, v: f32) {
         if !v.is_finite() {
             return;
         }
@@ -3045,7 +3176,31 @@ impl RunningStats {
     }
 
     #[inline(always)]
-    fn merge(a: Self, b: Self) -> Self {
+    pub fn push_slice(&mut self, vals: &[f32]) {
+        let mut cnt = self.count;
+        let mut sum = self.sum;
+        let mut sum_sq = self.sum_sq;
+        let mut mn = self.min;
+        let mut mx = self.max;
+        for &v in vals {
+            if v.is_finite() {
+                let vf = v as f64;
+                cnt += 1;
+                sum += vf;
+                sum_sq += vf * vf;
+                if v < mn { mn = v; }
+                if v > mx { mx = v; }
+            }
+        }
+        self.count = cnt;
+        self.sum = sum;
+        self.sum_sq = sum_sq;
+        self.min = mn;
+        self.max = mx;
+    }
+
+    #[inline(always)]
+    pub fn merge(a: Self, b: Self) -> Self {
         if a.count == 0 {
             return b;
         }
