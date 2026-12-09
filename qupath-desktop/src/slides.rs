@@ -10,9 +10,9 @@ use parking_lot::{Mutex, RwLock};
 use qupath_rust_core::cache::{self, OverviewData};
 use qupath_rust_core::compositor::composite_overview_subregion;
 use qupath_rust_core::qpdata::{
-    patch_store_source_meta, write_store_file_appended_rust, CompactObject, QpRustStore,
-    KIND_ANNOTATION, KIND_CELL, KIND_DETECTION, KIND_ROOT, KIND_TILE, ROI_ELLIPSE, ROI_NONE,
-    ROI_POLYGON, ROI_RECTANGLE, ROI_WKB_GEOMETRY,
+    patch_store_source_meta, write_store_file_segmented_rust, CompactObject, QpRustStore,
+    SegmentedSlice, KIND_ANNOTATION, KIND_CELL, KIND_DETECTION, KIND_ROOT, KIND_TILE, ROI_ELLIPSE,
+    ROI_NONE, ROI_POLYGON, ROI_RECTANGLE, ROI_WKB_GEOMETRY,
 };
 use rayon::prelude::*;
 use qupath_rust_core::qpdata_transcode::transcode_qpdata_to_qprust;
@@ -260,10 +260,10 @@ pub struct OpenedSlide {
     store_load_lock: Mutex<()>,
     /// Serializes `save_slide` and `classify_slide` so `object_class_overrides` can never
     /// become misaligned with `store.objects()` across a store rebuild/swap.
-    store_mutate_lock: Mutex<()>,
+    pub(crate) store_mutate_lock: Mutex<()>,
     store_pins: AtomicU64,
     pub live: RwLock<LiveSlideState>,
-    counts_cache: RwLock<Option<(u64, usize, Value, Vec<Value>)>>,
+    pub(crate) counts_cache: RwLock<Option<(u64, usize, Value, Vec<Value>)>>,
     pub stats_applied: AtomicBool,
     last_used: AtomicU64,
 }
@@ -471,7 +471,7 @@ enum PrefetchJob {
 }
 
 pub struct SlideManager {
-    data_dir: PathBuf,
+    pub(crate) data_dir: PathBuf,
     project: RwLock<Option<LoadedProject>>,
     project_open_gen: AtomicU64,
     client_open_seq: Mutex<(Option<String>, u64)>,
@@ -1675,17 +1675,20 @@ impl SlideManager {
             std::process::id(),
             SAVE_STAGE_SEQ.fetch_add(1, Ordering::Relaxed)
         ));
-        let (base_verts, base_wkb, base_meas): (&[f32], &[u8], &[f32]) =
-            if let Some(ref s) = base_store {
-                if use_base_geom {
-                    (s.verts(), s.wkb(), s.meas())
-                } else {
-                    (&[], &[], s.meas())
-                }
+        let (base_verts, base_wkb, base_meas) = if let Some(ref s) = base_store {
+            if use_base_geom {
+                (s.verts_seg(), s.wkb_seg(), s.meas_seg())
             } else {
-                (&[], &[], &[])
-            };
-        write_store_file_appended_rust(
+                (SegmentedSlice::flat(&[]), SegmentedSlice::flat(&[]), s.meas_seg())
+            }
+        } else {
+            (
+                SegmentedSlice::flat(&[]),
+                SegmentedSlice::flat(&[]),
+                SegmentedSlice::flat(&[]),
+            )
+        };
+        write_store_file_segmented_rust(
             &stage_qprust,
             0,
             0,
@@ -1973,17 +1976,18 @@ pub fn generate_uuid() -> (u64, u64, String) {
 
 /// Extract rings + hole flags for a `CompactObject` ROI from `QpRustStore`.
 pub fn extract_object_rings(store: &QpRustStore, o: &CompactObject) -> (Vec<Ring>, Vec<bool>) {
-    let verts = store.verts();
-    let wkb = store.wkb();
+    let verts = store.verts_seg();
+    let wkb = store.wkb_seg();
     match o.roi_kind {
         ROI_POLYGON => {
             let off = o.roi_off as usize;
             let len = o.roi_len as usize;
-            if len >= 6 && off + len <= verts.len() {
-                (vec![flat_verts_to_ring(&verts[off..off + len])], vec![false])
-            } else {
-                (Vec::new(), Vec::new())
+            if len >= 6 {
+                if let Some(slice) = verts.get_range(off, len) {
+                    return (vec![flat_verts_to_ring(slice)], vec![false]);
+                }
             }
+            (Vec::new(), Vec::new())
         }
         ROI_RECTANGLE => {
             let ring = vec![
@@ -2009,11 +2013,12 @@ pub fn extract_object_rings(store: &QpRustStore, o: &CompactObject) -> (Vec<Ring
         ROI_WKB_GEOMETRY => {
             let off = o.roi_off as usize;
             let len = o.roi_len as usize;
-            if len > 0 && off + len <= wkb.len() {
-                parse_wkb_all_rings(&wkb[off..off + len])
-            } else {
-                (Vec::new(), Vec::new())
+            if len > 0 {
+                if let Some(slice) = wkb.get_range(off, len) {
+                    return parse_wkb_all_rings(slice);
+                }
             }
+            (Vec::new(), Vec::new())
         }
         _ => (Vec::new(), Vec::new()),
     }
@@ -2024,14 +2029,14 @@ pub fn extract_nucleus_ring(store: &QpRustStore, o: &CompactObject) -> Option<Ri
     if o.nuc_kind == ROI_NONE {
         return None;
     }
-    let verts = store.verts();
-    let wkb = store.wkb();
+    let verts = store.verts_seg();
+    let wkb = store.wkb_seg();
     match o.nuc_kind {
         ROI_POLYGON => {
             let off = o.nuc_off as usize;
             let len = o.nuc_len as usize;
-            if len >= 6 && off + len <= verts.len() {
-                Some(flat_verts_to_ring(&verts[off..off + len]))
+            if len >= 6 {
+                verts.get_range(off, len).map(flat_verts_to_ring)
             } else {
                 None
             }
@@ -2039,12 +2044,11 @@ pub fn extract_nucleus_ring(store: &QpRustStore, o: &CompactObject) -> Option<Ri
         ROI_RECTANGLE | ROI_ELLIPSE => {
             let off = o.nuc_off as usize;
             let len = o.nuc_len as usize;
-            if len >= 4 && off + 4 <= verts.len() {
-                let x0 = verts[off];
-                let y0 = verts[off + 1];
-                let x1 = verts[off + 2];
-                let y1 = verts[off + 3];
-                Some(vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1]])
+            if len >= 4 {
+                verts.get_range(off, 4).map(|s| {
+                    let (x0, y0, x1, y1) = (s[0], s[1], s[2], s[3]);
+                    vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1]]
+                })
             } else {
                 None
             }
@@ -2052,9 +2056,11 @@ pub fn extract_nucleus_ring(store: &QpRustStore, o: &CompactObject) -> Option<Ri
         ROI_WKB_GEOMETRY => {
             let off = o.nuc_off as usize;
             let len = o.nuc_len as usize;
-            if len > 0 && off + len <= wkb.len() {
-                let (mut rings, _) = parse_wkb_all_rings(&wkb[off..off + len]);
-                rings.drain(..).next()
+            if len > 0 {
+                wkb.get_range(off, len).and_then(|s| {
+                    let (mut rings, _) = parse_wkb_all_rings(s);
+                    rings.drain(..).next()
+                })
             } else {
                 None
             }
@@ -2074,17 +2080,17 @@ pub fn extract_object_measurements(
     let Some(schema) = meta.measSchemas.get(o.meas_schema_idx as usize) else {
         return Vec::new();
     };
-    let meas = store.meas();
+    let meas = store.meas_seg();
     let off = o.meas_off as usize;
     let len = (o.meas_len as usize).min(schema.len());
-    if off + len > meas.len() {
+    let Some(slice) = meas.get_range(off, len) else {
         return Vec::new();
-    }
+    };
     schema
         .iter()
         .take(len)
         .enumerate()
-        .map(|(i, name)| (name.clone(), meas[off + i]))
+        .map(|(i, name)| (name.clone(), slice[i]))
         .collect()
 }
 
@@ -2363,8 +2369,8 @@ fn build_updated_qprust_payload(slide: &OpenedSlide) -> Result<UpdatedStorePaylo
         .iter()
         .map(|a| a.rings.first().map_or(0, |r| r.len() * 2))
         .sum();
-    let raw_base_verts_len = store_opt.as_ref().map_or(0, |s| s.verts().len());
-    let raw_base_wkb_len = store_opt.as_ref().map_or(0, |s| s.wkb().len());
+    let raw_base_verts_len = store_opt.as_ref().map_or(0, |s| s.verts_seg().total_len());
+    let raw_base_wkb_len = store_opt.as_ref().map_or(0, |s| s.wkb_seg().total_len());
 
     // Decide whether to stream `base_verts`/`base_wkb` zero-copy or compact orphaned annotation
     // geometry (e.g. after repeated saves of huge 262k-vertex tissue masks).
@@ -2538,8 +2544,8 @@ fn build_updated_qprust_payload(slide: &OpenedSlide) -> Result<UpdatedStorePaylo
         } else {
             None
         };
-        let old_verts = s.verts();
-        let old_wkb = s.wkb();
+        let old_verts = s.verts_seg();
+        let old_wkb = s.wkb_seg();
         for (i, o) in s.objects().iter().enumerate() {
             if o.kind == KIND_ROOT || o.kind == KIND_ANNOTATION {
                 continue;
@@ -2556,19 +2562,23 @@ fn build_updated_qprust_payload(slide: &OpenedSlide) -> Result<UpdatedStorePaylo
                     ROI_WKB_GEOMETRY => {
                         let off = o.roi_off as usize;
                         let len = o.roi_len as usize;
-                        if len > 0 && off.saturating_add(len) <= old_wkb.len() {
-                            copy.roi_off = u32::try_from(extra_wkb.len())
-                                .map_err(|_| "compacted WKB buffer exceeds 4 GiB offset limit".to_string())?;
-                            extra_wkb.extend_from_slice(&old_wkb[off..off + len]);
+                        if len > 0 {
+                            if let Some(sl) = old_wkb.get_range(off, len) {
+                                copy.roi_off = u32::try_from(extra_wkb.len())
+                                    .map_err(|_| "compacted WKB buffer exceeds 4 GiB offset limit".to_string())?;
+                                extra_wkb.extend_from_slice(sl);
+                            }
                         }
                     }
                     _ => {
                         let off = o.roi_off as usize;
                         let len = o.roi_len as usize;
-                        if len > 0 && off.saturating_add(len) <= old_verts.len() {
-                            copy.roi_off = u32::try_from(extra_verts.len())
-                                .map_err(|_| "compacted vertex buffer exceeds 4 GiB f32 offset limit".to_string())?;
-                            extra_verts.extend_from_slice(&old_verts[off..off + len]);
+                        if len > 0 {
+                            if let Some(sl) = old_verts.get_range(off, len) {
+                                copy.roi_off = u32::try_from(extra_verts.len())
+                                    .map_err(|_| "compacted vertex buffer exceeds 4 GiB f32 offset limit".to_string())?;
+                                extra_verts.extend_from_slice(sl);
+                            }
                         }
                     }
                 }
@@ -2577,19 +2587,23 @@ fn build_updated_qprust_payload(slide: &OpenedSlide) -> Result<UpdatedStorePaylo
                     ROI_WKB_GEOMETRY => {
                         let off = o.nuc_off as usize;
                         let len = o.nuc_len as usize;
-                        if len > 0 && off.saturating_add(len) <= old_wkb.len() {
-                            copy.nuc_off = u32::try_from(extra_wkb.len())
-                                .map_err(|_| "compacted WKB buffer exceeds 4 GiB offset limit".to_string())?;
-                            extra_wkb.extend_from_slice(&old_wkb[off..off + len]);
+                        if len > 0 {
+                            if let Some(sl) = old_wkb.get_range(off, len) {
+                                copy.nuc_off = u32::try_from(extra_wkb.len())
+                                    .map_err(|_| "compacted WKB buffer exceeds 4 GiB offset limit".to_string())?;
+                                extra_wkb.extend_from_slice(sl);
+                            }
                         }
                     }
                     _ => {
                         let off = o.nuc_off as usize;
                         let len = o.nuc_len as usize;
-                        if len > 0 && off.saturating_add(len) <= old_verts.len() {
-                            copy.nuc_off = u32::try_from(extra_verts.len())
-                                .map_err(|_| "compacted vertex buffer exceeds 4 GiB f32 offset limit".to_string())?;
-                            extra_verts.extend_from_slice(&old_verts[off..off + len]);
+                        if len > 0 {
+                            if let Some(sl) = old_verts.get_range(off, len) {
+                                copy.nuc_off = u32::try_from(extra_verts.len())
+                                    .map_err(|_| "compacted vertex buffer exceeds 4 GiB f32 offset limit".to_string())?;
+                                extra_verts.extend_from_slice(sl);
+                            }
                         }
                     }
                 }

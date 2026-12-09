@@ -19,9 +19,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::cstr_to_str;
 use crate::qpdata::{
-    get_store, CompactObject, QpRustStore, KIND_ANNOTATION, KIND_CELL, KIND_DETECTION, KIND_ROOT,
-    KIND_TILE, KIND_TMA, ROI_ELLIPSE, ROI_LINE, ROI_NONE, ROI_POINTS, ROI_POLYGON, ROI_POLYLINE,
-    ROI_RECTANGLE, ROI_WKB_GEOMETRY,
+    get_store, CompactObject, QpRustStore, SegmentedSlice, KIND_ANNOTATION, KIND_CELL,
+    KIND_DETECTION, KIND_ROOT, KIND_TILE, KIND_TMA, ROI_ELLIPSE, ROI_LINE, ROI_NONE, ROI_POINTS,
+    ROI_POLYGON, ROI_POLYLINE, ROI_RECTANGLE, ROI_WKB_GEOMETRY,
 };
 use crate::qpdata_transcode::{
     base64_decode, encode_mutf8, format_uuid_into, parse_standalone_jval, JValEmitter, BASE_HANDLE,
@@ -386,8 +386,8 @@ fn encode_roi_leaf(
     z: i32,
     t: i32,
     stats: Option<(f32, f32, f32, f32, f32, f32, f32, f32)>,
-    verts: &[f32],
-    wkb: &[u8],
+    verts: SegmentedSlice<'_, f32>,
+    wkb: SegmentedSlice<'_, u8>,
 ) {
     if roi_kind == ROI_NONE {
         cb.write_null();
@@ -418,7 +418,7 @@ fn encode_roi_leaf(
             } else {
                 cb.write_null();
             }
-            let slice = &verts[off as usize..off as usize + n_pts * 2];
+            let slice = verts.get_range(off as usize, n_pts * 2).unwrap_or(&[]);
             let fa = lh.cd_float_array.unwrap();
             cb.start_array(fa, n_pts as i32);
             for i in 0..n_pts {
@@ -430,7 +430,7 @@ fn encode_roi_leaf(
             }
         }
         ROI_RECTANGLE | ROI_ELLIPSE => {
-            let s = &verts[off as usize..off as usize + 4];
+            let s = verts.get_range(off as usize, 4).unwrap_or(&[0.0; 4]);
             let x = s[0] as f64;
             let y = s[1] as f64;
             let x2 = x + (s[2] as f64);
@@ -447,7 +447,7 @@ fn encode_roi_leaf(
             cb.write_null();
         }
         ROI_LINE => {
-            let s = &verts[off as usize..off as usize + 4];
+            let s = verts.get_range(off as usize, 4).unwrap_or(&[0.0; 4]);
             let x = s[0] as f64;
             let y = s[1] as f64;
             let x2 = s[2] as f64;
@@ -469,7 +469,7 @@ fn encode_roi_leaf(
                 cb.write_null(); // PointsROI$SerializationProxy has `name`; PolylineROI does NOT!
             }
             let n_pts = (len as usize) / 2;
-            let slice = &verts[off as usize..off as usize + n_pts * 2];
+            let slice = verts.get_range(off as usize, n_pts * 2).unwrap_or(&[]);
             let fa = lh.cd_float_array.unwrap();
             cb.start_array(fa, n_pts as i32);
             for i in 0..n_pts {
@@ -485,7 +485,7 @@ fn encode_roi_leaf(
             cb.bytes.extend_from_slice(&t.to_be_bytes());
             cb.bytes.extend_from_slice(&z.to_be_bytes());
             cb.write_null(); // stats = null (JTS computes exact f64 stats from WKB on demand)
-            let slice = &wkb[off as usize..off as usize + len as usize];
+            let slice = wkb.get_range(off as usize, len as usize).unwrap_or(&[]);
             cb.start_array(lh.cd_byte_array.unwrap(), slice.len() as i32);
             cb.bytes.extend_from_slice(slice);
         }
@@ -500,9 +500,9 @@ fn encode_leaf_object(
     class_handles: &[Option<u32>],
     schema_handles: &[Option<(u32, u32)>],
     meta: &StoreMetaJson,
-    verts: &[f32],
-    wkb: &[u8],
-    meas: &[f32],
+    verts: SegmentedSlice<'_, f32>,
+    wkb: SegmentedSlice<'_, u8>,
+    meas: SegmentedSlice<'_, f32>,
     use_v4: bool,
 ) {
     cb.start_object(lh.kind_cd(o.kind).unwrap());
@@ -598,7 +598,7 @@ fn encode_leaf_object(
         cb.write_ref(h_names);
         // FloatList field: values ([F)
         let n_m = o.meas_len as usize;
-        let m_slice = &meas[o.meas_off as usize..o.meas_off as usize + n_m];
+        let m_slice = meas.get_range(o.meas_off as usize, n_m).unwrap_or(&[]);
         cb.start_array(lh.cd_float_array.unwrap(), n_m as i32);
         for &v in m_slice {
             cb.bytes.extend_from_slice(&v.to_bits().to_be_bytes());
@@ -658,9 +658,9 @@ struct QpDataWriter<'a, W: Write> {
     schema_handles: Vec<Option<(u32, u32)>>,
 
     objs: &'a [CompactObject],
-    verts: &'a [f32],
-    wkb: &'a [u8],
-    meas: &'a [f32],
+    verts: SegmentedSlice<'a, f32>,
+    wkb: SegmentedSlice<'a, u8>,
+    meas: SegmentedSlice<'a, f32>,
     meta: &'a StoreMetaJson,
     children_offsets: &'a [usize],
     children_flat: &'a [u32],
@@ -1353,8 +1353,7 @@ impl<'a, W: Write> QpDataWriter<'a, W> {
                 } else {
                     self.buf.push(TC_NULL);
                 }
-                let verts = self.verts;
-                let slice = &verts[off as usize..off as usize + n_pts * 2];
+                let slice = self.verts.get_range(off as usize, n_pts * 2).unwrap_or(&[]);
                 self.buf.push(TC_ARRAY);
                 self.cd_float_array();
                 self.alloc_handle();
@@ -1378,7 +1377,7 @@ impl<'a, W: Write> QpDataWriter<'a, W> {
                 };
                 self.cd_bounded_proxy(cname);
                 self.alloc_handle();
-                let s = &self.verts[off as usize..off as usize + 4];
+                let s = self.verts.get_range(off as usize, 4).unwrap_or(&[0.0; 4]);
                 let x = s[0] as f64;
                 let y = s[1] as f64;
                 let x2 = x + (s[2] as f64);
@@ -1395,7 +1394,7 @@ impl<'a, W: Write> QpDataWriter<'a, W> {
             ROI_LINE => {
                 self.cd_bounded_proxy("qupath.lib.roi.LineROI$SerializationProxy");
                 self.alloc_handle();
-                let s = &self.verts[off as usize..off as usize + 4];
+                let s = self.verts.get_range(off as usize, 4).unwrap_or(&[0.0; 4]);
                 let x = s[0] as f64;
                 let y = s[1] as f64;
                 let x2 = s[2] as f64;
@@ -1423,8 +1422,7 @@ impl<'a, W: Write> QpDataWriter<'a, W> {
                     self.buf.push(TC_NULL);
                 }
                 let n_pts = (len as usize) / 2;
-                let verts = self.verts;
-                let slice = &verts[off as usize..off as usize + n_pts * 2];
+                let slice = self.verts.get_range(off as usize, n_pts * 2).unwrap_or(&[]);
                 self.buf.push(TC_ARRAY);
                 self.cd_float_array();
                 self.alloc_handle();
@@ -1447,8 +1445,7 @@ impl<'a, W: Write> QpDataWriter<'a, W> {
                 self.buf.extend_from_slice(&t.to_be_bytes());
                 self.buf.extend_from_slice(&z.to_be_bytes());
                 self.buf.push(TC_NULL); // stats = null
-                let wkb = self.wkb;
-                let slice = &wkb[off as usize..off as usize + len as usize];
+                let slice = self.wkb.get_range(off as usize, len as usize).unwrap_or(&[]);
                 self.buf.push(TC_ARRAY);
                 self.cd_byte_array();
                 self.alloc_handle();
@@ -1644,8 +1641,7 @@ impl<'a, W: Write> QpDataWriter<'a, W> {
                 self.schema_handles[si] = Some((h_names, h_map));
             }
             let n_m = o.meas_len as usize;
-            let meas = self.meas;
-            let m_slice = &meas[o.meas_off as usize..o.meas_off as usize + n_m];
+            let m_slice = self.meas.get_range(o.meas_off as usize, n_m).unwrap_or(&[]);
             self.buf.push(TC_ARRAY);
             self.cd_float_array();
             self.alloc_handle();
@@ -1915,17 +1911,17 @@ fn write_store_to_qpdata_inner(
     };
 
     // Build compact CSR children adjacency list & validate all section bounds in O(N)
-    let verts = store.verts();
-    let wkb = store.wkb();
-    let meas = store.meas();
+    let verts = store.verts_seg();
+    let wkb = store.wkb_seg();
+    let meas = store.meas_seg();
     let check_roi_bounds = |rk: u8, off: u32, len: u32| -> bool {
         let o = off as usize;
         let l = len as usize;
         match rk {
             ROI_NONE => true,
-            ROI_WKB_GEOMETRY => o.checked_add(l).is_some_and(|e| e <= wkb.len()),
-            ROI_RECTANGLE | ROI_ELLIPSE | ROI_LINE => l >= 4 && o.checked_add(4).is_some_and(|e| e <= verts.len()),
-            ROI_POLYGON | ROI_POINTS | ROI_POLYLINE => (l % 2 == 0) && o.checked_add(l).is_some_and(|e| e <= verts.len()),
+            ROI_WKB_GEOMETRY => wkb.get_range(o, l).is_some(),
+            ROI_RECTANGLE | ROI_ELLIPSE | ROI_LINE => l >= 4 && verts.get_range(o, 4).is_some(),
+            ROI_POLYGON | ROI_POINTS | ROI_POLYLINE => (l % 2 == 0) && verts.get_range(o, l).is_some(),
             _ => false,
         }
     };
@@ -1940,10 +1936,7 @@ fn write_store_to_qpdata_inner(
             if (o.meas_schema_idx as usize) >= meta.measSchemas.len() {
                 return -9;
             }
-            if (o.meas_off as usize)
-                .checked_add(o.meas_len as usize)
-                .is_none_or(|e| e > meas.len())
-            {
+            if meas.get_range(o.meas_off as usize, o.meas_len as usize).is_none() {
                 return -9;
             }
         }
@@ -1997,9 +1990,9 @@ fn write_store_to_qpdata_inner(
             class_handles: vec![None; meta.classes.len()],
             schema_handles: vec![None; meta.measSchemas.len()],
             objs,
-            verts: store.verts(),
-            wkb: store.wkb(),
-            meas: store.meas(),
+            verts: store.verts_seg(),
+            wkb: store.wkb_seg(),
+            meas: store.meas_seg(),
             meta: &meta,
             children_offsets: &offsets,
             children_flat: &children_flat,

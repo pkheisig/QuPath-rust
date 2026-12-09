@@ -1,9 +1,10 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../api/client';
-import type { ChannelHistogram, MeasurementTable } from '../api/types';
+import type { CellDetectParams, ChannelHistogram, Histograms, MeasurementTable } from '../api/types';
 import {
   autoContrast,
   closeWindow,
+  detectCells,
   detectTissue,
   loadProjectClassifiers,
   reportError,
@@ -641,6 +642,170 @@ export function TissueWindow() {
           </button>
           <button type="submit" className="fx-btn fx-default" disabled={busy || !cls.trim()}>
             {busy ? 'Detecting' : 'Detect'}
+          </button>
+        </div>
+      </form>
+    </FxWindow>
+  );
+}
+
+// ------------------------------------------------------------------ cell detection
+
+const NUCLEAR_STAIN = /dapi|hoechst|hematoxylin/i;
+
+function defaultCellThreshold(histograms: Histograms | null, channel: number): string {
+  const h = histograms?.channels.find((c) => c.index === channel);
+  return h && h.max <= 50 ? '0.75' : '100';
+}
+
+function NumField({ label, value, onChange, min }: { label: string; value: string; onChange: (v: string) => void; min?: number }) {
+  return (
+    <label>
+      <span>{label}</span>
+      <input className="fx-text fx-num" type="number" step="any" min={min} value={value} onChange={(e) => onChange(e.target.value)} />
+    </label>
+  );
+}
+
+export function CellDetectionWindow() {
+  const info = useStore((s) => s.info);
+  const channels = useStore((s) => s.channels);
+  const histograms = useStore((s) => s.histograms);
+  const um = !!(info?.pixel_width_um && info?.pixel_height_um);
+  const len = um ? 'µm' : 'px';
+  const area = um ? 'µm²' : 'px²';
+
+  const [channel, setChannel] = useState(() => channels.find((c) => NUCLEAR_STAIN.test(c.name))?.index ?? channels[0]?.index ?? 0);
+  const [pixelSize, setPixelSize] = useState('0.5');
+  const [bgRadius, setBgRadius] = useState(um ? '8' : '15');
+  const [reconstruct, setReconstruct] = useState(true);
+  const [median, setMedian] = useState('0');
+  const [sigma, setSigma] = useState(um ? '1.5' : '3');
+  const [minArea, setMinArea] = useState('10');
+  const [maxArea, setMaxArea] = useState(um ? '400' : '1000');
+  const [threshold, setThreshold] = useState(() => defaultCellThreshold(histograms, channel));
+  const [thresholdEdited, setThresholdEdited] = useState(false);
+  const [split, setSplit] = useState(true);
+  const [expansion, setExpansion] = useState('5');
+  const [includeNuclei, setIncludeNuclei] = useState(true);
+  const [smooth, setSmooth] = useState(true);
+  const [measure, setMeasure] = useState(true);
+  const [schema, setSchema] = useState<CellDetectParams['measurement_schema']>('classic');
+  const [busy, setBusy] = useState(false);
+
+  // Histograms can arrive after the window opens; follow them until the user sets a threshold.
+  useEffect(() => {
+    if (!thresholdEdited) setThreshold(defaultCellThreshold(histograms, channel));
+  }, [histograms, channel, thresholdEdited]);
+
+  const num = (v: string) => Math.max(0, Number(v) || 0);
+
+  const submit = async () => {
+    if (busy) return;
+    setBusy(true);
+    await detectCells({
+      channel,
+      requested_pixel_size_um: num(pixelSize),
+      background_radius_um: num(bgRadius),
+      background_by_reconstruction: reconstruct,
+      median_radius_um: num(median),
+      sigma_um: num(sigma),
+      min_area_um2: num(minArea),
+      max_area_um2: num(maxArea),
+      threshold: Number(threshold) || 0,
+      watershed_post_process: split,
+      cell_expansion_um: num(expansion),
+      include_nuclei: includeNuclei,
+      smooth_boundaries: smooth,
+      make_measurements: measure,
+      measurement_schema: schema,
+    });
+    setBusy(false);
+  };
+
+  return (
+    <FxWindow title="Cell detection" onClose={() => closeWindow('cells')} width={372} initial={{ x: 380, y: 96 }} resizable={false}>
+      <form
+        className="fx-dialog-body fx-grid-form fx-cell-form"
+        onSubmit={(e) => {
+          e.preventDefault();
+          void submit();
+        }}
+      >
+        <label>
+          <span>Detection channel</span>
+          <select
+            className="fx-combo"
+            value={channel}
+            onChange={(e) => {
+              setChannel(Number(e.target.value));
+              setThresholdEdited(false);
+            }}
+          >
+            {channels.map((c) => (
+              <option key={c.index} value={c.index}>
+                {c.name}
+              </option>
+            ))}
+          </select>
+        </label>
+        {um && <NumField label="Requested pixel size µm" value={pixelSize} onChange={setPixelSize} min={0} />}
+
+        <hr className="fx-form-rule" />
+        <NumField label={`Background radius ${len}`} value={bgRadius} onChange={setBgRadius} min={0} />
+        <Check checked={reconstruct} onChange={setReconstruct}>
+          Opening by reconstruction
+        </Check>
+        <NumField label={`Median filter radius ${len}`} value={median} onChange={setMedian} min={0} />
+        <NumField label={`Sigma ${len}`} value={sigma} onChange={setSigma} min={0} />
+        <NumField label={`Minimum area ${area}`} value={minArea} onChange={setMinArea} min={0} />
+        <NumField label={`Maximum area ${area}`} value={maxArea} onChange={setMaxArea} min={0} />
+
+        <hr className="fx-form-rule" />
+        <NumField
+          label="Threshold"
+          value={threshold}
+          onChange={(v) => {
+            setThreshold(v);
+            setThresholdEdited(true);
+          }}
+        />
+        <Check checked={split} onChange={setSplit}>
+          Split by shape
+        </Check>
+
+        <hr className="fx-form-rule" />
+        <NumField label={`Cell expansion ${len}`} value={expansion} onChange={setExpansion} min={0} />
+        <Check checked={includeNuclei} onChange={setIncludeNuclei}>
+          Include cell nucleus
+        </Check>
+
+        <hr className="fx-form-rule" />
+        <Check checked={smooth} onChange={setSmooth}>
+          Smooth boundaries
+        </Check>
+        <Check checked={measure} onChange={setMeasure}>
+          Make measurements
+        </Check>
+        <label className={measure ? undefined : 'is-disabled'}>
+          <span>Measurements</span>
+          <select
+            className="fx-combo"
+            value={schema}
+            disabled={!measure}
+            onChange={(e) => setSchema(e.target.value as CellDetectParams['measurement_schema'])}
+          >
+            <option value="classic">Classic</option>
+            <option value="extended">Extended</option>
+          </select>
+        </label>
+
+        <div className="fx-button-row fx-end">
+          <button type="button" className="fx-btn" onClick={() => closeWindow('cells')}>
+            Close
+          </button>
+          <button type="submit" className="fx-btn fx-default" disabled={busy || channels.length === 0}>
+            {busy ? 'Running' : 'Run'}
           </button>
         </div>
       </form>

@@ -5,6 +5,7 @@
 
 pub mod api;
 pub mod bundle;
+pub mod cell_detect_runner;
 pub mod classifier;
 pub mod geometry;
 pub mod png_enc;
@@ -2957,6 +2958,633 @@ mod tests {
         let av: Value = serde_json::from_slice(&r_anns.body).unwrap();
         assert_eq!(av["annotations"].as_array().unwrap().len(), 1);
         assert_eq!(av["annotations"][0]["rings"][0].as_array().unwrap().len(), n_ring);
+
+        request_shutdown(&state);
+        let _ = server_thread.join();
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn detect_cells_end_to_end_measurements_classify_and_save() {
+        let base = std::env::temp_dir().join(format!(
+            "qp_cell_detect_e2e_{}_{}",
+            std::process::id(),
+            &random_token_hex()[..8]
+        ));
+        let proj_dir = base.join("proj");
+        let data_dir = base.join("appdata");
+        fs::create_dir_all(proj_dir.join("data").join("1")).unwrap();
+        fs::create_dir_all(&data_dir).unwrap();
+
+        // Build a synthetic 256×256 10-ch F32 BigTIFF with 4 distinct bright DAPI nuclei + CD8 cytoplasm rings!
+        let tiff_path = proj_dir.join("slide.ome.tif");
+        {
+            let w = 256u32;
+            let h = 256u32;
+            let tw = 256u32;
+            let th = 256u32;
+            let n_ch = 10usize;
+            let centers = [
+                (64.0f32, 64.0f32, 6.0f32, 12.0f32, 8.0f32),
+                (192.0, 64.0, 6.0, 11.0, 0.2),
+                (64.0, 192.0, 6.0, 13.0, 9.0),
+                (192.0, 192.0, 6.0, 10.0, 0.3),
+            ];
+            let mut raw_le = Vec::with_capacity((w * h) as usize * n_ch * 4);
+            for y in 0..h {
+                for x in 0..w {
+                    let mut ch_vals = [0.1f32; 10];
+                    ch_vals[0] = 0.2;
+                    for &(cx, cy, r, peak, cd8_sig) in &centers {
+                        let dx = x as f32 + 0.5 - cx;
+                        let dy = y as f32 + 0.5 - cy;
+                        let d2 = dx * dx + dy * dy;
+                        let r2 = r * r;
+                        if d2 <= r2 * 2.2 {
+                            ch_vals[0] += peak * (-d2 / (0.65 * r2)).exp();
+                        }
+                        let d = d2.sqrt();
+                        if d >= r * 0.7 && d <= r + 4.5 {
+                            ch_vals[2] += cd8_sig;
+                        }
+                    }
+                    for &v in &ch_vals {
+                        raw_le.extend_from_slice(&v.to_le_bytes());
+                    }
+                }
+            }
+            let ome_xml = format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?><OME xmlns=\"http://www.openmicroscopy.org/Schemas/OME/2016-06\"><Image ID=\"Image:0\" Name=\"slide\"><Pixels ID=\"Pixels:0\" DimensionOrder=\"XYCZT\" Type=\"float\" SizeX=\"{w}\" SizeY=\"{h}\" SizeZ=\"1\" SizeC=\"{n_ch}\" SizeT=\"1\" PhysicalSizeX=\"0.5\" PhysicalSizeY=\"0.5\"><Channel ID=\"Channel:0:0\" Name=\"DAPI\"/><Channel ID=\"Channel:0:1\" Name=\"CD3\"/><Channel ID=\"Channel:0:2\" Name=\"CD8\"/><Channel ID=\"Channel:0:3\" Name=\"Foxp3\"/><Channel ID=\"Channel:0:4\" Name=\"CD163\"/><Channel ID=\"Channel:0:5\" Name=\"PD1\"/><Channel ID=\"Channel:0:6\" Name=\"CD4\"/><Channel ID=\"Channel:0:7\" Name=\"TIM3\"/><Channel ID=\"Channel:0:8\" Name=\"CD39\"/><Channel ID=\"Channel:0:9\" Name=\"Autofluorescence\"/></Pixels></Image></OME>"
+            );
+            let mut f = Vec::new();
+            // BigTIFF LE header
+            f.extend_from_slice(b"II");
+            f.extend_from_slice(&43u16.to_le_bytes());
+            f.extend_from_slice(&8u16.to_le_bytes());
+            f.extend_from_slice(&0u16.to_le_bytes());
+            let ifd_off_pos = f.len();
+            f.extend_from_slice(&0u64.to_le_bytes());
+
+            let tile_off = f.len() as u64;
+            let tile_bytes = raw_le.len() as u64;
+            f.extend_from_slice(&raw_le);
+
+            let xml_off = f.len() as u64;
+            let mut xml_bytes = ome_xml.into_bytes();
+            xml_bytes.push(0);
+            let xml_len = xml_bytes.len() as u64;
+            f.extend_from_slice(&xml_bytes);
+
+            let bps_off = f.len() as u64;
+            for _ in 0..n_ch { f.extend_from_slice(&32u16.to_le_bytes()); }
+            let sf_off = f.len() as u64;
+            for _ in 0..n_ch { f.extend_from_slice(&3u16.to_le_bytes()); }
+
+            while f.len() % 8 != 0 { f.push(0); }
+            let ifd_off = f.len() as u64;
+            f[ifd_off_pos..ifd_off_pos + 8].copy_from_slice(&ifd_off.to_le_bytes());
+
+            let mut entries: Vec<(u16, u16, u64, u64)> = vec![
+                (256, 4, 1, w as u64),
+                (257, 4, 1, h as u64),
+                (258, 3, n_ch as u64, bps_off),
+                (259, 3, 1, 1), // uncompressed
+                (262, 3, 1, 1), // MinIsBlack
+                (270, 2, xml_len, xml_off),
+                (277, 3, 1, n_ch as u64),
+                (284, 3, 1, 1), // chunky
+                (322, 4, 1, tw as u64),
+                (323, 4, 1, th as u64),
+                (324, 16, 1, tile_off),
+                (325, 16, 1, tile_bytes),
+                (339, 3, n_ch as u64, sf_off),
+            ];
+            entries.sort_by_key(|e| e.0);
+            f.extend_from_slice(&(entries.len() as u64).to_le_bytes());
+            for (tag, typ, cnt, val) in entries {
+                f.extend_from_slice(&tag.to_le_bytes());
+                f.extend_from_slice(&typ.to_le_bytes());
+                f.extend_from_slice(&cnt.to_le_bytes());
+                f.extend_from_slice(&val.to_le_bytes());
+            }
+            f.extend_from_slice(&0u64.to_le_bytes());
+            fs::write(&tiff_path, f).unwrap();
+        }
+
+        let qpproj = json!({
+            "version": "0.7.0",
+            "images": [{
+                "entryID": 1,
+                "imageName": "slide.ome.tif",
+                "serverBuilder": { "builderType": "uri", "uri": "slide.ome.tif" }
+            }]
+        });
+        fs::write(
+            proj_dir.join("project.qpproj"),
+            serde_json::to_vec_pretty(&qpproj).unwrap(),
+        )
+        .unwrap();
+
+        let (port, state, server_thread) =
+            start_headless_server(0, data_dir.clone(), None, Some(&proj_dir)).unwrap();
+        let origin = format!("http://127.0.0.1:{port}");
+        let hdr = [
+            ("Origin", origin.as_str()),
+            ("Sec-Fetch-Site", "same-origin"),
+            ("X-QuPath-Token", state.token.as_str()),
+        ];
+
+        // 1. Run Classic 153-feature Watershed Cell Detection
+        let detect_body = json!({
+            "channel": 0,
+            "requested_pixel_size_um": 0.5,
+            "background_radius_um": 8.0,
+            "background_by_reconstruction": true,
+            "sigma_um": 1.25,
+            "min_area_um2": 5.0,
+            "max_area_um2": 400.0,
+            "threshold": 1.0,
+            "watershed_post_process": true,
+            "cell_expansion_um": 2.0,
+            "include_nuclei": true,
+            "smooth_boundaries": true,
+            "make_measurements": true,
+            "measurement_schema": "classic"
+        })
+        .to_string();
+        let r_det = http_call(port, "POST", "/api/slide/0/detect-cells", &hdr, detect_body.as_bytes());
+        assert_eq!(r_det.status, 200, "detect-cells failed: {}", String::from_utf8_lossy(&r_det.body));
+        let dv: Value = serde_json::from_slice(&r_det.body).unwrap();
+        assert_eq!(dv["detected_count"].as_u64().unwrap(), 4);
+        assert_eq!(dv["object_counts"]["cells"].as_u64().unwrap(), 4);
+        assert_eq!(dv["dirty"].as_bool(), Some(true));
+
+        // 2. Verify all 153 Classic measurements are immediately queryable
+        let r_m = http_call(port, "GET", "/api/slide/0/measurements?kind=cells&offset=0&limit=10", &hdr, &[]);
+        assert_eq!(r_m.status, 200);
+        let mv: Value = serde_json::from_slice(&r_m.body).unwrap();
+        assert_eq!(mv["total"].as_u64().unwrap(), 4);
+        let cols = mv["columns"].as_array().unwrap();
+        // 7 fixed columns + 153 Classic features = 160 columns
+        assert_eq!(cols.len(), 160, "expected 7 fixed + 153 classic cols, got {}", cols.len());
+        assert!(cols.iter().any(|c| c.as_str() == Some("Nucleus: DAPI mean")));
+        assert!(cols.iter().any(|c| c.as_str() == Some("Cytoplasm: CD8 mean")));
+        assert!(cols.iter().any(|c| c.as_str() == Some("Nucleus/Cell area ratio")));
+
+        // 3. Re-run with Extended 213-feature schema & verify 213 features + Save round-trip
+        let ext_body = json!({
+            "channel": 0,
+            "requested_pixel_size_um": 0.5,
+            "background_radius_um": 8.0,
+            "sigma_um": 1.25,
+            "min_area_um2": 5.0,
+            "max_area_um2": 400.0,
+            "threshold": 1.0,
+            "cell_expansion_um": 2.0,
+            "measurement_schema": "extended"
+        })
+        .to_string();
+        let r_ext = http_call(port, "POST", "/api/slide/0/detect-cells", &hdr, ext_body.as_bytes());
+        assert_eq!(r_ext.status, 200);
+        let ev: Value = serde_json::from_slice(&r_ext.body).unwrap();
+        assert_eq!(ev["detected_count"].as_u64().unwrap(), 4);
+
+        let r_me = http_call(port, "GET", "/api/slide/0/measurements?kind=cells&offset=0&limit=10", &hdr, &[]);
+        let mev: Value = serde_json::from_slice(&r_me.body).unwrap();
+        assert_eq!(mev["total"].as_u64().unwrap(), 4);
+        assert!(mev["rows"][0]["values"]["DAPI: Nucleus: Mean"].as_f64().unwrap() > 2.0);
+        assert!(mev["rows"][0]["values"]["CD8: Membrane: Median"].as_f64().is_some());
+
+        // 4. Save to `.qpdata` and verify clean write
+        let r_save = http_call(port, "POST", "/api/slide/0/save", &hdr, b"{}");
+        assert_eq!(r_save.status, 200);
+        assert!(proj_dir.join("data").join("1").join("data.qpdata").is_file());
+
+        request_shutdown(&state);
+        let _ = server_thread.join();
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn detect_cells_overlay_repeated_partial_classify_save_reopen_and_full_cover() {
+        let base = std::env::temp_dir().join(format!(
+            "qp_cell_detect_overlay_{}_{}",
+            std::process::id(),
+            &random_token_hex()[..8]
+        ));
+        let proj_dir = base.join("proj");
+        let data_dir = base.join("appdata");
+        fs::create_dir_all(proj_dir.join("data").join("1")).unwrap();
+        fs::create_dir_all(proj_dir.join("classifiers").join("object_classifiers")).unwrap();
+        fs::create_dir_all(&data_dir).unwrap();
+
+        // Synthetic 256×256 10-ch F32 BigTIFF with 4 well-separated nuclei (one per quadrant):
+        // TL (64,64) CD8+, TR (192,64) CD8-, BL (64,192) CD8+, BR (192,192) CD8-
+        let tiff_path = proj_dir.join("slide.ome.tif");
+        {
+            let w = 256u32;
+            let h = 256u32;
+            let n_ch = 10usize;
+            let centers = [
+                (64.0f32, 64.0f32, 6.0f32, 12.0f32, 8.0f32),
+                (192.0, 64.0, 6.0, 11.0, 0.2),
+                (64.0, 192.0, 6.0, 13.0, 9.0),
+                (192.0, 192.0, 6.0, 10.0, 0.3),
+            ];
+            let mut raw_le = Vec::with_capacity((w * h) as usize * n_ch * 4);
+            for y in 0..h {
+                for x in 0..w {
+                    let mut ch_vals = [0.1f32; 10];
+                    ch_vals[0] = 0.2;
+                    for &(cx, cy, r, peak, cd8_sig) in &centers {
+                        let dx = x as f32 + 0.5 - cx;
+                        let dy = y as f32 + 0.5 - cy;
+                        let d2 = dx * dx + dy * dy;
+                        let r2 = r * r;
+                        if d2 <= r2 * 2.2 {
+                            ch_vals[0] += peak * (-d2 / (0.65 * r2)).exp();
+                        }
+                        let d = d2.sqrt();
+                        if d >= r * 0.7 && d <= r + 4.5 {
+                            ch_vals[2] += cd8_sig;
+                        }
+                    }
+                    for &v in &ch_vals {
+                        raw_le.extend_from_slice(&v.to_le_bytes());
+                    }
+                }
+            }
+            let ome_xml = format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?><OME xmlns=\"http://www.openmicroscopy.org/Schemas/OME/2016-06\"><Image ID=\"Image:0\" Name=\"slide\"><Pixels ID=\"Pixels:0\" DimensionOrder=\"XYCZT\" Type=\"float\" SizeX=\"{w}\" SizeY=\"{h}\" SizeZ=\"1\" SizeC=\"{n_ch}\" SizeT=\"1\" PhysicalSizeX=\"0.5\" PhysicalSizeY=\"0.5\"><Channel ID=\"Channel:0:0\" Name=\"DAPI\"/><Channel ID=\"Channel:0:1\" Name=\"CD3\"/><Channel ID=\"Channel:0:2\" Name=\"CD8\"/><Channel ID=\"Channel:0:3\" Name=\"Foxp3\"/><Channel ID=\"Channel:0:4\" Name=\"CD163\"/><Channel ID=\"Channel:0:5\" Name=\"PD1\"/><Channel ID=\"Channel:0:6\" Name=\"CD4\"/><Channel ID=\"Channel:0:7\" Name=\"TIM3\"/><Channel ID=\"Channel:0:8\" Name=\"CD39\"/><Channel ID=\"Channel:0:9\" Name=\"Autofluorescence\"/></Pixels></Image></OME>"
+            );
+            let mut f = Vec::new();
+            f.extend_from_slice(b"II");
+            f.extend_from_slice(&43u16.to_le_bytes());
+            f.extend_from_slice(&8u16.to_le_bytes());
+            f.extend_from_slice(&0u16.to_le_bytes());
+            let ifd_off_pos = f.len();
+            f.extend_from_slice(&0u64.to_le_bytes());
+            let tile_off = f.len() as u64;
+            let tile_bytes = raw_le.len() as u64;
+            f.extend_from_slice(&raw_le);
+            let xml_off = f.len() as u64;
+            let mut xml_bytes = ome_xml.into_bytes();
+            xml_bytes.push(0);
+            let xml_len = xml_bytes.len() as u64;
+            f.extend_from_slice(&xml_bytes);
+            let bps_off = f.len() as u64;
+            for _ in 0..n_ch { f.extend_from_slice(&32u16.to_le_bytes()); }
+            let sf_off = f.len() as u64;
+            for _ in 0..n_ch { f.extend_from_slice(&3u16.to_le_bytes()); }
+            while f.len() % 8 != 0 { f.push(0); }
+            let ifd_off = f.len() as u64;
+            f[ifd_off_pos..ifd_off_pos + 8].copy_from_slice(&ifd_off.to_le_bytes());
+            let mut entries: Vec<(u16, u16, u64, u64)> = vec![
+                (256, 4, 1, w as u64),
+                (257, 4, 1, h as u64),
+                (258, 3, n_ch as u64, bps_off),
+                (259, 3, 1, 1),
+                (262, 3, 1, 1),
+                (270, 2, xml_len, xml_off),
+                (277, 3, 1, n_ch as u64),
+                (284, 3, 1, 1),
+                (322, 4, 1, w as u64),
+                (323, 4, 1, h as u64),
+                (324, 16, 1, tile_off),
+                (325, 16, 1, tile_bytes),
+                (339, 3, n_ch as u64, sf_off),
+            ];
+            entries.sort_by_key(|e| e.0);
+            f.extend_from_slice(&(entries.len() as u64).to_le_bytes());
+            for (tag, typ, cnt, val) in entries {
+                f.extend_from_slice(&tag.to_le_bytes());
+                f.extend_from_slice(&typ.to_le_bytes());
+                f.extend_from_slice(&cnt.to_le_bytes());
+                f.extend_from_slice(&val.to_le_bytes());
+            }
+            f.extend_from_slice(&0u64.to_le_bytes());
+            fs::write(&tiff_path, f).unwrap();
+        }
+
+        // Classifier using `(Opal 520)` suffix to also exercise smart marker matching end-to-end
+        let cls_json = json!({
+            "object_classifier_type": "SimpleClassifier",
+            "function": {
+                "measurement": "Cytoplasm: CD8 (Opal 520) mean",
+                "threshold": 3.0,
+                "pathClassAbove": { "name": "CD8", "color": [0, 255, 0] }
+            },
+            "pathClasses": [{ "name": "CD8", "color": [0, 255, 0] }],
+            "filter": "CELLS"
+        });
+        fs::write(
+            proj_dir.join("classifiers").join("object_classifiers").join("CD8_Simple.json"),
+            serde_json::to_vec_pretty(&cls_json).unwrap(),
+        )
+        .unwrap();
+
+        let qpproj = json!({
+            "version": "0.7.0",
+            "images": [{
+                "entryID": 1,
+                "imageName": "slide.ome.tif",
+                "serverBuilder": { "builderType": "uri", "uri": "slide.ome.tif" }
+            }]
+        });
+        fs::write(
+            proj_dir.join("project.qpproj"),
+            serde_json::to_vec_pretty(&qpproj).unwrap(),
+        )
+        .unwrap();
+
+        let make_detect = |extra: Value| {
+            let mut m = json!({
+                "channel": 0,
+                "requested_pixel_size_um": 0.5,
+                "background_radius_um": 8.0,
+                "background_by_reconstruction": true,
+                "sigma_um": 1.25,
+                "min_area_um2": 5.0,
+                "max_area_um2": 400.0,
+                "threshold": 1.0,
+                "watershed_post_process": true,
+                "cell_expansion_um": 2.0,
+                "include_nuclei": true,
+                "smooth_boundaries": true,
+                "make_measurements": true,
+                "measurement_schema": "classic"
+            });
+            if let (Some(dst), Some(src)) = (m.as_object_mut(), extra.as_object()) {
+                for (k, v) in src {
+                    dst.insert(k.clone(), v.clone());
+                }
+            }
+            m.to_string()
+        };
+
+        // Session 1: Create initial saved flat `.qpdata`/`.qprust` store with 4 base cells
+        {
+            let (port, state, server_thread) =
+                start_headless_server(0, data_dir.clone(), None, Some(&proj_dir)).unwrap();
+            let origin = format!("http://127.0.0.1:{port}");
+            let hdr = [
+                ("Origin", origin.as_str()),
+                ("Sec-Fetch-Site", "same-origin"),
+                ("X-QuPath-Token", state.token.as_str()),
+            ];
+            let r = http_call(port, "POST", "/api/slide/0/detect-cells", &hdr, make_detect(json!({})).as_bytes());
+            assert_eq!(r.status, 200);
+            let r_s = http_call(port, "POST", "/api/slide/0/save", &hdr, b"{}");
+            assert_eq!(r_s.status, 200);
+            request_shutdown(&state);
+            let _ = server_thread.join();
+        }
+
+        // Session 2: Reopen saved Mmap store, exercise Overlay, Overlay->Overlay delta carry-forward,
+        // `object_class_overrides` folding, `replace_existing=false`, and `save_slide` from Overlay!
+        let saved_snapshot: Vec<(i64, i64, String, f64)>;
+        {
+            let (port, state, server_thread) =
+                start_headless_server(0, data_dir.clone(), None, Some(&proj_dir)).unwrap();
+            let origin = format!("http://127.0.0.1:{port}");
+            let hdr = [
+                ("Origin", origin.as_str()),
+                ("Sec-Fetch-Site", "same-origin"),
+                ("X-QuPath-Token", state.token.as_str()),
+            ];
+
+            // 1. Partial rect detection over left half [0,0,128,256] -> creates StoreBacking::Overlay
+            //    keeping 2 base cells (right half) + 2 new delta cells (left half)
+            let r1 = http_call(
+                port,
+                "POST",
+                "/api/slide/0/detect-cells",
+                &hdr,
+                make_detect(json!({ "region": [0.0, 0.0, 128.0, 256.0], "replace_existing": true })).as_bytes(),
+            );
+            assert_eq!(r1.status, 200, "partial 1 failed: {}", String::from_utf8_lossy(&r1.body));
+            let v1: Value = serde_json::from_slice(&r1.body).unwrap();
+            assert_eq!(v1["detected_count"].as_u64(), Some(2));
+            assert_eq!(v1["object_counts"]["cells"].as_u64(), Some(4));
+
+            // 2. Second partial rect detection over bottom-left [0,128,128,256] -> Overlay -> Overlay
+            //    carrying forward TL delta cell + 2 base right cells + 1 new BL delta cell
+            let r2 = http_call(
+                port,
+                "POST",
+                "/api/slide/0/detect-cells",
+                &hdr,
+                make_detect(json!({ "region": [0.0, 128.0, 128.0, 256.0], "replace_existing": true })).as_bytes(),
+            );
+            assert_eq!(r2.status, 200);
+            let v2: Value = serde_json::from_slice(&r2.body).unwrap();
+            assert_eq!(v2["detected_count"].as_u64(), Some(1));
+            assert_eq!(v2["object_counts"]["cells"].as_u64(), Some(4));
+
+            // 3. Classify on Overlay store (populates `live.object_class_overrides`; TL & BL become CD8)
+            let r_cls = http_call(
+                port,
+                "POST",
+                "/api/slide/0/classify",
+                &hdr,
+                json!({ "classifier_name": "CD8_Simple" }).to_string().as_bytes(),
+            );
+            assert_eq!(r_cls.status, 200, "classify failed: {}", String::from_utf8_lossy(&r_cls.body));
+
+            // 4. Third partial rect detection over top-right [128,0,256,128] -> folds `object_class_overrides`
+            //    for preserved TL & BL (must stay "CD8"!) while replacing TR
+            let r3 = http_call(
+                port,
+                "POST",
+                "/api/slide/0/detect-cells",
+                &hdr,
+                make_detect(json!({ "region": [128.0, 0.0, 256.0, 128.0], "replace_existing": true })).as_bytes(),
+            );
+            assert_eq!(r3.status, 200);
+            let v3: Value = serde_json::from_slice(&r3.body).unwrap();
+            assert_eq!(v3["object_counts"]["cells"].as_u64(), Some(4));
+
+            // 5. Partial rect detection with `replace_existing: false` over BR [128,128,256,256] -> adds 1 -> 5 cells
+            let r4 = http_call(
+                port,
+                "POST",
+                "/api/slide/0/detect-cells",
+                &hdr,
+                make_detect(json!({ "region": [128.0, 128.0, 256.0, 256.0], "replace_existing": false })).as_bytes(),
+            );
+            assert_eq!(r4.status, 200);
+            let v4: Value = serde_json::from_slice(&r4.body).unwrap();
+            assert_eq!(v4["detected_count"].as_u64(), Some(1));
+            assert_eq!(v4["object_counts"]["cells"].as_u64(), Some(5));
+
+            let r_m_before = http_call(port, "GET", "/api/slide/0/measurements?kind=cells&offset=0&limit=20", &hdr, &[]);
+            assert_eq!(r_m_before.status, 200);
+            let mv_before: Value = serde_json::from_slice(&r_m_before.body).unwrap();
+            assert_eq!(mv_before["total"].as_u64(), Some(5));
+            let mut snap: Vec<(i64, i64, String, f64)> = mv_before["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| {
+                    (
+                        row["centroid_x"].as_f64().unwrap().round() as i64,
+                        row["centroid_y"].as_f64().unwrap().round() as i64,
+                        row["class_name"].as_str().unwrap_or("").to_string(),
+                        row["values"]["Nucleus: DAPI mean"].as_f64().unwrap(),
+                    )
+                })
+                .collect();
+            snap.sort_by(|a, b| (a.0, a.1, &a.2).cmp(&(b.0, b.1, &b.2)));
+            let cd8_count = snap.iter().filter(|r| r.2 == "CD8").count();
+            assert_eq!(cd8_count, 2, "expected 2 preserved CD8 cells after folding overrides, got {:?}", snap);
+            saved_snapshot = snap;
+
+            // 6. Save Overlay store to `.qpdata` + `.qprust`
+            let r_save = http_call(port, "POST", "/api/slide/0/save", &hdr, b"{}");
+            assert_eq!(r_save.status, 200, "save from Overlay failed: {}", String::from_utf8_lossy(&r_save.body));
+
+            request_shutdown(&state);
+            let _ = server_thread.join();
+        }
+
+        // Session 3: Reopen from saved `.qpdata`/`.qprust`, verify exact parity, then test
+        // full-cover annotation (`kept_preserved_count == 0` offset-shift fallback)!
+        {
+            let (port, state, server_thread) =
+                start_headless_server(0, data_dir.clone(), None, Some(&proj_dir)).unwrap();
+            let origin = format!("http://127.0.0.1:{port}");
+            let hdr = [
+                ("Origin", origin.as_str()),
+                ("Sec-Fetch-Site", "same-origin"),
+                ("X-QuPath-Token", state.token.as_str()),
+            ];
+
+            let r_m_after = http_call(port, "GET", "/api/slide/0/measurements?kind=cells&offset=0&limit=20", &hdr, &[]);
+            assert_eq!(r_m_after.status, 200);
+            let mv_after: Value = serde_json::from_slice(&r_m_after.body).unwrap();
+            assert_eq!(mv_after["total"].as_u64(), Some(5));
+            let mut reopened: Vec<(i64, i64, String, f64)> = mv_after["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| {
+                    (
+                        row["centroid_x"].as_f64().unwrap().round() as i64,
+                        row["centroid_y"].as_f64().unwrap().round() as i64,
+                        row["class_name"].as_str().unwrap_or("").to_string(),
+                        row["values"]["Nucleus: DAPI mean"].as_f64().unwrap(),
+                    )
+                })
+                .collect();
+            reopened.sort_by(|a, b| (a.0, a.1, &a.2).cmp(&(b.0, b.1, &b.2)));
+            assert_eq!(reopened.len(), saved_snapshot.len());
+            for (a, b) in reopened.iter().zip(saved_snapshot.iter()) {
+                assert_eq!((a.0, a.1, &a.2), (b.0, b.1, &b.2), "centroid/class mismatch after Overlay save/reopen");
+                assert!((a.3 - b.3).abs() < 1e-3, "DAPI mean mismatch after Overlay save/reopen: {} vs {}", a.3, b.3);
+            }
+
+            // Add a full-slide annotation covering ALL 5 existing cells (`kept_preserved_count == 0`)
+            let ann_body = json!({
+                "action": "add",
+                "class_name": "Tissue",
+                "rings": [[[0.0, 0.0], [256.0, 0.0], [256.0, 256.0], [0.0, 256.0]]]
+            })
+            .to_string();
+            let r_ann = http_call(port, "POST", "/api/slide/0/annotations", &hdr, ann_body.as_bytes());
+            assert_eq!(r_ann.status, 200, "add annotation failed: {}", String::from_utf8_lossy(&r_ann.body));
+            let ann_v: Value = serde_json::from_slice(&r_ann.body).unwrap();
+            let ann_id = ann_v["annotation"]["id"]
+                .as_str()
+                .or_else(|| ann_v["annotations"][0]["id"].as_str())
+                .unwrap_or_else(|| panic!("unexpected add annotation response: {ann_v}"))
+                .to_string();
+
+            // Run annotation-scope detection replacing all existing cells -> exercises `kept_preserved_count == 0`
+            let r_fc = http_call(
+                port,
+                "POST",
+                "/api/slide/0/detect-cells",
+                &hdr,
+                make_detect(json!({ "annotation_ids": [ann_id], "replace_existing": true })).as_bytes(),
+            );
+            assert_eq!(r_fc.status, 200, "full-cover annotation detect failed: {}", String::from_utf8_lossy(&r_fc.body));
+            let fcv: Value = serde_json::from_slice(&r_fc.body).unwrap();
+            assert_eq!(fcv["detected_count"].as_u64(), Some(4));
+            assert_eq!(fcv["object_counts"]["cells"].as_u64(), Some(4));
+            assert_eq!(fcv["object_counts"]["annotations"].as_u64(), Some(1));
+
+            // Save & verify annotation geometry and measurements survived offset-shift fallback
+            let r_save2 = http_call(port, "POST", "/api/slide/0/save", &hdr, b"{}");
+            assert_eq!(r_save2.status, 200);
+            let r_anns = http_call(port, "GET", "/api/slide/0/annotations", &hdr, &[]);
+            let anns_v: Value = serde_json::from_slice(&r_anns.body).unwrap();
+            assert_eq!(anns_v["annotations"].as_array().unwrap().len(), 1);
+            assert_eq!(anns_v["annotations"][0]["rings"][0].as_array().unwrap().len(), 4);
+
+            request_shutdown(&state);
+            let _ = server_thread.join();
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn metadata_dimension_mismatch_warns_and_uses_file_size() {
+        let base = std::env::temp_dir().join(format!(
+            "qp_desktop_meta_mismatch_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let proj_dir = base.join("proj");
+        let data_dir = base.join("data");
+        fs::create_dir_all(&proj_dir).unwrap();
+        let tif_path = proj_dir.join("I18_2.ome.tif");
+        write_synthetic_10ch_f32_bigtiff(&tif_path);
+
+        let qpproj = json!({
+            "version": "0.7.0",
+            "images": [{
+                "entryID": 15,
+                "imageName": "I18_1.ome.tif",
+                "serverBuilder": {
+                    "builderType": "uri",
+                    "uri": "I18_2.ome.tif",
+                    "metadata": {
+                        "width": 960,
+                        "height": 900,
+                        "channels": [{ "name": "DAPI" }, { "name": "CD8" }]
+                    }
+                }
+            }]
+        });
+        fs::write(
+            proj_dir.join("project.qpproj"),
+            serde_json::to_vec_pretty(&qpproj).unwrap(),
+        )
+        .unwrap();
+
+        let (port, state, server_thread) =
+            start_headless_server(0, data_dir, None, Some(&proj_dir)).unwrap();
+        let origin = format!("http://127.0.0.1:{port}");
+        let hdr = [
+            ("Origin", origin.as_str()),
+            ("Sec-Fetch-Site", "same-origin"),
+            ("X-QuPath-Token", state.token.as_str()),
+        ];
+
+        let r_info = http_call(port, "GET", "/api/slide/0/info", &hdr, &[]);
+        assert_eq!(r_info.status, 200);
+        let v: Value = serde_json::from_slice(&r_info.body).unwrap();
+        // Viewer always uses the actual TIFF file's dimensions, never stale .qpproj dimensions.
+        assert_eq!(v["width"].as_u64(), Some(1088));
+        assert_eq!(v["height"].as_u64(), Some(1024));
+        let warn = v["metadata_warning"].as_str().expect("expected metadata_warning");
+        assert!(warn.contains("960×900"), "warning missing expected dims: {warn}");
+        assert!(warn.contains("1088×1024"), "warning missing actual dims: {warn}");
+        assert!(warn.contains("I18_2.ome.tif"), "warning missing filename: {warn}");
 
         request_shutdown(&state);
         let _ = server_thread.join();

@@ -2,7 +2,7 @@ import { useEffect } from 'react';
 import { AnalysisPane } from './components/AnalysisPane';
 import { MenuBar } from './components/MenuBar';
 import { Toolbar } from './components/Toolbar';
-import { BrightnessContrastWindow, ClassifierWindow, ConfirmDialog, MeasurementsWindow, TissueWindow } from './components/Windows';
+import { BrightnessContrastWindow, CellDetectionWindow, ClassifierWindow, ConfirmDialog, MeasurementsWindow, TissueWindow } from './components/Windows';
 import { installShortcuts } from './shortcuts';
 import { checkForUpdates, loadStatus, openProjectPath } from './state/actions';
 import { useStore } from './state/store';
@@ -110,6 +110,7 @@ export function App() {
       {hasSlide && windows.classify && <ClassifierWindow />}
       {hasSlide && windows.measurements && <MeasurementsWindow key={windows.measurements} kind={windows.measurements} />}
       {hasSlide && windows.tissue && <TissueWindow />}
+      {hasSlide && windows.cells && <CellDetectionWindow />}
       <ConfirmDialog />
       <Toasts />
     </div>

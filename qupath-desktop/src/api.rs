@@ -448,6 +448,7 @@ fn handle_slide_route(
         ("GET", "export-csv") => handle_slide_export_csv(&slide, query),
         ("POST", "classify") => handle_slide_classify(state, &slide, body),
         ("POST", "threshold-tissue") => handle_slide_threshold_tissue(state, &slide, body),
+        ("POST", "detect-cells") => handle_slide_detect_cells(state, &slide, body),
         ("POST", "save") => handle_slide_save(state, &slide),
         ("POST", "display") => handle_slide_display(state, &slide, body),
         _ => ApiResponse::err_json(
@@ -482,6 +483,20 @@ fn slide_info_json(slide: &OpenedSlide) -> Value {
     let live = slide.live.read();
     let (object_counts, class_counts) = slide.cached_counts(store_opt.as_ref(), &live);
 
+    let metadata_warning = match (slide.entry.expected_width, slide.entry.expected_height) {
+        (Some(ew), Some(eh)) if ew != meta.width || eh != meta.height => {
+            let fname = std::path::Path::new(&slide.entry.image_path)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(&slide.entry.image_path);
+            Some(format!(
+                "Image size mismatch: project expects {ew}×{eh}, but {fname} is {}×{} (using file size)",
+                meta.width, meta.height
+            ))
+        }
+        _ => None,
+    };
+
     json!({
         "index": slide.index,
         "id": slide.entry.id,
@@ -504,6 +519,7 @@ fn slide_info_json(slide: &OpenedSlide) -> Value {
         "class_counts": class_counts,
         "rtree_ready": rtree_ready,
         "dirty": live.dirty,
+        "metadata_warning": metadata_warning,
     })
 }
 
@@ -2148,7 +2164,7 @@ fn handle_slide_measurements(slide: &OpenedSlide, query: &str) -> ApiResponse {
         rows: Vec<MeasRowWire<'a>>,
     }
 
-    let meas_buf = store.meas();
+    let meas_buf = store.meas_seg();
     let empty_schema: &[String] = &[];
     let empty_slice: &[f32] = &[];
     let mut rows = Vec::with_capacity(page_indices.len());
@@ -2170,10 +2186,10 @@ fn handle_slide_measurements(slide: &OpenedSlide, query: &str) -> ApiResponse {
             if let Some(sc) = meta.measSchemas.get(sid) {
                 let off = o.meas_off as usize;
                 let len = (o.meas_len as usize).min(sc.len());
-                if off + len <= meas_buf.len() {
+                if let Some(sl) = meas_buf.get_range(off, len) {
                     (
                         sc.as_slice(),
-                        &meas_buf[off..off + len],
+                        sl,
                         schema_dedup.get(sid).and_then(|d| d.as_deref()),
                     )
                 } else {
@@ -2287,7 +2303,7 @@ fn handle_slide_export_csv(slide: &OpenedSlide, query: &str) -> ApiResponse {
 
         if let Some(ref store) = store_opt {
             let objs = store.objects();
-            let meas_buf = store.meas();
+            let meas_buf = store.meas_seg();
             // Pre-build schema -> output-column index table for fast CSV generation
             let schema_col_maps: Vec<Vec<Option<usize>>> = meta
                 .measSchemas
@@ -2339,13 +2355,13 @@ fn handle_slide_export_csv(slide: &OpenedSlide, query: &str) -> ApiResponse {
 
                 if o.meas_schema_idx >= 0 && (o.meas_schema_idx as usize) < schema_col_maps.len() {
                     let cmap = &schema_col_maps[o.meas_schema_idx as usize];
-                    let off = o.meas_off as usize;
-                    let len = o.meas_len as usize;
+                    let m_row = meas_buf
+                        .get_range(o.meas_off as usize, o.meas_len as usize)
+                        .unwrap_or(&[]);
                     for &src_col in cmap {
                         out.push(',');
                         if let Some(sc_idx) = src_col {
-                            if sc_idx < len && off + sc_idx < meas_buf.len() {
-                                let v = meas_buf[off + sc_idx];
+                            if let Some(&v) = m_row.get(sc_idx) {
                                 if v.is_finite() {
                                     out.push_str(&format!("{v}"));
                                 }
@@ -2520,6 +2536,112 @@ fn handle_slide_threshold_tissue(
                 body,
                 shutdown_after_reply: false,
             }
+        }
+        Err(e) => ApiResponse::err_json("400 Bad Request", e),
+    }
+}
+
+fn handle_slide_detect_cells(state: &AppState, slide: &OpenedSlide, body: &[u8]) -> ApiResponse {
+    use crate::cell_detect_runner::CellDetectRequest;
+    use qupath_rust_core::cell_detect::MeasurementSchemaMode;
+
+    let val: Value = if body.is_empty() {
+        json!({})
+    } else {
+        match serde_json::from_slice(body) {
+            Ok(v) => v,
+            Err(_) => return ApiResponse::err_json("400 Bad Request", "Invalid JSON body"),
+        }
+    };
+    let mut req = CellDetectRequest::default();
+    if let Some(c) = val.get("channel").and_then(|v| v.as_u64()) {
+        req.channel = c as usize;
+    }
+    if let Some(v) = val.get("requested_pixel_size_um").and_then(|v| v.as_f64()) {
+        if v.is_finite() { req.requested_pixel_size_um = v; }
+    }
+    if let Some(v) = val.get("background_radius_um").and_then(|v| v.as_f64()) {
+        if v.is_finite() { req.background_radius_um = v; }
+    }
+    if let Some(v) = val.get("background_by_reconstruction").and_then(|v| v.as_bool()) {
+        req.background_by_reconstruction = v;
+    }
+    if let Some(v) = val.get("median_radius_um").and_then(|v| v.as_f64()) {
+        if v.is_finite() { req.median_radius_um = v; }
+    }
+    if let Some(v) = val.get("sigma_um").and_then(|v| v.as_f64()) {
+        if v.is_finite() { req.sigma_um = v; }
+    }
+    if let Some(v) = val.get("min_area_um2").and_then(|v| v.as_f64()) {
+        if v.is_finite() { req.min_area_um2 = v; }
+    }
+    if let Some(v) = val.get("max_area_um2").and_then(|v| v.as_f64()) {
+        if v.is_finite() { req.max_area_um2 = v; }
+    }
+    if let Some(v) = val.get("threshold").and_then(|v| v.as_f64()) {
+        if v.is_finite() { req.threshold = v; }
+    }
+    if let Some(v) = val.get("watershed_post_process").and_then(|v| v.as_bool()) {
+        req.watershed_post_process = v;
+    }
+    if let Some(v) = val.get("cell_expansion_um").and_then(|v| v.as_f64()) {
+        if v.is_finite() { req.cell_expansion_um = v; }
+    }
+    if let Some(v) = val.get("include_nuclei").and_then(|v| v.as_bool()) {
+        req.include_nuclei = v;
+    }
+    if let Some(v) = val.get("smooth_boundaries").and_then(|v| v.as_bool()) {
+        req.smooth_boundaries = v;
+    }
+    if let Some(v) = val.get("make_measurements").and_then(|v| v.as_bool()) {
+        req.make_measurements = v;
+    }
+    if let Some(s) = val.get("measurement_schema").and_then(|v| v.as_str()) {
+        req.schema_mode = if s.eq_ignore_ascii_case("extended") || s == "213" {
+            MeasurementSchemaMode::Extended
+        } else {
+            MeasurementSchemaMode::Classic
+        };
+    }
+    if let Some(arr) = val.get("annotation_ids").and_then(|v| v.as_array()) {
+        let ids: Vec<String> = arr
+            .iter()
+            .filter_map(|v| v.as_str().map(ToString::to_string))
+            .collect();
+        if !ids.is_empty() {
+            req.annotation_ids = Some(ids);
+        }
+    }
+    if let Some(arr) = val.get("region").and_then(|v| v.as_array()) {
+        if arr.len() == 4 {
+            let nums: Vec<f64> = arr.iter().filter_map(|v| v.as_f64()).collect();
+            if nums.len() == 4 && nums.iter().all(|n| n.is_finite()) {
+                req.region = Some([nums[0], nums[1], nums[2], nums[3]]);
+            }
+        }
+    }
+    if let Some(v) = val.get("replace_existing").and_then(|v| v.as_bool()) {
+        req.replace_existing = v;
+    }
+
+    match state.slides.detect_cells(slide, &req) {
+        Ok(outcome) => {
+            let store_opt = slide.store.read().clone();
+            let live = slide.live.read();
+            let (object_counts, class_counts) = slide.cached_counts(store_opt.as_ref(), &live);
+            ApiResponse::ok_json(&json!({
+                "ok": true,
+                "detected_count": outcome.detected_count,
+                "elapsed_ms": outcome.elapsed_ms,
+                "t_fetch_ms": outcome.t_fetch_ms,
+                "t_detect_ms": outcome.t_detect_ms,
+                "t_store_ms": outcome.t_store_ms,
+                "tiles_processed": outcome.tiles_processed,
+                "downsample": outcome.downsample,
+                "object_counts": object_counts,
+                "class_counts": class_counts,
+                "dirty": live.dirty,
+            }))
         }
         Err(e) => ApiResponse::err_json("400 Bad Request", e),
     }

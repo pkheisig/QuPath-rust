@@ -21,6 +21,12 @@ pub struct ProjectEntry {
     pub qpdata_path: Option<String>,
     pub has_qpdata: bool,
     pub metadata: BTreeMap<String, String>,
+    #[serde(default)]
+    pub channel_names: Vec<String>,
+    #[serde(default)]
+    pub expected_width: Option<u32>,
+    #[serde(default)]
+    pub expected_height: Option<u32>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -721,7 +727,7 @@ fn enumerate_classifiers_parallel(project_dir: &Path) -> Vec<ClassifierEntry> {
 
 fn project_cache_file(data_dir: &Path, qpproj_path: &Path, file_len: u64, mtime_nanos: u128) -> (String, PathBuf) {
     let key = qupath_rust_core::cache::hash128_hex(&[
-        b"proj-v2|",
+        b"proj-v3|",
         qpproj_path.to_string_lossy().as_bytes(),
         &file_len.to_le_bytes(),
         &mtime_nanos.to_le_bytes(),
@@ -933,6 +939,27 @@ fn open_qpproj(qpproj_path: &Path, eager_scan: bool) -> Result<LoadedProject, St
             false
         };
 
+        let sb_meta = server_builder.get("metadata");
+        let channel_names: Vec<String> = sb_meta
+            .and_then(|m| m.get("channels"))
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|ch| ch.get("name").and_then(|n| n.as_str()).map(ToString::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let expected_width = sb_meta
+            .and_then(|m| m.get("width"))
+            .and_then(|v| v.as_u64())
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|&n| n > 0);
+        let expected_height = sb_meta
+            .and_then(|m| m.get("height"))
+            .and_then(|v| v.as_u64())
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|&n| n > 0);
+
         entries.push(ProjectEntry {
             index: idx,
             id: entry_id,
@@ -942,6 +969,9 @@ fn open_qpproj(qpproj_path: &Path, eager_scan: bool) -> Result<LoadedProject, St
             qpdata_path: Some(qpdata_candidate.to_string_lossy().into_owned()),
             has_qpdata,
             metadata,
+            channel_names,
+            expected_width,
+            expected_height,
         });
     }
 
@@ -987,6 +1017,9 @@ fn open_standalone_slide(image_path: &Path) -> Result<LoadedProject, String> {
         qpdata_path: Some(sibling_qpdata.to_string_lossy().into_owned()),
         has_qpdata,
         metadata: BTreeMap::new(),
+        channel_names: Vec::new(),
+        expected_width: None,
+        expected_height: None,
     };
 
     Ok(LoadedProject {

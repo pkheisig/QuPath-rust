@@ -5,6 +5,7 @@
 //! Exposed via C ABI for Java 25 Foreign Function & Memory API (Project Panama).
 
 pub mod cache;
+pub mod cell_detect;
 pub mod classify;
 pub mod compositor;
 pub mod detect;

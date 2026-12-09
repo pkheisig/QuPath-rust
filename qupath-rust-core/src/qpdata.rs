@@ -364,8 +364,69 @@ impl ShardedRTree {
     }
 }
 
+/// Zero-copy two-segment slice view (`base` + `delta`) so `StoreBacking::Overlay` can serve
+/// preserved base objects directly from mmap/base RAM with zero memcpy while newly detected or
+/// edited objects live in `delta` at offsets `>= base.len()`.
+#[derive(Clone, Copy, Debug)]
+pub struct SegmentedSlice<'a, T> {
+    pub base: &'a [T],
+    pub delta: &'a [T],
+}
+
+impl<'a, T> SegmentedSlice<'a, T> {
+    #[inline(always)]
+    pub const fn flat(slice: &'a [T]) -> Self {
+        Self { base: slice, delta: &[] }
+    }
+
+    #[inline(always)]
+    pub const fn total_len(&self) -> usize {
+        self.base.len() + self.delta.len()
+    }
+
+    #[inline(always)]
+    pub fn get_range(&self, off: usize, len: usize) -> Option<&'a [T]> {
+        let end = off.checked_add(len)?;
+        if end <= self.base.len() {
+            Some(&self.base[off..end])
+        } else if off >= self.base.len() {
+            let rel = off - self.base.len();
+            let rel_end = rel.checked_add(len)?;
+            if rel_end <= self.delta.len() {
+                Some(&self.delta[rel..rel_end])
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    }
+}
+
+enum StoreBacking {
+    Mmap(Mmap),
+    InMemory {
+        meta_json: Vec<u8>,
+        objects: Vec<CompactObject>,
+        verts: Vec<f32>,
+        wkb: Vec<u8>,
+        meas: Vec<f32>,
+    },
+    /// Zero-copy base + delta backing: `base` is always a flat `Mmap` or `InMemory` store (never
+    /// nested `Overlay`), so `verts_seg()`/`wkb_seg()`/`meas_seg()` resolve any object range in O(1)
+    /// without copying 200+ MB of unchanged base cells.
+    Overlay {
+        base: Arc<QpRustStore>,
+        meta_json: Vec<u8>,
+        objects: Vec<CompactObject>,
+        delta_verts: Vec<f32>,
+        delta_wkb: Vec<u8>,
+        delta_meas: Vec<f32>,
+    },
+}
+
 pub struct QpRustStore {
-    mmap: Mmap,
+    backing: StoreBacking,
     header: FileHeader,
     raw_path: PathBuf,
     canonical_path: PathBuf,
@@ -436,7 +497,7 @@ impl QpRustStore {
             .map_err(|e| format!("unaligned meas section: {e}"))?;
 
         Ok(Self {
-            mmap,
+            backing: StoreBacking::Mmap(mmap),
             header,
             raw_path: os_path,
             canonical_path,
@@ -445,6 +506,113 @@ impl QpRustStore {
             has_f32_max: OnceLock::new(),
             dominant_schema_idx: OnceLock::new(),
         })
+    }
+
+    /// Construct a zero-disk-I/O in-memory `QpRustStore` directly from owned columnar buffers
+    /// (used by fast interactive cell detection so live detections never pay `.qprust` disk writes
+    /// until the user explicitly clicks Save).
+    pub fn from_in_memory(
+        meta_json: Vec<u8>,
+        objects: Vec<CompactObject>,
+        verts: Vec<f32>,
+        wkb: Vec<u8>,
+        meas: Vec<f32>,
+    ) -> Self {
+        let header = FileHeader {
+            magic: MAGIC,
+            version: VERSION,
+            flags: 0,
+            src_size: 0,
+            src_mtime_ms: 0,
+            n_objects: objects.len() as u64,
+            n_verts_f32: verts.len() as u64,
+            n_wkb_bytes: wkb.len() as u64,
+            n_meas_f32: meas.len() as u64,
+            meta_json_off: 0,
+            meta_json_len: meta_json.len() as u64,
+            objects_off: 0,
+            verts_off: 0,
+            wkb_off: 0,
+            meas_off: 0,
+            reserved: [0; 2],
+        };
+        Self {
+            backing: StoreBacking::InMemory {
+                meta_json,
+                objects,
+                verts,
+                wkb,
+                meas,
+            },
+            header,
+            raw_path: PathBuf::new(),
+            canonical_path: PathBuf::new(),
+            rtree: OnceLock::new(),
+            global_bounds: OnceLock::new(),
+            has_f32_max: OnceLock::new(),
+            dominant_schema_idx: OnceLock::new(),
+        }
+    }
+
+    /// Return the underlying flat (`Mmap` or `InMemory`) base store suitable for constructing a
+    /// zero-copy `Overlay` store without ever nesting overlays.
+    pub fn flat_base_arc(store: &Arc<Self>) -> Arc<Self> {
+        match &store.backing {
+            StoreBacking::Overlay { base, .. } => Arc::clone(base),
+            StoreBacking::Mmap(_) | StoreBacking::InMemory { .. } => Arc::clone(store),
+        }
+    }
+
+    /// Construct a zero-copy base+delta `QpRustStore` where preserved objects reference `base`'s
+    /// buffers at offsets `< base.*_len()` and newly appended objects reference `delta_*` at
+    /// offsets `>= base.*_len()`. `base` MUST be a flat store (`flat_base_arc`).
+    pub fn from_overlay(
+        base: Arc<Self>,
+        meta_json: Vec<u8>,
+        objects: Vec<CompactObject>,
+        delta_verts: Vec<f32>,
+        delta_wkb: Vec<u8>,
+        delta_meas: Vec<f32>,
+    ) -> Self {
+        let flat_base = Self::flat_base_arc(&base);
+        let total_verts = flat_base.verts().len() + delta_verts.len();
+        let total_wkb = flat_base.wkb().len() + delta_wkb.len();
+        let total_meas = flat_base.meas().len() + delta_meas.len();
+        let header = FileHeader {
+            magic: MAGIC,
+            version: VERSION,
+            flags: 0,
+            src_size: 0,
+            src_mtime_ms: 0,
+            n_objects: objects.len() as u64,
+            n_verts_f32: total_verts as u64,
+            n_wkb_bytes: total_wkb as u64,
+            n_meas_f32: total_meas as u64,
+            meta_json_off: 0,
+            meta_json_len: meta_json.len() as u64,
+            objects_off: 0,
+            verts_off: 0,
+            wkb_off: 0,
+            meas_off: 0,
+            reserved: [0; 2],
+        };
+        Self {
+            backing: StoreBacking::Overlay {
+                base: flat_base,
+                meta_json,
+                objects,
+                delta_verts,
+                delta_wkb,
+                delta_meas,
+            },
+            header,
+            raw_path: PathBuf::new(),
+            canonical_path: PathBuf::new(),
+            rtree: OnceLock::new(),
+            global_bounds: OnceLock::new(),
+            has_f32_max: OnceLock::new(),
+            dominant_schema_idx: OnceLock::new(),
+        }
     }
 
     #[inline]
@@ -568,8 +736,8 @@ impl QpRustStore {
             class_colors,
             class_hidden,
             class_overrides,
-            verts: self.verts(),
-            wkb_all: self.wkb(),
+            verts: self.verts_seg(),
+            wkb_all: self.wkb_seg(),
         };
 
         let det_mask: u32 = (1u32 << KIND_DETECTION) | (1u32 << KIND_CELL) | (1u32 << KIND_TILE);
@@ -656,51 +824,119 @@ impl QpRustStore {
 
     #[inline]
     pub fn meta_json(&self) -> &[u8] {
-        let off = self.header.meta_json_off as usize;
-        let len = self.header.meta_json_len as usize;
-        &self.mmap[off..off + len]
+        match &self.backing {
+            StoreBacking::Mmap(mmap) => {
+                let off = self.header.meta_json_off as usize;
+                let len = self.header.meta_json_len as usize;
+                &mmap[off..off + len]
+            }
+            StoreBacking::InMemory { meta_json, .. }
+            | StoreBacking::Overlay { meta_json, .. } => meta_json.as_slice(),
+        }
     }
 
     #[inline]
     pub fn objects(&self) -> &[CompactObject] {
-        let off = self.header.objects_off as usize;
-        let len = (self.header.n_objects as usize) * std::mem::size_of::<CompactObject>();
-        bytemuck::try_cast_slice(&self.mmap[off..off + len]).unwrap_or(&[])
+        match &self.backing {
+            StoreBacking::Mmap(mmap) => {
+                let off = self.header.objects_off as usize;
+                let len = (self.header.n_objects as usize) * std::mem::size_of::<CompactObject>();
+                bytemuck::try_cast_slice(&mmap[off..off + len]).unwrap_or(&[])
+            }
+            StoreBacking::InMemory { objects, .. }
+            | StoreBacking::Overlay { objects, .. } => objects.as_slice(),
+        }
     }
 
     #[inline]
     pub fn verts(&self) -> &[f32] {
-        let off = self.header.verts_off as usize;
-        let len = (self.header.n_verts_f32 as usize) * 4;
-        bytemuck::try_cast_slice(&self.mmap[off..off + len]).unwrap_or(&[])
+        match &self.backing {
+            StoreBacking::Mmap(mmap) => {
+                let off = self.header.verts_off as usize;
+                let len = (self.header.n_verts_f32 as usize) * 4;
+                bytemuck::try_cast_slice(&mmap[off..off + len]).unwrap_or(&[])
+            }
+            StoreBacking::InMemory { verts, .. } => verts.as_slice(),
+            StoreBacking::Overlay { base, .. } => base.verts(),
+        }
     }
 
     #[inline]
     pub fn wkb(&self) -> &[u8] {
-        let off = self.header.wkb_off as usize;
-        let len = self.header.n_wkb_bytes as usize;
-        &self.mmap[off..off + len]
+        match &self.backing {
+            StoreBacking::Mmap(mmap) => {
+                let off = self.header.wkb_off as usize;
+                let len = self.header.n_wkb_bytes as usize;
+                &mmap[off..off + len]
+            }
+            StoreBacking::InMemory { wkb, .. } => wkb.as_slice(),
+            StoreBacking::Overlay { base, .. } => base.wkb(),
+        }
     }
 
     #[inline]
     pub fn meas(&self) -> &[f32] {
-        let off = self.header.meas_off as usize;
-        let len = (self.header.n_meas_f32 as usize) * 4;
-        bytemuck::try_cast_slice(&self.mmap[off..off + len]).unwrap_or(&[])
+        match &self.backing {
+            StoreBacking::Mmap(mmap) => {
+                let off = self.header.meas_off as usize;
+                let len = (self.header.n_meas_f32 as usize) * 4;
+                bytemuck::try_cast_slice(&mmap[off..off + len]).unwrap_or(&[])
+            }
+            StoreBacking::InMemory { meas, .. } => meas.as_slice(),
+            StoreBacking::Overlay { base, .. } => base.meas(),
+        }
+    }
+
+    #[inline]
+    pub fn verts_seg(&self) -> SegmentedSlice<'_, f32> {
+        match &self.backing {
+            StoreBacking::Overlay { base, delta_verts, .. } => SegmentedSlice {
+                base: base.verts(),
+                delta: delta_verts.as_slice(),
+            },
+            _ => SegmentedSlice::flat(self.verts()),
+        }
+    }
+
+    #[inline]
+    pub fn wkb_seg(&self) -> SegmentedSlice<'_, u8> {
+        match &self.backing {
+            StoreBacking::Overlay { base, delta_wkb, .. } => SegmentedSlice {
+                base: base.wkb(),
+                delta: delta_wkb.as_slice(),
+            },
+            _ => SegmentedSlice::flat(self.wkb()),
+        }
+    }
+
+    #[inline]
+    pub fn meas_seg(&self) -> SegmentedSlice<'_, f32> {
+        match &self.backing {
+            StoreBacking::Overlay { base, delta_meas, .. } => SegmentedSlice {
+                base: base.meas(),
+                delta: delta_meas.as_slice(),
+            },
+            _ => SegmentedSlice::flat(self.meas()),
+        }
     }
 
     /// Cached once per opened store: whether any measurement equals the OpenCV `f32::MAX` missing
     /// sentinel (`3.4028235e38`). Real QuPath slides never contain `f32::MAX` (missing values are
     /// `f32::NAN`), allowing `PreparedForest` to skip `missing_subst`/`missing_child` checks safely.
     pub fn has_f32_max(&self) -> bool {
-        *self.has_f32_max.get_or_init(|| {
-            let meas = self.meas();
-            if meas.len() >= (1 << 18) {
-                crate::init_rayon_once();
-                meas.par_chunks(1 << 18)
-                    .any(|c| c.iter().any(|&v| v == f32::MAX))
-            } else {
-                meas.iter().any(|&v| v == f32::MAX)
+        *self.has_f32_max.get_or_init(|| match &self.backing {
+            StoreBacking::Overlay { base, delta_meas, .. } => {
+                base.has_f32_max() || delta_meas.iter().any(|&v| v == f32::MAX)
+            }
+            _ => {
+                let meas = self.meas();
+                if meas.len() >= (1 << 18) {
+                    crate::init_rayon_once();
+                    meas.par_chunks(1 << 18)
+                        .any(|c| c.iter().any(|&v| v == f32::MAX))
+                } else {
+                    meas.iter().any(|&v| v == f32::MAX)
+                }
             }
         })
     }
@@ -909,6 +1145,135 @@ pub fn write_store_file_appended_rust(
     } else {
         Err(format!("write_store_file_appended failed with code {rc}"))
     }
+}
+
+/// Write a `.qprust` binary columnar file atomically while streaming segmented `(base, delta)`
+/// buffers plus appended `extra` geometry zero-copy (supports `StoreBacking::Overlay`).
+#[allow(clippy::too_many_arguments)]
+pub fn write_store_file_segmented_rust(
+    dst_path: &Path,
+    src_size: u64,
+    src_mtime_ms: u64,
+    meta_bytes: &[u8],
+    objects: &[CompactObject],
+    verts: SegmentedSlice<'_, f32>,
+    extra_verts: &[f32],
+    wkb: SegmentedSlice<'_, u8>,
+    extra_wkb: &[u8],
+    meas: SegmentedSlice<'_, f32>,
+) -> Result<(), String> {
+    let dst_str = dst_path
+        .to_str()
+        .ok_or_else(|| "non-UTF-8 .qprust path".to_string())?;
+    let obj_bytes = bytemuck::cast_slice::<CompactObject, u8>(objects);
+    let vb = bytemuck::cast_slice::<f32, u8>(verts.base);
+    let vd = bytemuck::cast_slice::<f32, u8>(verts.delta);
+    let ve = bytemuck::cast_slice::<f32, u8>(extra_verts);
+    let mb = bytemuck::cast_slice::<f32, u8>(meas.base);
+    let md = bytemuck::cast_slice::<f32, u8>(meas.delta);
+
+    let total_verts_f32 = verts.total_len() + extra_verts.len();
+    let total_vert_bytes = vb.len() + vd.len() + ve.len();
+    let total_wkb_bytes = wkb.total_len() + extra_wkb.len();
+    let total_meas_f32 = meas.total_len();
+
+    let hdr_size = align8(std::mem::size_of::<FileHeader>());
+    let meta_off = hdr_size;
+    let objects_off = align8(meta_off + meta_bytes.len());
+    let verts_off = align8(objects_off + obj_bytes.len());
+    let wkb_off = align8(verts_off + total_vert_bytes);
+    let meas_off = align8(wkb_off + total_wkb_bytes);
+
+    let header = FileHeader {
+        magic: MAGIC,
+        version: VERSION,
+        flags: 0,
+        src_size,
+        src_mtime_ms,
+        n_objects: objects.len() as u64,
+        n_verts_f32: total_verts_f32 as u64,
+        n_wkb_bytes: total_wkb_bytes as u64,
+        n_meas_f32: total_meas_f32 as u64,
+        meta_json_off: meta_off as u64,
+        meta_json_len: meta_bytes.len() as u64,
+        objects_off: objects_off as u64,
+        verts_off: verts_off as u64,
+        wkb_off: wkb_off as u64,
+        meas_off: meas_off as u64,
+        reserved: [0; 2],
+    };
+
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path_raw = format!("{dst_str}.tmp.{}.{seq}", std::process::id());
+    let tmp_path = crate::cache::normalize_os_path(Path::new(&tmp_path_raw));
+    let dst_path_norm = crate::cache::normalize_os_path(Path::new(dst_str));
+    if let Some(parent) = dst_path_norm.parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = fs::create_dir_all(parent);
+        }
+    }
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = std::io::BufWriter::with_capacity(4 * 1024 * 1024, File::create(&tmp_path)?);
+        let zeros = [0u8; 8];
+        let mut pos = 0usize;
+
+        let hdr_bytes = bytemuck::bytes_of(&header);
+        f.write_all(hdr_bytes)?;
+        pos += hdr_bytes.len();
+        if meta_off > pos {
+            f.write_all(&zeros[..meta_off - pos])?;
+            pos = meta_off;
+        }
+        f.write_all(meta_bytes)?;
+        pos += meta_bytes.len();
+        if objects_off > pos {
+            f.write_all(&zeros[..objects_off - pos])?;
+            pos = objects_off;
+        }
+        f.write_all(obj_bytes)?;
+        pos += obj_bytes.len();
+        if verts_off > pos {
+            f.write_all(&zeros[..verts_off - pos])?;
+            pos = verts_off;
+        }
+        for s in [vb, vd, ve] {
+            if !s.is_empty() {
+                f.write_all(s)?;
+                pos += s.len();
+            }
+        }
+        if wkb_off > pos {
+            f.write_all(&zeros[..wkb_off - pos])?;
+            pos = wkb_off;
+        }
+        for s in [wkb.base, wkb.delta, extra_wkb] {
+            if !s.is_empty() {
+                f.write_all(s)?;
+                pos += s.len();
+            }
+        }
+        if meas_off > pos {
+            f.write_all(&zeros[..meas_off - pos])?;
+        }
+        for s in [mb, md] {
+            if !s.is_empty() {
+                f.write_all(s)?;
+            }
+        }
+        f.flush()?;
+        Ok(())
+    })();
+
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("write_store_file_segmented_rust failed: {e}"));
+    }
+    if let Err(e) = fs::rename(&tmp_path, &dst_path_norm) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("rename staged .qprust failed: {e}"));
+    }
+    Ok(())
 }
 
 /// Patch only the 16-byte `(src_size, src_mtime_ms)` header fields of an existing `.qprust` file
@@ -1996,8 +2361,8 @@ struct RasterParams<'a> {
     class_colors: &'a [u32],
     class_hidden: &'a [u8],
     class_overrides: Option<&'a [i32]>,
-    verts: &'a [f32],
-    wkb_all: &'a [u8],
+    verts: SegmentedSlice<'a, f32>,
+    wkb_all: SegmentedSlice<'a, u8>,
 }
 
 /// Rasterize one `CompactObject` into a horizontal strip `[strip_y0, strip_y1)`.
@@ -2112,11 +2477,13 @@ fn rasterize_one_object_strip(
             ROI_POLYGON => {
                 let o0 = off as usize;
                 let l0 = len as usize;
-                if l0 >= 4 && o0 + l0 <= p.verts.len() {
-                    rasterize_polygon_verts_strip(
-                        buf, p.tw, p.th, strip_y0, strip_y1, p.origin_x, p.origin_y, p.inv_ds,
-                        &p.verts[o0..o0 + l0], argb, p.do_fill, p.do_stroke, p.fill_alpha, sc,
-                    );
+                if l0 >= 4 {
+                    if let Some(vs) = p.verts.get_range(o0, l0) {
+                        rasterize_polygon_verts_strip(
+                            buf, p.tw, p.th, strip_y0, strip_y1, p.origin_x, p.origin_y, p.inv_ds,
+                            vs, argb, p.do_fill, p.do_stroke, p.fill_alpha, sc,
+                        );
+                    }
                 }
                 true
             }
@@ -2152,13 +2519,17 @@ fn rasterize_one_object_strip(
             ROI_WKB_GEOMETRY => {
                 let o0 = off as usize;
                 let l0 = len as usize;
-                if l0 > 0 && o0 + l0 <= p.wkb_all.len() {
-                    rasterize_wkb_rings(&p.wkb_all[o0..o0 + l0], |ring| {
-                        rasterize_polygon_verts_strip(
-                            buf, p.tw, p.th, strip_y0, strip_y1, p.origin_x, p.origin_y, p.inv_ds,
-                            ring, argb, p.do_fill, p.do_stroke, p.fill_alpha, sc,
-                        );
-                    })
+                if l0 > 0 {
+                    if let Some(ws) = p.wkb_all.get_range(o0, l0) {
+                        rasterize_wkb_rings(ws, |ring| {
+                            rasterize_polygon_verts_strip(
+                                buf, p.tw, p.th, strip_y0, strip_y1, p.origin_x, p.origin_y, p.inv_ds,
+                                ring, argb, p.do_fill, p.do_stroke, p.fill_alpha, sc,
+                            );
+                        })
+                    } else {
+                        true
+                    }
                 } else {
                     true
                 }
@@ -2179,16 +2550,12 @@ fn rasterize_one_object_strip(
         }
         if p.show_nuclei && o.nuc_kind != ROI_NONE {
             let (n_min_x, n_min_y, n_max_x, n_max_y) =
-                if matches!(o.nuc_kind, ROI_RECTANGLE | ROI_ELLIPSE)
-                    && o.nuc_len >= 4
-                    && (o.nuc_off as usize).saturating_add(4) <= p.verts.len()
-                {
-                    let n0 = o.nuc_off as usize;
-                    let nx = p.verts[n0];
-                    let ny = p.verts[n0 + 1];
-                    let nw = p.verts[n0 + 2];
-                    let nh = p.verts[n0 + 3];
-                    (nx, ny, nx + nw, ny + nh)
+                if matches!(o.nuc_kind, ROI_RECTANGLE | ROI_ELLIPSE) && o.nuc_len >= 4 {
+                    if let Some(nv) = p.verts.get_range(o.nuc_off as usize, 4) {
+                        (nv[0], nv[1], nv[0] + nv[2], nv[1] + nv[3])
+                    } else {
+                        (o.min_x, o.min_y, o.max_x, o.max_y)
+                    }
                 } else {
                     (o.min_x, o.min_y, o.max_x, o.max_y)
                 };
@@ -2397,8 +2764,8 @@ pub unsafe extern "C" fn qupath_store_rasterize_tile(
         class_colors,
         class_hidden,
         class_overrides: None,
-        verts: s.verts(),
-        wkb_all: s.wkb(),
+        verts: s.verts_seg(),
+        wkb_all: s.wkb_seg(),
     };
 
     let det_mask: u32 = (1u32 << KIND_DETECTION) | (1u32 << KIND_CELL) | (1u32 << KIND_TILE);
@@ -2987,8 +3354,8 @@ mod tests {
             class_colors: &[],
             class_hidden: &[],
             class_overrides: None,
-            verts: store.verts(),
-            wkb_all: store.wkb(),
+            verts: store.verts_seg(),
+            wkb_all: store.wkb_seg(),
         };
         let mut scratch = RasterScratch::new();
         let mut seq_drawn = 0i32;
@@ -3194,6 +3561,95 @@ mod tests {
 
         qupath_store_close(h2);
         assert!(get_store(h2).is_none());
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn overlay_store_zero_copy_and_segmented_write_roundtrip() {
+        let base_verts = vec![0.0f32, 0.0, 10.0, 0.0, 10.0, 10.0, 0.0, 10.0];
+        let base_meas = vec![1.5f32, 2.5];
+        let base_obj = CompactObject {
+            parent_idx: -1,
+            class_idx: -1,
+            kind: KIND_CELL,
+            roi_kind: ROI_POLYGON,
+            roi_off: 0,
+            roi_len: 8,
+            meas_off: 0,
+            meas_len: 2,
+            meas_schema_idx: 0,
+            min_x: 0.0,
+            min_y: 0.0,
+            max_x: 10.0,
+            max_y: 10.0,
+            name_idx: -1,
+            metadata_idx: -1,
+            ..Zeroable::zeroed()
+        };
+        let base = Arc::new(QpRustStore::from_in_memory(
+            b"{\"schemas\":[[\"a\",\"b\"]]}".to_vec(),
+            vec![base_obj],
+            base_verts.clone(),
+            Vec::new(),
+            base_meas.clone(),
+        ));
+
+        let delta_verts = vec![20.0f32, 20.0, 30.0, 20.0, 30.0, 30.0];
+        let delta_meas = vec![9.5f32, 10.5];
+        let delta_obj = CompactObject {
+            parent_idx: -1,
+            class_idx: -1,
+            kind: KIND_CELL,
+            roi_kind: ROI_POLYGON,
+            roi_off: base_verts.len() as u32,
+            roi_len: 6,
+            meas_off: base_meas.len() as u32,
+            meas_len: 2,
+            meas_schema_idx: 0,
+            min_x: 20.0,
+            min_y: 20.0,
+            max_x: 30.0,
+            max_y: 30.0,
+            name_idx: -1,
+            metadata_idx: -1,
+            ..Zeroable::zeroed()
+        };
+        let overlay = Arc::new(QpRustStore::from_overlay(
+            Arc::clone(&base),
+            b"{\"schemas\":[[\"a\",\"b\"]]}".to_vec(),
+            vec![base_obj, delta_obj],
+            delta_verts.clone(),
+            Vec::new(),
+            delta_meas.clone(),
+        ));
+        assert!(Arc::ptr_eq(&QpRustStore::flat_base_arc(&overlay), &base));
+        assert_eq!(overlay.verts_seg().get_range(0, 8), Some(base_verts.as_slice()));
+        assert_eq!(overlay.verts_seg().get_range(8, 6), Some(delta_verts.as_slice()));
+        assert_eq!(overlay.meas_seg().get_range(0, 2), Some(base_meas.as_slice()));
+        assert_eq!(overlay.meas_seg().get_range(2, 2), Some(delta_meas.as_slice()));
+        // Range crossing the base/delta boundary must cleanly return None
+        assert_eq!(overlay.verts_seg().get_range(6, 4), None);
+
+        // Write segmented overlay to disk and reopen as flat Mmap store
+        let path = std::env::temp_dir().join(format!("qupath_overlay_rt_{}.qprust", std::process::id()));
+        write_store_file_segmented_rust(
+            &path,
+            77,
+            88,
+            overlay.meta_json(),
+            overlay.objects(),
+            overlay.verts_seg(),
+            &[],
+            overlay.wkb_seg(),
+            &[],
+            overlay.meas_seg(),
+        )
+        .unwrap();
+        let reopened = QpRustStore::open(&path, 77, 88).unwrap();
+        assert_eq!(reopened.objects().len(), 2);
+        assert_eq!(reopened.verts_seg().get_range(0, 8), Some(base_verts.as_slice()));
+        assert_eq!(reopened.verts_seg().get_range(8, 6), Some(delta_verts.as_slice()));
+        assert_eq!(reopened.meas_seg().get_range(2, 2), Some(delta_meas.as_slice()));
         let _ = fs::remove_file(&path);
     }
 }
