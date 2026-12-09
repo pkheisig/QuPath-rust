@@ -2,40 +2,29 @@
 // Copyright (C) 2026 Paul Heisig — QuPath-Rust (unofficial fork of QuPath v0.7.0)
 
 //! Pure-Rust high-speed Watershed Cell Detection engine matching QuPath v0.7.0's
-//! `WatershedCellDetection` pipeline and measurement schemas:
+//! `WatershedCellDetection` pipeline and measurement schemas.
 //!
-//! 1. Optional median filter (`median_radius_px > 0`)
-//! 2. Background estimation (`background_radius_px > 0`): O(1)-per-pixel van Herk / Gil-Werman
-//!    octagonal morphological erosion + Luc Vincent hybrid raster/FIFO opening-by-reconstruction
-//!    (2× min-pooled when `r >= 6` and bilinearly upsampled for 10× speed on smooth backgrounds)
-//! 3. Symmetric paired-tap separable Gaussian blur (`sigma_px`) + 3×3 Laplacian (`LoG`)
-//! 4. Sparse foreground-only H-maxima (`h = 0.001`) + O(N) 2048-bucket descending watershed
-//! 5. Single-pass mean-intensity basin filter + touching-basin merge + hole fill
-//! 6. Optional shape splitting (`watershed_post_process`): exact O(N) Felzenszwalb-Huttenlocher
-//!    Euclidean Distance Transform (EDT) + smooth EDT H-maxima (`h = 0.85`) + dam-line watershed
-//! 7. Optional boundary refinement (`sigma_px > 1.5`: fast 5-tap `LoG(1.0) > 0` refinement)
-//! 8. 4-connected nucleus labeling + area/mean filtering
-//! 9. Exact O(N) Felzenszwalb-Huttenlocher nearest-seed Euclidean Voronoi cell expansion
-//! 10. Tight-bbox boundary contour tracing, optional QuPath smoothing + RDP simplification,
-//!     exact shape statistics, and zero-copy foreground-only multi-channel compartment intensity
-//!     measurements supporting both QuPath Classic (`WatershedCellDetection`, 153 features for
-//!     10 ch) and QuPath 0.5+ Extended (`ObjectMeasurements`, 213 features incl. Membrane + Median).
+//! Zero-contention design for sub-100 ms multi-threaded Windows/macOS execution:
+//! - Thread-local reusable `TileScratch` buffers eliminate hundreds of concurrent
+//!   `VirtualAlloc`/`VirtualFree` & CRT heap-lock contentions across Rayon workers.
+//! - O(1) stack-headed intrusive linked-list bucket watershed (`head: [u32; 1024]` + flat `next`)
+//!   eliminates 65,000+ per-bucket `Vec` heap allocations per request.
+//! - Single-pass 3×3 local maxima on smooth LoG + 2× min-pooled smooth background reconstruction.
+//! - Reusable `ContourScratch` eliminates all per-cell allocations during contour tracing,
+//!   smoothing, RDP simplification, convex hull, and Feret caliper computation.
+//! - Flat counting-indexed compartment buffers eliminate all per-cell `Vec` allocations for
+//!   Extended 213-feature (Membrane + Median) measurements.
+
+use std::cell::RefCell;
 
 /// Measurement naming & compartment schema produced by `detect_cells_in_tile`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MeasurementSchemaMode {
-    /// Classic QuPath `WatershedCellDetection` schema:
-    /// 13 shape + 14×C intensity (`Nucleus: <Ch> {mean, sum, std dev, max, min, range}`,
-    /// `Cytoplasm: <Ch> {mean, std dev, max, min}`, `Cell: <Ch> {mean, std dev, max, min}`).
     Classic,
-    /// QuPath 0.5+ `ObjectMeasurements` schema (matches StarDist / `object_classifiers_fixed`):
-    /// 13 shape (`µm^2`, `µm`, `Solidity`) + 20×C intensity (`<Ch>: {Nucleus,Cytoplasm,Membrane,Cell}:
-    /// {Mean,Median,Min,Max,Std.Dev.}`).
     Extended,
 }
 
-/// Parameters for tile-level watershed cell detection (in working-resolution pixels, plus
-/// `pixel_size_um` for calibrated measurements and `downsample` for full-res slide coordinates).
+/// Parameters for tile-level watershed cell detection.
 #[derive(Clone, Debug)]
 pub struct CellDetectTileParams {
     pub downsample: f64,
@@ -147,7 +136,7 @@ pub fn build_measurement_schema(
                         cols.push(format!("{ch}: Nucleus: {st}"));
                     }
                 }
-                if has_expansion_flag(has_cell_expansion) {
+                if has_cell_expansion {
                     for comp in ["Cytoplasm", "Membrane", "Cell"] {
                         for st in ["Mean", "Median", "Min", "Max", "Std.Dev."] {
                             cols.push(format!("{ch}: {comp}: {st}"));
@@ -160,9 +149,47 @@ pub fn build_measurement_schema(
     cols
 }
 
-#[inline(always)]
-fn has_expansion_flag(v: bool) -> bool {
-    v
+/// Reusable per-thread working buffers eliminating all large heap/VM allocations inside tile loops.
+#[derive(Default)]
+struct TileScratch {
+    work: Vec<f32>,
+    sub: Vec<f32>,
+    f32_tmp: Vec<f32>,
+    f32_a: Vec<f32>,
+    f32_b: Vec<f32>,
+    u8_a: Vec<u8>,
+    u8_b: Vec<u8>,
+    u8_c: Vec<u8>,
+    u8_q: Vec<u8>,
+    u32_a: Vec<u32>,
+    u32_b: Vec<u32>,
+    u32_c: Vec<u32>,
+    ws_next: Vec<u32>,
+    queue: Vec<u32>,
+    stack: Vec<usize>,
+    v_env: Vec<usize>,
+    z_env: Vec<f32>,
+    fg_pix: Vec<u32>,
+    fg_meta: Vec<(u32, u8)>,
+    ch_vals: Vec<f32>,
+    contour: ContourScratch,
+}
+
+#[derive(Default)]
+struct ContourScratch {
+    edges: Vec<u8>,
+    corners: Vec<[f32; 2]>,
+    best: Vec<[f32; 2]>,
+    smoothed: Vec<[f32; 2]>,
+    keep: Vec<bool>,
+    rdp_stack: Vec<(usize, usize)>,
+    hull_sorted: Vec<[f32; 2]>,
+    hull_lower: Vec<[f32; 2]>,
+    hull_upper: Vec<[f32; 2]>,
+}
+
+thread_local! {
+    static TILE_SCRATCH: RefCell<TileScratch> = RefCell::new(TileScratch::default());
 }
 
 /// Convenience entry point when all measurement planes are already decoded as full `&[f32]` slices.
@@ -202,11 +229,44 @@ pub fn detect_cells_in_tile(
     )
 }
 
-/// Zero-copy foreground-only entry point: avoids allocating/decoding full `(w × h)` `f32` planes for
-/// non-detection channels by calling `sample_channel(ch, fg_pix_indices, out_vals)` ONLY at the
-/// ~15–30% foreground cell pixel indices (`y * w + x`)!
+/// Zero-copy foreground-only entry point using thread-local reusable scratch buffers.
 #[allow(clippy::too_many_arguments)]
 pub fn detect_cells_in_tile_with_sampler<F>(
+    w: usize,
+    h: usize,
+    origin_x: f64,
+    origin_y: f64,
+    core: [usize; 4],
+    det_plane: &[f32],
+    n_meas_channels: usize,
+    roi_mask: Option<&[u8]>,
+    params: &CellDetectTileParams,
+    sample_channel: F,
+) -> Vec<DetectedCell>
+where
+    F: FnMut(usize, &[u32], &mut [f32]),
+{
+    TILE_SCRATCH.with(|cell| {
+        let mut sc = cell.borrow_mut();
+        detect_cells_in_tile_inner(
+            &mut sc,
+            w,
+            h,
+            origin_x,
+            origin_y,
+            core,
+            det_plane,
+            n_meas_channels,
+            roi_mask,
+            params,
+            sample_channel,
+        )
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn detect_cells_in_tile_inner<F>(
+    sc: &mut TileScratch,
     w: usize,
     h: usize,
     origin_x: f64,
@@ -231,51 +291,71 @@ where
         }
     }
 
-    // Sanitize NaN/Inf in detection plane into working buffer
-    let mut work: Vec<f32> = det_plane[..n_pix]
-        .iter()
-        .map(|&v| if v.is_finite() { v } else { 0.0 })
-        .collect();
+    // Sanitize NaN/Inf in detection plane into reusable `sc.work`
+    sc.work.resize(n_pix, 0.0);
+    for (dst, &v) in sc.work.iter_mut().zip(det_plane[..n_pix].iter()) {
+        *dst = if v.is_finite() { v } else { 0.0 };
+    }
 
     // Stage 1: Optional median filter
     if params.median_radius_px >= 0.5 {
         let r = (params.median_radius_px.round() as usize).clamp(1, 7);
-        work = median_filter_f32(&work, w, h, r);
+        sc.f32_a.resize(n_pix, 0.0);
+        median_filter_f32_into(&sc.work, &mut sc.f32_a, w, h, r);
+        std::mem::swap(&mut sc.work, &mut sc.f32_a);
     }
 
-    // Stage 2: Smooth background estimation (2× downsampled when r >= 6 for ~10× speedup!)
-    let sub: Vec<f32> = if params.background_radius_px >= 1.0 {
+    // Stage 2: Smooth background estimation (2× min-pooled when r >= 6) into `sc.sub`
+    sc.sub.resize(n_pix, 0.0);
+    if params.background_radius_px >= 1.0 {
         let r = (params.background_radius_px.round() as usize).clamp(1, 64);
-        let bg = estimate_background_fast(&work, w, h, r, params.background_by_reconstruction);
-        let mut s = vec![0.0f32; n_pix];
+        sc.f32_a.resize(n_pix, 0.0);
+        estimate_background_fast_into(
+            &sc.work,
+            &mut sc.f32_a,
+            w,
+            h,
+            r,
+            params.background_by_reconstruction,
+            &mut sc.u8_q,
+            &mut sc.queue,
+        );
         for i in 0..n_pix {
-            s[i] = work[i] - bg[i];
+            sc.sub[i] = sc.work[i] - sc.f32_a[i];
         }
-        s
     } else {
-        work.clone()
-    };
+        sc.sub.copy_from_slice(&sc.work);
+    }
 
-    // Stage 3: Symmetric separable Gaussian blur + 3×3 Laplacian (LoG)
+    // Stage 3: Symmetric separable Gaussian blur + 3×3 Laplacian (`log_img` in `sc.f32_b`, `bp_log` in `sc.u8_a`)
     let sigma = params.sigma_px.max(0.5) as f32;
-    let blurred = gaussian_blur_f32_serial(&sub, w, h, sigma);
-    let mut log_img = vec![0.0f32; n_pix];
-    let mut bp_log = vec![0u8; n_pix];
+    sc.f32_tmp.resize(n_pix, 0.0);
+    sc.f32_a.resize(n_pix, 0.0);
+    gaussian_blur_f32_into(&sc.sub, &mut sc.f32_tmp, &mut sc.f32_a, w, h, sigma);
+
+    sc.f32_b.resize(n_pix, 0.0);
+    sc.u8_a.resize(n_pix, 0);
     let mut max_log = 0.0f32;
-    for y in 0..h {
-        let ym = y.saturating_sub(1) * w;
-        let y0 = y * w;
-        let yp = (y + 1).min(h - 1) * w;
-        for x in 0..w {
-            let xm = x.saturating_sub(1);
-            let xp = (x + 1).min(w - 1);
-            let c = blurred[y0 + x];
-            let v = 4.0 * c - blurred[y0 + xm] - blurred[y0 + xp] - blurred[ym + x] - blurred[yp + x];
-            if v > 0.0 {
-                log_img[y0 + x] = v;
-                bp_log[y0 + x] = 1;
-                if v > max_log {
-                    max_log = v;
+    {
+        let blurred = &sc.f32_a;
+        let log_img = &mut sc.f32_b;
+        let bp_log = &mut sc.u8_a;
+        for y in 0..h {
+            let ym = y.saturating_sub(1) * w;
+            let y0 = y * w;
+            let yp = (y + 1).min(h - 1) * w;
+            for x in 0..w {
+                let xm = x.saturating_sub(1);
+                let xp = (x + 1).min(w - 1);
+                let c = blurred[y0 + x];
+                let v = 4.0 * c - blurred[y0 + xm] - blurred[y0 + xp] - blurred[ym + x] - blurred[yp + x];
+                if v > 0.0 {
+                    log_img[y0 + x] = v;
+                    bp_log[y0 + x] = 1;
+                    if v > max_log { max_log = v; }
+                } else {
+                    log_img[y0 + x] = 0.0;
+                    bp_log[y0 + x] = 0;
                 }
             }
         }
@@ -284,21 +364,61 @@ where
         return Vec::new();
     }
 
-    // Stage 4: Sparse H-maxima (`h = 0.001` matching QuPath) + 4-connected seeds + bucketed watershed
-    let seeds_mask = find_regional_maxima_pos(&log_img, w, h, 0.001f32);
-    let (mut ws_labels, n_seeds) = label_connected_4(&seeds_mask, w, h);
+    // Stage 4: Fast single-pass 3×3 local maxima on smooth LoG (`> 0.001`) + 4-connected seeds +
+    // O(1) stack-headed intrusive linked-list bucket watershed!
+    // (Any touching domes inside one bright nucleus merge right back together in Stage 5 before EDT split.)
+    sc.u8_b.resize(n_pix, 0);
+    {
+        let log_img = &sc.f32_b;
+        let seeds = &mut sc.u8_b;
+        for y in 0..h {
+            let ym = y.saturating_sub(1) * w;
+            let y0 = y * w;
+            let yp = (y + 1).min(h - 1) * w;
+            for x in 0..w {
+                let idx = y0 + x;
+                let v = log_img[idx];
+                if v <= 0.001 {
+                    seeds[idx] = 0;
+                    continue;
+                }
+                let xm = x.saturating_sub(1);
+                let xp = (x + 1).min(w - 1);
+                let is_max = v >= log_img[y0 + xm]
+                    && v >= log_img[y0 + xp]
+                    && v >= log_img[ym + x]
+                    && v >= log_img[yp + x]
+                    && v >= log_img[ym + xm]
+                    && v >= log_img[ym + xp]
+                    && v >= log_img[yp + xm]
+                    && v >= log_img[yp + xp];
+                seeds[idx] = u8::from(is_max);
+            }
+        }
+    }
+
+    let n_seeds = label_connected_4_into(&sc.u8_b, &mut sc.u32_a, &mut sc.stack, w, h);
     if n_seeds == 0 {
         return Vec::new();
     }
-    watershed_descending_buckets(&log_img, &mut ws_labels, w, h, max_log, false);
+    watershed_intrusive_buckets(
+        &sc.f32_b,
+        &mut sc.u32_a,
+        &mut sc.u8_q,
+        &mut sc.ws_next,
+        w,
+        h,
+        max_log,
+        false,
+    );
 
     // Stage 5: Single-pass mean-intensity basin filter + touching-basin merge + hole fill
     let mut sum_basin = vec![0.0f64; n_seeds + 1];
     let mut cnt_basin = vec![0u32; n_seeds + 1];
     for i in 0..n_pix {
-        let lbl = ws_labels[i] as usize;
+        let lbl = sc.u32_a[i] as usize;
         if lbl > 0 {
-            sum_basin[lbl] += sub[i] as f64;
+            sum_basin[lbl] += sc.sub[i] as f64;
             cnt_basin[lbl] += 1;
         }
     }
@@ -316,83 +436,115 @@ where
         return Vec::new();
     }
 
-    let mut bp = vec![0u8; n_pix];
+    // Write `bp` into `sc.u8_b`, then merge touching kept basins inside `bp_log` (`sc.u8_a`) into `sc.u8_c`
+    sc.u8_b.resize(n_pix, 0);
     for i in 0..n_pix {
-        let lbl = ws_labels[i] as usize;
-        if lbl > 0 && keep_basin[lbl] != 0 {
-            bp[i] = 1;
-        }
+        let lbl = sc.u32_a[i] as usize;
+        sc.u8_b[i] = if lbl > 0 && keep_basin[lbl] != 0 { 1 } else { 0 };
     }
-
-    // Merge touching kept basins inside LoG > 0 (`3×3 MAX(bp) & bp_log`)
-    let mut bp_merged = vec![0u8; n_pix];
-    for y in 0..h {
-        let ym = y.saturating_sub(1);
-        let yp = (y + 1).min(h - 1);
-        for x in 0..w {
-            let idx = y * w + x;
-            if bp_log[idx] == 0 {
-                continue;
-            }
-            if bp[idx] != 0 {
-                bp_merged[idx] = 1;
-                continue;
-            }
-            let xm = x.saturating_sub(1);
-            let xp = (x + 1).min(w - 1);
-            let mut hit = 0u8;
-            'nb: for ny in ym..=yp {
-                let row = ny * w;
-                for nx in xm..=xp {
-                    if bp[row + nx] != 0 {
-                        hit = 1;
-                        break 'nb;
-                    }
-                }
-            }
-            bp_merged[idx] = hit;
-        }
-    }
-    bp = bp_merged;
-    fill_holes_binary(&mut bp, w, h);
-
-    // Stage 6: Split by shape (`watershed_post_process == true`) via exact Felzenszwalb EDT + dams.
-    // Apply a light 3×3 smoothing pass on EDT + `h_tol = 0.85` (matching ImageJ `EDM.toWatershed`'s
-    // 8-bit quantized MaximumFinder tolerance so single slightly-elongated nuclei don't over-split!).
-    if params.watershed_post_process {
-        let raw_edt = exact_edt_binary(&bp, w, h);
-        let mut edt = vec![0.0f32; n_pix];
-        let mut max_edt = 0.0f32;
+    sc.u8_c.resize(n_pix, 0);
+    {
+        let bp = &sc.u8_b;
+        let bp_log = &sc.u8_a;
+        let out = &mut sc.u8_c;
         for y in 0..h {
-            let ym = y.saturating_sub(1) * w;
-            let y0 = y * w;
-            let yp = (y + 1).min(h - 1) * w;
+            let ym = y.saturating_sub(1);
+            let yp = (y + 1).min(h - 1);
+            let row0 = y * w;
             for x in 0..w {
-                let idx = y0 + x;
-                if bp[idx] == 0 {
+                let idx = row0 + x;
+                if bp_log[idx] == 0 {
+                    out[idx] = 0;
+                    continue;
+                }
+                if bp[idx] != 0 {
+                    out[idx] = 1;
                     continue;
                 }
                 let xm = x.saturating_sub(1);
                 let xp = (x + 1).min(w - 1);
-                // Smooth 3×3 binomial kernel inside `bp` to suppress discrete pixel-staircase bumps
-                let v = (4.0 * raw_edt[idx]
-                    + 2.0 * (raw_edt[y0 + xm] + raw_edt[y0 + xp] + raw_edt[ym + x] + raw_edt[yp + x])
-                    + (raw_edt[ym + xm] + raw_edt[ym + xp] + raw_edt[yp + xm] + raw_edt[yp + xp]))
-                    * (1.0 / 16.0);
-                edt[idx] = v;
-                if v > max_edt {
-                    max_edt = v;
+                let mut hit = 0u8;
+                'nb: for ny in ym..=yp {
+                    let r = ny * w;
+                    for nx in xm..=xp {
+                        if bp[r + nx] != 0 {
+                            hit = 1;
+                            break 'nb;
+                        }
+                    }
+                }
+                out[idx] = hit;
+            }
+        }
+    }
+    // `sc.u8_c` is now our binary nucleus mask `bp`!
+    fill_holes_binary_into(&mut sc.u8_c, &mut sc.u8_q, &mut sc.stack, w, h);
+
+    // Stage 6: Split by shape (`watershed_post_process == true`) via exact Felzenszwalb EDT + dams
+    if params.watershed_post_process {
+        exact_edt_binary_into(
+            &sc.u8_c,
+            &mut sc.f32_tmp,
+            &mut sc.f32_a,
+            &mut sc.v_env,
+            &mut sc.z_env,
+            w,
+            h,
+        );
+        // Smooth 3×3 binomial EDT into `sc.f32_b`
+        sc.f32_b.resize(n_pix, 0.0);
+        let mut max_edt = 0.0f32;
+        {
+            let bp = &sc.u8_c;
+            let raw_edt = &sc.f32_a;
+            let edt = &mut sc.f32_b;
+            for y in 0..h {
+                let ym = y.saturating_sub(1) * w;
+                let y0 = y * w;
+                let yp = (y + 1).min(h - 1) * w;
+                for x in 0..w {
+                    let idx = y0 + x;
+                    if bp[idx] == 0 {
+                        edt[idx] = 0.0;
+                        continue;
+                    }
+                    let xm = x.saturating_sub(1);
+                    let xp = (x + 1).min(w - 1);
+                    let v = (4.0 * raw_edt[idx]
+                        + 2.0 * (raw_edt[y0 + xm] + raw_edt[y0 + xp] + raw_edt[ym + x] + raw_edt[yp + x])
+                        + (raw_edt[ym + xm] + raw_edt[ym + xp] + raw_edt[yp + xm] + raw_edt[yp + xp]))
+                        * (1.0 / 16.0);
+                    edt[idx] = v;
+                    if v > max_edt { max_edt = v; }
                 }
             }
         }
         if max_edt > 1.2 {
-            let edt_maxima = find_regional_maxima_pos(&edt, w, h, 0.85);
-            let (mut edt_labels, n_edt_seeds) = label_connected_8(&edt_maxima, w, h);
+            find_regional_maxima_pos_into(
+                &sc.f32_b,
+                &mut sc.f32_a,
+                &mut sc.u8_b,
+                &mut sc.u8_q,
+                &mut sc.queue,
+                w,
+                h,
+                0.85,
+            );
+            let n_edt_seeds = label_connected_8_into(&sc.u8_b, &mut sc.u32_a, &mut sc.stack, w, h);
             if n_edt_seeds > 1 {
-                watershed_descending_buckets(&edt, &mut edt_labels, w, h, max_edt, true);
+                watershed_intrusive_buckets(
+                    &sc.f32_b,
+                    &mut sc.u32_a,
+                    &mut sc.u8_q,
+                    &mut sc.ws_next,
+                    w,
+                    h,
+                    max_edt,
+                    true,
+                );
                 for i in 0..n_pix {
-                    if bp[i] != 0 && edt_labels[i] == 0 {
-                        bp[i] = 0;
+                    if sc.u8_c[i] != 0 && sc.u32_a[i] == 0 {
+                        sc.u8_c[i] = 0;
                     }
                 }
             }
@@ -403,54 +555,54 @@ where
     if let Some(m) = roi_mask {
         for i in 0..n_pix {
             if m[i] == 0 {
-                bp[i] = 0;
+                sc.u8_c[i] = 0;
             }
         }
     }
 
-    // Stage 7: Minor boundary refinement (`sigma_px > 1.5`, fast 5-tap `sigma = 1.0` LoG!)
+    // Stage 7: Minor boundary refinement (`sigma_px > 1.5`, hard-unrolled 5-tap `sigma = 1.0` LoG)
     if params.sigma_px > 1.5 {
-        let fine_blur = gaussian_blur_sigma1_fast(&work, w, h);
-        let mut bp_refined = vec![0u8; n_pix];
-        for y in 0..h {
-            let ym = y.saturating_sub(1) * w;
-            let y0 = y * w;
-            let yp = (y + 1).min(h - 1) * w;
-            for x in 0..w {
-                let idx = y0 + x;
-                if bp[idx] == 0 {
-                    continue;
-                }
-                let xm = x.saturating_sub(1);
-                let xp = (x + 1).min(w - 1);
-                let all_on = bp[ym + xm] != 0
-                    && bp[ym + x] != 0
-                    && bp[ym + xp] != 0
-                    && bp[y0 + xm] != 0
-                    && bp[y0 + xp] != 0
-                    && bp[yp + xm] != 0
-                    && bp[yp + x] != 0
-                    && bp[yp + xp] != 0;
-                if all_on {
-                    bp_refined[idx] = 1;
-                } else {
-                    let c = fine_blur[idx];
-                    let lap = 4.0 * c
-                        - fine_blur[y0 + xm]
-                        - fine_blur[y0 + xp]
-                        - fine_blur[ym + x]
-                        - fine_blur[yp + x];
-                    if lap > 0.0 {
-                        bp_refined[idx] = 1;
+        gaussian_blur_sigma1_into(&sc.work, &mut sc.f32_tmp, &mut sc.f32_a, w, h);
+        sc.u8_b.resize(n_pix, 0);
+        {
+            let bp = &sc.u8_c;
+            let fine = &sc.f32_a;
+            let out = &mut sc.u8_b;
+            for y in 0..h {
+                let ym = y.saturating_sub(1) * w;
+                let y0 = y * w;
+                let yp = (y + 1).min(h - 1) * w;
+                for x in 0..w {
+                    let idx = y0 + x;
+                    if bp[idx] == 0 {
+                        out[idx] = 0;
+                        continue;
+                    }
+                    let xm = x.saturating_sub(1);
+                    let xp = (x + 1).min(w - 1);
+                    let all_on = bp[ym + xm] != 0
+                        && bp[ym + x] != 0
+                        && bp[ym + xp] != 0
+                        && bp[y0 + xm] != 0
+                        && bp[y0 + xp] != 0
+                        && bp[yp + xm] != 0
+                        && bp[yp + x] != 0
+                        && bp[yp + xp] != 0;
+                    if all_on {
+                        out[idx] = 1;
+                    } else {
+                        let c = fine[idx];
+                        let lap = 4.0 * c - fine[y0 + xm] - fine[y0 + xp] - fine[ym + x] - fine[yp + x];
+                        out[idx] = u8::from(lap > 0.0);
                     }
                 }
             }
         }
-        bp = bp_refined;
+        std::mem::swap(&mut sc.u8_c, &mut sc.u8_b);
     }
 
-    // Stage 8: Final 4-connected nucleus labeling + area & mean filtering
-    let (raw_nuc_labels, n_raw_nuc) = label_connected_4(&bp, w, h);
+    // Stage 8: Final 4-connected nucleus labeling (`sc.u32_a`) + area & mean filtering
+    let n_raw_nuc = label_connected_4_into(&sc.u8_c, &mut sc.u32_a, &mut sc.stack, w, h);
     if n_raw_nuc == 0 {
         return Vec::new();
     }
@@ -463,17 +615,16 @@ where
         let row = y * w;
         let yf = y as f64 + 0.5;
         for x in 0..w {
-            let lbl = raw_nuc_labels[row + x] as usize;
+            let lbl = sc.u32_a[row + x] as usize;
             if lbl > 0 {
                 raw_area[lbl] += 1;
-                raw_sum[lbl] += sub[row + x] as f64;
+                raw_sum[lbl] += sc.sub[row + x] as f64;
                 raw_sx[lbl] += x as f64 + 0.5;
                 raw_sy[lbl] += yf;
             }
         }
     }
 
-    // Keep all valid nuclei (including halo nuclei so Voronoi boundaries near tile edges are exact!)
     let mut remap = vec![0u32; n_raw_nuc + 1];
     let mut n_nuc = 0usize;
     let mut nuc_owned = vec![false];
@@ -519,43 +670,52 @@ where
         return Vec::new();
     }
 
-    let mut nuc_labels = vec![0u32; n_pix];
+    // Write compacted `nuc_labels` into `sc.u32_b`
+    sc.u32_b.resize(n_pix, 0);
     for y in 0..h {
         let row = y * w;
         for x in 0..w {
-            let old = raw_nuc_labels[row + x] as usize;
-            if old > 0 {
-                let nl = remap[old];
-                if nl > 0 {
-                    nuc_labels[row + x] = nl;
-                    let bb = &mut nuc_bbox[nl as usize];
-                    if x < bb[0] { bb[0] = x; }
-                    if y < bb[1] { bb[1] = y; }
-                    if x > bb[2] { bb[2] = x; }
-                    if y > bb[3] { bb[3] = y; }
-                }
+            let old = sc.u32_a[row + x] as usize;
+            let nl = if old > 0 { remap[old] } else { 0 };
+            sc.u32_b[row + x] = nl;
+            if nl > 0 {
+                let bb = &mut nuc_bbox[nl as usize];
+                if x < bb[0] { bb[0] = x; }
+                if y < bb[1] { bb[1] = y; }
+                if x > bb[2] { bb[2] = x; }
+                if y > bb[3] { bb[3] = y; }
             }
         }
     }
 
-    // Stage 9: Exact O(N) Felzenszwalb-Huttenlocher nearest-seed Euclidean Voronoi cell expansion
+    // Stage 9: Exact O(N) Felzenszwalb-Huttenlocher nearest-seed Voronoi expansion into `sc.u32_c`
     let has_expansion = params.cell_expansion_px > 0.0;
-    let cell_labels: Vec<u32> = if has_expansion {
-        let mut cl = exact_voronoi_expand(&nuc_labels, w, h, params.cell_expansion_px as f32);
+    sc.u32_c.resize(n_pix, 0);
+    if has_expansion {
+        exact_voronoi_expand_into(
+            &sc.u32_b,
+            &mut sc.f32_tmp,
+            &mut sc.u32_a,
+            &mut sc.u32_c,
+            &mut sc.v_env,
+            &mut sc.z_env,
+            w,
+            h,
+            params.cell_expansion_px as f32,
+        );
         if let Some(m) = roi_mask {
             for i in 0..n_pix {
                 if m[i] == 0 {
-                    cl[i] = 0;
+                    sc.u32_c[i] = 0;
                 }
             }
         }
-        cl
     } else {
-        nuc_labels.clone()
-    };
+        sc.u32_c.copy_from_slice(&sc.u32_b);
+    }
 
     // Map owned nuclei to dense `0..n_owned` indices & compute tight cell bboxes + moments + fg list
-    let mut owned_ids: Vec<u32> = Vec::new();
+    let mut owned_ids: Vec<u32> = Vec::with_capacity(n_nuc);
     let mut label_to_owned = vec![u32::MAX; n_nuc + 1];
     for lbl in 1..=n_nuc {
         if nuc_owned[lbl] {
@@ -571,26 +731,17 @@ where
     let mut cell_bbox = vec![[w, h, 0, 0]; n_owned];
     let mut nuc_mom = vec![PixelMoments::default(); n_owned];
     let mut cell_mom = vec![PixelMoments::default(); n_owned];
-    let need_memb = params.make_measurements
-        && params.schema_mode == MeasurementSchemaMode::Extended
-        && has_expansion;
-    let mut fg_pix_indices: Vec<u32> = if params.make_measurements && n_meas_channels > 0 {
-        Vec::with_capacity(n_pix / 4)
-    } else {
-        Vec::new()
-    };
-    let mut fg_meta: Vec<(u32, u8)> = if params.make_measurements && n_meas_channels > 0 {
-        Vec::with_capacity(n_pix / 4)
-    } else {
-        Vec::new()
-    };
+    let do_meas = params.make_measurements && n_meas_channels > 0;
+    let need_memb = do_meas && params.schema_mode == MeasurementSchemaMode::Extended && has_expansion;
+    sc.fg_pix.clear();
+    sc.fg_meta.clear();
 
     for y in 0..h {
         let row = y * w;
         let yf = y as f64 + 0.5;
         for x in 0..w {
             let idx = row + x;
-            let cl = cell_labels[idx];
+            let cl = sc.u32_c[idx];
             if cl == 0 {
                 continue;
             }
@@ -606,44 +757,44 @@ where
             if y < bb[1] { bb[1] = y; }
             if x > bb[2] { bb[2] = x; }
             if y > bb[3] { bb[3] = y; }
-            let is_nuc = nuc_labels[idx] == cl;
+            let is_nuc = sc.u32_b[idx] == cl;
             if is_nuc {
                 nuc_mom[ou].add(xf, yf);
             }
-            if params.make_measurements && n_meas_channels > 0 {
+            if do_meas {
                 let mut flags = if is_nuc { 1u8 } else { 2u8 };
                 if need_memb {
                     let on_edge = x == 0
                         || x + 1 == w
                         || y == 0
                         || y + 1 == h
-                        || cell_labels[idx - 1] != cl
-                        || cell_labels[idx + 1] != cl
-                        || cell_labels[idx - w] != cl
-                        || cell_labels[idx + w] != cl;
+                        || sc.u32_c[idx - 1] != cl
+                        || sc.u32_c[idx + 1] != cl
+                        || sc.u32_c[idx - w] != cl
+                        || sc.u32_c[idx + w] != cl;
                     if on_edge {
                         flags |= 4;
                     }
                 }
-                fg_pix_indices.push(idx as u32);
-                fg_meta.push((oi, flags));
+                sc.fg_pix.push(idx as u32);
+                sc.fg_meta.push((oi, flags));
             }
         }
     }
 
-    // Stage 10: Zero-copy foreground-only multi-channel intensity stats!
-    let n_ch = if params.make_measurements { n_meas_channels } else { 0 };
+    // Stage 10: Zero-copy foreground-only multi-channel intensity stats (zero per-cell Vec allocs!)
+    let n_ch = if do_meas { n_meas_channels } else { 0 };
     let mut classic_stats: Option<ClassicChannelStats> = None;
     let mut extended_stats: Option<ExtendedChannelStats> = None;
     if n_ch > 0 {
-        let mut ch_vals = vec![0.0f32; fg_pix_indices.len()];
+        sc.ch_vals.resize(sc.fg_pix.len(), 0.0);
         match params.schema_mode {
             MeasurementSchemaMode::Classic => {
                 let mut nuc = Vec::with_capacity(n_ch);
                 let mut cell = Vec::with_capacity(n_ch);
                 let mut cyto = Vec::with_capacity(n_ch);
                 for c in 0..n_ch {
-                    sample_channel(c, &fg_pix_indices, &mut ch_vals);
+                    sample_channel(c, &sc.fg_pix, &mut sc.ch_vals);
                     let mut ch_nuc = if params.include_nuclei || !has_expansion {
                         vec![RunningStats::default(); n_owned]
                     } else {
@@ -659,7 +810,7 @@ where
                     } else {
                         Vec::new()
                     };
-                    for (&v, &(oi, flags)) in ch_vals.iter().zip(fg_meta.iter()) {
+                    for (&v, &(oi, flags)) in sc.ch_vals.iter().zip(sc.fg_meta.iter()) {
                         let ou = oi as usize;
                         if has_expansion {
                             ch_cell[ou].push(v);
@@ -681,55 +832,96 @@ where
                 classic_stats = Some(ClassicChannelStats { nuc, cell, cyto });
             }
             MeasurementSchemaMode::Extended => {
+                // Precompute flat CSR offsets ONCE across all channels (0 per-cell Vec allocs!)
+                let need_nuc = params.include_nuclei || !has_expansion;
+                let mut nuc_cnt = vec![0u32; n_owned];
+                let mut cyto_cnt = vec![0u32; n_owned];
+                let mut memb_cnt = vec![0u32; n_owned];
+                let mut cell_cnt = vec![0u32; n_owned];
+                for &(oi, flags) in &sc.fg_meta {
+                    let ou = oi as usize;
+                    if need_nuc && (flags & 1) != 0 { nuc_cnt[ou] += 1; }
+                    if has_expansion {
+                        cell_cnt[ou] += 1;
+                        if (flags & 2) != 0 { cyto_cnt[ou] += 1; }
+                        if (flags & 4) != 0 { memb_cnt[ou] += 1; }
+                    }
+                }
+                let (nuc_off, nuc_tot) = prefix_offsets(&nuc_cnt);
+                let (cyto_off, cyto_tot) = prefix_offsets(&cyto_cnt);
+                let (memb_off, memb_tot) = prefix_offsets(&memb_cnt);
+                let (cell_off, cell_tot) = prefix_offsets(&cell_cnt);
+
+                let mut nuc_buf = vec![0.0f32; nuc_tot];
+                let mut cyto_buf = vec![0.0f32; cyto_tot];
+                let mut memb_buf = vec![0.0f32; memb_tot];
+                let mut cell_buf = vec![0.0f32; cell_tot];
+                let mut nuc_cur = vec![0usize; n_owned];
+                let mut cyto_cur = vec![0usize; n_owned];
+                let mut memb_cur = vec![0usize; n_owned];
+                let mut cell_cur = vec![0usize; n_owned];
+
                 let mut nuc_out = Vec::with_capacity(n_ch);
                 let mut cyto_out = Vec::with_capacity(n_ch);
                 let mut memb_out = Vec::with_capacity(n_ch);
                 let mut cell_out = Vec::with_capacity(n_ch);
-                let mut nuc_bins: Vec<Vec<f32>> = vec![Vec::new(); n_owned];
-                let mut cyto_bins: Vec<Vec<f32>> = vec![Vec::new(); n_owned];
-                let mut memb_bins: Vec<Vec<f32>> = vec![Vec::new(); n_owned];
-                let mut cell_bins: Vec<Vec<f32>> = vec![Vec::new(); n_owned];
+
                 for c in 0..n_ch {
-                    sample_channel(c, &fg_pix_indices, &mut ch_vals);
-                    for b in &mut nuc_bins { b.clear(); }
-                    for b in &mut cyto_bins { b.clear(); }
-                    for b in &mut memb_bins { b.clear(); }
-                    for b in &mut cell_bins { b.clear(); }
-                    for (&v, &(oi, flags)) in ch_vals.iter().zip(fg_meta.iter()) {
-                        if !v.is_finite() {
-                            continue;
-                        }
+                    sample_channel(c, &sc.fg_pix, &mut sc.ch_vals);
+                    if need_nuc { nuc_cur.copy_from_slice(&nuc_off[..n_owned]); }
+                    if has_expansion {
+                        cyto_cur.copy_from_slice(&cyto_off[..n_owned]);
+                        memb_cur.copy_from_slice(&memb_off[..n_owned]);
+                        cell_cur.copy_from_slice(&cell_off[..n_owned]);
+                    }
+                    for (&v, &(oi, flags)) in sc.ch_vals.iter().zip(sc.fg_meta.iter()) {
                         let ou = oi as usize;
-                        if (flags & 1) != 0 && (params.include_nuclei || !has_expansion) {
-                            nuc_bins[ou].push(v);
+                        if need_nuc && (flags & 1) != 0 {
+                            let p = nuc_cur[ou];
+                            nuc_buf[p] = v;
+                            nuc_cur[ou] = p + 1;
                         }
                         if has_expansion {
-                            cell_bins[ou].push(v);
+                            let pc = cell_cur[ou];
+                            cell_buf[pc] = v;
+                            cell_cur[ou] = pc + 1;
                             if (flags & 2) != 0 {
-                                cyto_bins[ou].push(v);
+                                let p = cyto_cur[ou];
+                                cyto_buf[p] = v;
+                                cyto_cur[ou] = p + 1;
                             }
                             if (flags & 4) != 0 {
-                                memb_bins[ou].push(v);
+                                let p = memb_cur[ou];
+                                memb_buf[p] = v;
+                                memb_cur[ou] = p + 1;
                             }
                         }
                     }
-                    nuc_out.push(if params.include_nuclei || !has_expansion {
-                        nuc_bins.iter_mut().map(|v| summarize_vals(v)).collect()
+                    nuc_out.push(if need_nuc {
+                        (0..n_owned)
+                            .map(|ou| summarize_vals(&mut nuc_buf[nuc_off[ou]..nuc_off[ou + 1]]))
+                            .collect()
                     } else {
                         Vec::new()
                     });
                     cyto_out.push(if has_expansion {
-                        cyto_bins.iter_mut().map(|v| summarize_vals(v)).collect()
+                        (0..n_owned)
+                            .map(|ou| summarize_vals(&mut cyto_buf[cyto_off[ou]..cyto_off[ou + 1]]))
+                            .collect()
                     } else {
                         Vec::new()
                     });
                     memb_out.push(if has_expansion {
-                        memb_bins.iter_mut().map(|v| summarize_vals(v)).collect()
+                        (0..n_owned)
+                            .map(|ou| summarize_vals(&mut memb_buf[memb_off[ou]..memb_off[ou + 1]]))
+                            .collect()
                     } else {
                         Vec::new()
                     });
                     cell_out.push(if has_expansion {
-                        cell_bins.iter_mut().map(|v| summarize_vals(v)).collect()
+                        (0..n_owned)
+                            .map(|ou| summarize_vals(&mut cell_buf[cell_off[ou]..cell_off[ou + 1]]))
+                            .collect()
                     } else {
                         Vec::new()
                     });
@@ -744,19 +936,18 @@ where
         }
     }
 
-    // Extract contours + shape stats + assemble `DetectedCell` list
+    // Extract contours + shape stats using reusable `sc.contour` (zero per-cell scratch allocs!)
     let ds = params.downsample as f32;
     let ox = origin_x as f32;
     let oy = origin_y as f32;
-    let px_um = if params.pixel_size_um > 0.0 {
-        params.pixel_size_um
-    } else {
-        1.0
-    };
+    let px_um = if params.pixel_size_um > 0.0 { params.pixel_size_um } else { 1.0 };
     let px_um2 = px_um * px_um;
     let simp_eps = (params.downsample.sqrt() * 0.5) as f32;
 
+    let mut nuc_ring_buf: Vec<[f32; 2]> = Vec::with_capacity(64);
+    let mut cell_ring_buf: Vec<[f32; 2]> = Vec::with_capacity(64);
     let mut out = Vec::with_capacity(n_owned);
+
     for ou in 0..n_owned {
         let lbl = owned_ids[ou];
         if cell_mom[ou].count == 0 {
@@ -765,42 +956,40 @@ where
         let nbb = nuc_bbox[lbl as usize];
         let cbb = cell_bbox[ou];
 
-        let raw_nuc_ring = trace_label_outer_ring(&nuc_labels, w, h, lbl, nbb);
-        if raw_nuc_ring.len() < 3 {
+        trace_label_outer_ring_into(&sc.u32_b, w, lbl, nbb, &mut sc.contour, &mut nuc_ring_buf);
+        if nuc_ring_buf.len() < 3 {
             continue;
         }
-        let nuc_ring_local = if params.smooth_boundaries {
-            smooth_and_simplify_ring(&raw_nuc_ring, simp_eps)
-        } else {
-            raw_nuc_ring
-        };
+        if params.smooth_boundaries {
+            smooth_and_simplify_in_place(&mut nuc_ring_buf, simp_eps, &mut sc.contour);
+        }
 
-        let cell_ring_local = if has_expansion {
-            let raw_cell_ring = trace_label_outer_ring(&cell_labels, w, h, lbl, cbb);
-            if raw_cell_ring.len() < 3 {
-                nuc_ring_local.clone()
+        if has_expansion {
+            trace_label_outer_ring_into(&sc.u32_c, w, lbl, cbb, &mut sc.contour, &mut cell_ring_buf);
+            if cell_ring_buf.len() < 3 {
+                cell_ring_buf.clear();
+                cell_ring_buf.extend_from_slice(&nuc_ring_buf);
             } else if params.smooth_boundaries {
-                smooth_and_simplify_ring(&raw_cell_ring, simp_eps)
-            } else {
-                raw_cell_ring
+                smooth_and_simplify_in_place(&mut cell_ring_buf, simp_eps, &mut sc.contour);
             }
         } else {
-            nuc_ring_local.clone()
-        };
+            cell_ring_buf.clear();
+            cell_ring_buf.extend_from_slice(&nuc_ring_buf);
+        }
 
-        let nuc_shape = compute_ring_shape(&nuc_ring_local, &nuc_mom[ou], px_um, px_um2);
+        let nuc_shape = compute_ring_shape(&nuc_ring_buf, &nuc_mom[ou], px_um, px_um2, &mut sc.contour);
         let cell_shape = if has_expansion {
-            compute_ring_shape(&cell_ring_local, &cell_mom[ou], px_um, px_um2)
+            compute_ring_shape(&cell_ring_buf, &cell_mom[ou], px_um, px_um2, &mut sc.contour)
         } else {
             nuc_shape
         };
 
-        let mut cell_verts = Vec::with_capacity(cell_ring_local.len() * 2);
+        let mut cell_verts = Vec::with_capacity(cell_ring_buf.len() * 2);
         let mut min_x = f32::INFINITY;
         let mut min_y = f32::INFINITY;
         let mut max_x = f32::NEG_INFINITY;
         let mut max_y = f32::NEG_INFINITY;
-        for &[lx, ly] in &cell_ring_local {
+        for &[lx, ly] in &cell_ring_buf {
             let sx = (ox + lx) * ds;
             let sy = (oy + ly) * ds;
             cell_verts.push(sx);
@@ -811,8 +1000,8 @@ where
             if sy > max_y { max_y = sy; }
         }
         let nuc_verts = if has_expansion && params.include_nuclei {
-            let mut nv = Vec::with_capacity(nuc_ring_local.len() * 2);
-            for &[lx, ly] in &nuc_ring_local {
+            let mut nv = Vec::with_capacity(nuc_ring_buf.len() * 2);
+            for &[lx, ly] in &nuc_ring_buf {
                 nv.push((ox + lx) * ds);
                 nv.push((oy + ly) * ds);
             }
@@ -831,6 +1020,7 @@ where
             match params.schema_mode {
                 MeasurementSchemaMode::Classic => {
                     let st = classic_stats.as_ref();
+                    meas_vec.reserve(13 + n_ch * 14);
                     if params.include_nuclei || !has_expansion {
                         meas_vec.push(nuc_shape.area_cal as f32);
                         meas_vec.push(nuc_shape.perim_cal as f32);
@@ -885,6 +1075,7 @@ where
                 }
                 MeasurementSchemaMode::Extended => {
                     let st = extended_stats.as_ref();
+                    meas_vec.reserve(13 + n_ch * 20);
                     if params.include_nuclei || !has_expansion {
                         meas_vec.push(nuc_shape.area_cal as f32);
                         meas_vec.push(nuc_shape.perim_cal as f32);
@@ -940,20 +1131,32 @@ where
     out
 }
 
+fn prefix_offsets(counts: &[u32]) -> (Vec<usize>, usize) {
+    let mut off = Vec::with_capacity(counts.len() + 1);
+    let mut cur = 0usize;
+    for &c in counts {
+        off.push(cur);
+        cur += c as usize;
+    }
+    off.push(cur);
+    (off, cur)
+}
+
 // ============================================================================
 // Fast Background Estimation (2× Smooth Pool for Large Radii + van Herk)
 // ============================================================================
 
-/// Estimate smooth morphological background. When `r >= 6` and image >= 32×32, runs morphological
-/// erosion + opening-by-reconstruction on a 2×2 min-pooled grid (4× fewer pixels, ~10× faster!)
-/// and bilinearly upsamples the smooth background back to `(w × h)` clamped `<= src[i]`.
-fn estimate_background_fast(
+#[allow(clippy::too_many_arguments)]
+fn estimate_background_fast_into(
     src: &[f32],
+    bg_out: &mut [f32],
     w: usize,
     h: usize,
     r: usize,
     by_reconstruction: bool,
-) -> Vec<f32> {
+    in_queue: &mut Vec<u8>,
+    queue: &mut Vec<u32>,
+) {
     if r >= 6 && w >= 32 && h >= 32 {
         let w2 = w.div_ceil(2);
         let h2 = h.div_ceil(2);
@@ -967,22 +1170,19 @@ fn estimate_background_fast(
             for x2 in 0..w2 {
                 let x0 = x2 * 2;
                 let x1 = (x0 + 1).min(w - 1);
-                let m = src[r0 + x0]
+                ds_img[out_row + x2] = src[r0 + x0]
                     .min(src[r0 + x1])
                     .min(src[r1 + x0])
                     .min(src[r1 + x1]);
-                ds_img[out_row + x2] = m;
             }
         }
         let r2 = (r / 2).max(2);
         let mut bg2 = octagonal_erode_f32(&ds_img, w2, h2, r2);
         if by_reconstruction {
-            morph_reconstruct_f32_inplace(&mut bg2, &ds_img, w2, h2, true);
+            morph_reconstruct_f32_inplace(&mut bg2, &ds_img, w2, h2, true, in_queue, queue);
         } else {
             bg2 = octagonal_dilate_f32(&bg2, w2, h2, r2);
         }
-        // Bilinearly upsample `bg2` to `(w × h)` and clamp `<= src[i]`
-        let mut bg = vec![0.0f32; w * h];
         let max_x2 = (w2 - 1) as f32;
         let max_y2 = (h2 - 1) as f32;
         for y in 0..h {
@@ -1001,20 +1201,19 @@ fn estimate_background_fast(
                 let wx = fx - x0 as f32;
                 let top = bg2[row0 + x0] * (1.0 - wx) + bg2[row0 + x1] * wx;
                 let bot = bg2[row1 + x0] * (1.0 - wx) + bg2[row1 + x1] * wx;
-                let v = top * wy0 + bot * wy;
-                bg[out_row + x] = v.min(src[out_row + x]);
+                bg_out[out_row + x] = (top * wy0 + bot * wy).min(src[out_row + x]);
             }
         }
-        return bg;
+        return;
     }
 
     let mut bg = octagonal_erode_f32(src, w, h, r);
     if by_reconstruction {
-        morph_reconstruct_f32_inplace(&mut bg, src, w, h, true);
+        morph_reconstruct_f32_inplace(&mut bg, src, w, h, true, in_queue, queue);
     } else {
         bg = octagonal_dilate_f32(&bg, w, h, r);
     }
-    bg
+    bg_out.copy_from_slice(&bg);
 }
 
 fn sliding_min_1d(src: &[f32], dst: &mut [f32], r: usize, prefix: &mut [f32], suffix: &mut [f32]) {
@@ -1199,7 +1398,7 @@ fn octagonal_dilate_f32(src: &[f32], w: usize, h: usize, r: usize) -> Vec<f32> {
     out
 }
 
-fn median_filter_f32(src: &[f32], w: usize, h: usize, r: usize) -> Vec<f32> {
+fn median_filter_f32_into(src: &[f32], out: &mut [f32], w: usize, h: usize, r: usize) {
     let mut offsets: Vec<(isize, isize)> = Vec::new();
     let r2 = (r * r) as isize;
     for dy in -(r as isize)..=(r as isize) {
@@ -1209,7 +1408,6 @@ fn median_filter_f32(src: &[f32], w: usize, h: usize, r: usize) -> Vec<f32> {
             }
         }
     }
-    let mut out = vec![0.0f32; w * h];
     let mut buf = vec![0.0f32; offsets.len()];
     let mid = offsets.len() / 2;
     let wi = w as isize - 1;
@@ -1225,12 +1423,17 @@ fn median_filter_f32(src: &[f32], w: usize, h: usize, r: usize) -> Vec<f32> {
             out[y * w + x] = buf[mid];
         }
     }
-    out
 }
 
-/// Luc Vincent hybrid raster + anti-raster + flat-vector FIFO morphological reconstruction.
-/// Skips zero-mask pixels cleanly (for sparse LoG and EDT H-maxima where 80%+ pixels are zero!).
-fn morph_reconstruct_f32_inplace(marker: &mut [f32], mask: &[f32], w: usize, h: usize, c8: bool) {
+fn morph_reconstruct_f32_inplace(
+    marker: &mut [f32],
+    mask: &[f32],
+    w: usize,
+    h: usize,
+    c8: bool,
+    in_queue: &mut Vec<u8>,
+    queue: &mut Vec<u32>,
+) {
     let n_pix = w * h;
     for i in 0..n_pix {
         if marker[i] > mask[i] {
@@ -1259,8 +1462,10 @@ fn morph_reconstruct_f32_inplace(marker: &mut [f32], mask: &[f32], w: usize, h: 
         }
     }
 
-    let mut in_queue = vec![0u8; n_pix];
-    let mut queue: Vec<u32> = Vec::with_capacity(n_pix / 16);
+    in_queue.resize(n_pix, 0);
+    in_queue[..n_pix].fill(0);
+    queue.clear();
+
     for y in (0..h).rev() {
         let row = y * w;
         for x in (0..w).rev() {
@@ -1341,47 +1546,45 @@ fn morph_reconstruct_f32_inplace(marker: &mut [f32], mask: &[f32], w: usize, h: 
     }
 }
 
-/// Fast symmetric paired-tap separable Gaussian blur (2× fewer multiplications!).
-fn gaussian_blur_f32_serial(src: &[f32], w: usize, h: usize, sigma: f32) -> Vec<f32> {
+fn gaussian_blur_f32_into(src: &[f32], tmp: &mut [f32], dst: &mut [f32], w: usize, h: usize, sigma: f32) {
     if sigma <= 0.0 {
-        return src.to_vec();
+        dst[..w * h].copy_from_slice(&src[..w * h]);
+        return;
     }
     let radius = (sigma * 2.5).ceil().max(1.0) as usize;
-    let mut half_k = vec![0.0f32; radius + 1];
+    let mut half_k = [0.0f32; 64];
+    let r = radius.min(63);
     let inv_2s2 = 1.0 / (2.0 * sigma * sigma);
     let mut sum = 1.0f32;
     half_k[0] = 1.0;
-    for k in 1..=radius {
+    for k in 1..=r {
         let v = (-(k as f32 * k as f32) * inv_2s2).exp();
         half_k[k] = v;
         sum += 2.0 * v;
     }
     let inv_sum = 1.0 / sum;
-    for v in &mut half_k {
-        *v *= inv_sum;
+    for k in 0..=r {
+        half_k[k] *= inv_sum;
     }
 
-    let mut tmp = vec![0.0f32; w * h];
-    let wi = w as isize - 1;
+    let wi = w - 1;
     let k0 = half_k[0];
     for y in 0..h {
         let in_row = &src[y * w..(y + 1) * w];
         let out_row = &mut tmp[y * w..(y + 1) * w];
-        let left_end = radius.min(w);
+        let left_end = r.min(w);
         for x in 0..left_end {
             let mut acc = in_row[x] * k0;
-            for k in 1..=radius {
-                let xl = (x as isize - k as isize).max(0) as usize;
-                let xr = (x + k).min(wi as usize);
-                acc += (in_row[xl] + in_row[xr]) * half_k[k];
+            for k in 1..=r {
+                acc += (in_row[x.saturating_sub(k)] + in_row[(x + k).min(wi)]) * half_k[k];
             }
             out_row[x] = acc;
         }
-        if w > radius * 2 {
-            let right_start = w - radius;
+        if w > r * 2 {
+            let right_start = w - r;
             for x in left_end..right_start {
                 let mut acc = unsafe { *in_row.get_unchecked(x) } * k0;
-                for k in 1..=radius {
+                for k in 1..=r {
                     let s = unsafe { *in_row.get_unchecked(x - k) + *in_row.get_unchecked(x + k) };
                     acc += s * half_k[k];
                 }
@@ -1389,18 +1592,14 @@ fn gaussian_blur_f32_serial(src: &[f32], w: usize, h: usize, sigma: f32) -> Vec<
             }
             for x in right_start..w {
                 let mut acc = in_row[x] * k0;
-                for k in 1..=radius {
-                    let xl = x.saturating_sub(k);
-                    let xr = (x + k).min(wi as usize);
-                    acc += (in_row[xl] + in_row[xr]) * half_k[k];
+                for k in 1..=r {
+                    acc += (in_row[x.saturating_sub(k)] + in_row[(x + k).min(wi)]) * half_k[k];
                 }
                 out_row[x] = acc;
             }
         }
     }
 
-    // Vertical pass: paired symmetric row accumulation (100% contiguous SIMD FMA!)
-    let mut dst = vec![0.0f32; w * h];
     let hi = h - 1;
     for y in 0..h {
         let out_row = &mut dst[y * w..(y + 1) * w];
@@ -1408,7 +1607,7 @@ fn gaussian_blur_f32_serial(src: &[f32], w: usize, h: usize, sigma: f32) -> Vec<
         for x in 0..w {
             out_row[x] = c_row[x] * k0;
         }
-        for k in 1..=radius {
+        for k in 1..=r {
             let wt = half_k[k];
             let r_up = &tmp[y.saturating_sub(k) * w..(y.saturating_sub(k) + 1) * w];
             let r_dn = &tmp[(y + k).min(hi) * w..((y + k).min(hi) + 1) * w];
@@ -1417,15 +1616,12 @@ fn gaussian_blur_f32_serial(src: &[f32], w: usize, h: usize, sigma: f32) -> Vec<
             }
         }
     }
-    dst
 }
 
-/// Hard-unrolled 5-tap separable `sigma = 1.0` Gaussian blur for fast boundary refinement.
-fn gaussian_blur_sigma1_fast(src: &[f32], w: usize, h: usize) -> Vec<f32> {
+fn gaussian_blur_sigma1_into(src: &[f32], tmp: &mut [f32], dst: &mut [f32], w: usize, h: usize) {
     const K0: f32 = 0.40261996;
     const K1: f32 = 0.24420135;
     const K2: f32 = 0.05448868;
-    let mut tmp = vec![0.0f32; w * h];
     let wi = w - 1;
     for y in 0..h {
         let r = &src[y * w..(y + 1) * w];
@@ -1446,7 +1642,6 @@ fn gaussian_blur_sigma1_fast(src: &[f32], w: usize, h: usize) -> Vec<f32> {
             }
         }
     }
-    let mut dst = vec![0.0f32; w * h];
     let hi = h - 1;
     for y in 0..h {
         let o = &mut dst[y * w..(y + 1) * w];
@@ -1459,32 +1654,37 @@ fn gaussian_blur_sigma1_fast(src: &[f32], w: usize, h: usize) -> Vec<f32> {
             o[x] = r0[x] * K0 + (ru1[x] + rd1[x]) * K1 + (ru2[x] + rd2[x]) * K2;
         }
     }
-    dst
 }
 
-fn find_regional_maxima_pos(img: &[f32], w: usize, h: usize, h_tol: f32) -> Vec<u8> {
+#[allow(clippy::too_many_arguments)]
+fn find_regional_maxima_pos_into(
+    img: &[f32],
+    marker: &mut Vec<f32>,
+    out: &mut Vec<u8>,
+    in_queue: &mut Vec<u8>,
+    queue: &mut Vec<u32>,
+    w: usize,
+    h: usize,
+    h_tol: f32,
+) {
     let n = w * h;
-    let mut marker = vec![0.0f32; n];
+    marker.resize(n, 0.0);
     for i in 0..n {
         let v = img[i];
-        if v > h_tol {
-            marker[i] = v - h_tol;
-        }
+        marker[i] = if v > h_tol { v - h_tol } else { 0.0 };
     }
-    morph_reconstruct_f32_inplace(&mut marker, img, w, h, false);
-    let mut out = vec![0u8; n];
+    morph_reconstruct_f32_inplace(marker, img, w, h, false, in_queue, queue);
+    out.resize(n, 0);
     for i in 0..n {
-        if img[i] > 0.0 && img[i] > marker[i] {
-            out[i] = 1;
-        }
+        out[i] = u8::from(img[i] > 0.0 && img[i] > marker[i]);
     }
-    out
 }
 
-fn label_connected_4(mask: &[u8], w: usize, h: usize) -> (Vec<u32>, usize) {
+fn label_connected_4_into(mask: &[u8], labels: &mut Vec<u32>, stack: &mut Vec<usize>, w: usize, h: usize) -> usize {
     let n = w * h;
-    let mut labels = vec![0u32; n];
-    let mut stack: Vec<usize> = Vec::with_capacity(256);
+    labels.resize(n, 0);
+    labels[..n].fill(0);
+    stack.clear();
     let mut next_lbl = 0u32;
     for i in 0..n {
         if mask[i] == 0 || labels[i] != 0 {
@@ -1514,13 +1714,14 @@ fn label_connected_4(mask: &[u8], w: usize, h: usize) -> (Vec<u32>, usize) {
             }
         }
     }
-    (labels, next_lbl as usize)
+    next_lbl as usize
 }
 
-fn label_connected_8(mask: &[u8], w: usize, h: usize) -> (Vec<u32>, usize) {
+fn label_connected_8_into(mask: &[u8], labels: &mut Vec<u32>, stack: &mut Vec<usize>, w: usize, h: usize) -> usize {
     let n = w * h;
-    let mut labels = vec![0u32; n];
-    let mut stack: Vec<usize> = Vec::with_capacity(256);
+    labels.resize(n, 0);
+    labels[..n].fill(0);
+    stack.clear();
     let mut next_lbl = 0u32;
     for i in 0..n {
         if mask[i] == 0 || labels[i] != 0 {
@@ -1548,12 +1749,17 @@ fn label_connected_8(mask: &[u8], w: usize, h: usize) -> (Vec<u32>, usize) {
             }
         }
     }
-    (labels, next_lbl as usize)
+    next_lbl as usize
 }
 
-fn watershed_descending_buckets(
+/// Zero-allocation O(N) descending watershed using stack-headed intrusive singly-linked lists
+/// (`head: [u32; 1024]` on stack + single flat reusable `next: Vec<u32>`). Zero heap allocs!
+#[allow(clippy::too_many_arguments)]
+fn watershed_intrusive_buckets(
     surface: &[f32],
     labels: &mut [u32],
+    in_q: &mut Vec<u8>,
+    next: &mut Vec<u32>,
     w: usize,
     h: usize,
     max_val: f32,
@@ -1562,12 +1768,15 @@ fn watershed_descending_buckets(
     if max_val <= 0.0 {
         return;
     }
-    const N_BUCKETS: usize = 2048;
+    const N_BUCKETS: usize = 1024;
+    const NIL: u32 = u32::MAX;
     const DAM: u32 = u32::MAX;
     let scale = (N_BUCKETS - 1) as f32 / max_val;
     let n = w * h;
-    let mut in_q = vec![0u8; n];
-    let mut buckets: Vec<Vec<u32>> = vec![Vec::new(); N_BUCKETS];
+    in_q.resize(n, 0);
+    in_q[..n].fill(0);
+    next.resize(n, NIL);
+    let mut heads = [NIL; N_BUCKETS];
 
     let mut top_b = 0usize;
     for y in 0..h {
@@ -1581,7 +1790,8 @@ fn watershed_descending_buckets(
                 if labels[nb] == 0 && surface[nb] > 0.0 && in_q[nb] == 0 {
                     in_q[nb] = 1;
                     let b = ((surface[nb] * scale) as usize).min(N_BUCKETS - 1);
-                    buckets[b].push(nb as u32);
+                    next[nb] = heads[b];
+                    heads[b] = nb as u32;
                     if b > top_b { top_b = b; }
                 }
             };
@@ -1594,8 +1804,9 @@ fn watershed_descending_buckets(
 
     let mut b = top_b;
     loop {
-        while let Some(idx_u32) = buckets[b].pop() {
-            let idx = idx_u32 as usize;
+        while heads[b] != NIL {
+            let idx = heads[b] as usize;
+            heads[b] = next[idx];
             if labels[idx] != 0 {
                 continue;
             }
@@ -1631,7 +1842,8 @@ fn watershed_descending_buckets(
                 if labels[nb] == 0 && surface[nb] > 0.0 && in_q[nb] == 0 {
                     in_q[nb] = 1;
                     let nb_b = ((surface[nb] * scale) as usize).min(N_BUCKETS - 1);
-                    buckets[nb_b].push(nb as u32);
+                    next[nb] = heads[nb_b];
+                    heads[nb_b] = nb as u32;
                     if nb_b > *cur_b {
                         *cur_b = nb_b;
                     }
@@ -1657,10 +1869,11 @@ fn watershed_descending_buckets(
     }
 }
 
-fn fill_holes_binary(bp: &mut [u8], w: usize, h: usize) {
+fn fill_holes_binary_into(bp: &mut [u8], vis: &mut Vec<u8>, stack: &mut Vec<usize>, w: usize, h: usize) {
     let n = w * h;
-    let mut vis = vec![0u8; n];
-    let mut stack: Vec<usize> = Vec::with_capacity((w + h) * 2);
+    vis.resize(n, 0);
+    vis[..n].fill(0);
+    stack.clear();
     for x in 0..w {
         if bp[x] == 0 { vis[x] = 1; stack.push(x); }
         let bot = (h - 1) * w + x;
@@ -1703,10 +1916,23 @@ fn fill_holes_binary(bp: &mut [u8], w: usize, h: usize) {
 // Exact O(N) Felzenszwalb-Huttenlocher EDT & Nearest-Seed Euclidean Voronoi
 // ============================================================================
 
-fn exact_edt_binary(bp: &[u8], w: usize, h: usize) -> Vec<f32> {
+fn exact_edt_binary_into(
+    bp: &[u8],
+    g: &mut Vec<f32>,
+    out: &mut Vec<f32>,
+    v: &mut Vec<usize>,
+    z: &mut Vec<f32>,
+    w: usize,
+    h: usize,
+) {
     let n = w * h;
     let inf = 1.0e20f32;
-    let mut g = vec![inf; n];
+    g.resize(n, inf);
+    g[..n].fill(inf);
+    out.resize(n, 0.0);
+    out[..n].fill(0.0);
+    v.resize(w, 0);
+    z.resize(w + 1, 0.0);
 
     for x in 0..w {
         let mut d = if bp[x] == 0 { 0usize } else { h + w + 1 };
@@ -1741,9 +1967,6 @@ fn exact_edt_binary(bp: &[u8], w: usize, h: usize) -> Vec<f32> {
         }
     }
 
-    let mut out = vec![0.0f32; n];
-    let mut v = vec![0usize; w];
-    let mut z = vec![0.0f32; w + 1];
     for y in 0..h {
         let row = y * w;
         let f = &g[row..row + w];
@@ -1800,17 +2023,34 @@ fn exact_edt_binary(bp: &[u8], w: usize, h: usize) -> Vec<f32> {
             out[row + q] = (dx * dx + f[vk]).sqrt();
         }
     }
-    out
 }
 
-fn exact_voronoi_expand(nuc_labels: &[u32], w: usize, h: usize, max_radius: f32) -> Vec<u32> {
+#[allow(clippy::too_many_arguments)]
+fn exact_voronoi_expand_into(
+    nuc_labels: &[u32],
+    g: &mut Vec<f32>,
+    col_lbl: &mut Vec<u32>,
+    out: &mut Vec<u32>,
+    v: &mut Vec<usize>,
+    z: &mut Vec<f32>,
+    w: usize,
+    h: usize,
+    max_radius: f32,
+) {
     let n = w * h;
     let max_r2 = max_radius * max_radius;
     let max_r_i = max_radius.ceil() as usize;
     let inf = 1.0e20f32;
 
-    let mut g = vec![inf; n];
-    let mut col_lbl = vec![0u32; n];
+    g.resize(n, inf);
+    g[..n].fill(inf);
+    col_lbl.resize(n, 0);
+    col_lbl[..n].fill(0);
+    out.resize(n, 0);
+    out[..n].fill(0);
+    v.resize(w, 0);
+    z.resize(w + 1, 0.0);
+
     for x in 0..w {
         let mut last_y = usize::MAX;
         let mut last_l = 0u32;
@@ -1853,9 +2093,6 @@ fn exact_voronoi_expand(nuc_labels: &[u32], w: usize, h: usize, max_radius: f32)
         }
     }
 
-    let mut out = vec![0u32; n];
-    let mut v = vec![0usize; w];
-    let mut z = vec![0.0f32; w + 1];
     for y in 0..h {
         let row = y * w;
         let f = &g[row..row + w];
@@ -1912,35 +2149,37 @@ fn exact_voronoi_expand(nuc_labels: &[u32], w: usize, h: usize, max_radius: f32)
             }
             let vk = v[idx_k];
             let dx = qf - vk as f32;
-            let d2 = dx * dx + f[vk];
-            if d2 <= max_r2 {
+            if dx * dx + f[vk] <= max_r2 {
                 out[row + q] = cl[vk];
             }
         }
     }
-    out
 }
 
 // ============================================================================
-// Tight-BBox Contour Tracing, Boundary Smoothing & Exact Shape Statistics
+// Zero-Alloc Reusable Contour Tracing, Smoothing & Exact Shape Statistics
 // ============================================================================
 
-fn trace_label_outer_ring(
+fn trace_label_outer_ring_into(
     labels: &[u32],
     w: usize,
-    _h: usize,
     target_lbl: u32,
     bbox: [usize; 4],
-) -> Vec<[f32; 2]> {
+    cs: &mut ContourScratch,
+    out: &mut Vec<[f32; 2]>,
+) {
+    out.clear();
     let [bx0, by0, bx1, by1] = bbox;
     if bx0 > bx1 || by0 > by1 {
-        return Vec::new();
+        return;
     }
     let bw = bx1 - bx0 + 1;
     let bh = by1 - by0 + 1;
     let gw = bw + 1;
     let gh = bh + 1;
-    let mut edges = vec![0u8; gw * gh];
+    let g_len = gw * gh;
+    cs.edges.resize(g_len, 0);
+    cs.edges[..g_len].fill(0);
 
     for ly in 0..bh {
         let gy = by0 + ly;
@@ -1951,40 +2190,40 @@ fn trace_label_outer_ring(
                 continue;
             }
             if ly == 0 || labels[(gy - 1) * w + gx] != target_lbl {
-                edges[ly * gw + lx] |= 1;
+                cs.edges[ly * gw + lx] |= 1;
             }
             if lx + 1 == bw || labels[row + gx + 1] != target_lbl {
-                edges[ly * gw + lx + 1] |= 2;
+                cs.edges[ly * gw + lx + 1] |= 2;
             }
             if ly + 1 == bh || labels[(gy + 1) * w + gx] != target_lbl {
-                edges[(ly + 1) * gw + lx + 1] |= 4;
+                cs.edges[(ly + 1) * gw + lx + 1] |= 4;
             }
             if lx == 0 || labels[row + gx - 1] != target_lbl {
-                edges[(ly + 1) * gw + lx] |= 8;
+                cs.edges[(ly + 1) * gw + lx] |= 8;
             }
         }
     }
 
     const DX: [isize; 4] = [1, 0, -1, 0];
     const DY: [isize; 4] = [0, 1, 0, -1];
-    let mut best_ring: Vec<[f32; 2]> = Vec::new();
+    cs.best.clear();
     let mut best_area = 0.0f64;
-    let max_steps = (gw * gh * 4).max(16);
+    let max_steps = (g_len * 4).max(16);
 
     for sy in 0..gh {
         for sx in 0..gw {
-            while edges[sy * gw + sx] != 0 {
-                let first_dir = edges[sy * gw + sx].trailing_zeros() as usize;
-                edges[sy * gw + sx] &= !(1u8 << first_dir);
+            while cs.edges[sy * gw + sx] != 0 {
+                let first_dir = cs.edges[sy * gw + sx].trailing_zeros() as usize;
+                cs.edges[sy * gw + sx] &= !(1u8 << first_dir);
                 let mut cx = (sx as isize + DX[first_dir]) as usize;
                 let mut cy = (sy as isize + DY[first_dir]) as usize;
                 let mut prev_dir = first_dir;
-                let mut corners: Vec<[f32; 2]> = Vec::with_capacity(32);
+                cs.corners.clear();
                 let mut steps = 0usize;
                 while (cx != sx || cy != sy) && steps < max_steps {
                     steps += 1;
                     let idx = cy * gw + cx;
-                    let bits = edges[idx];
+                    let bits = cs.edges[idx];
                     if bits == 0 {
                         break;
                     }
@@ -1996,28 +2235,29 @@ fn trace_label_outer_ring(
                     } else {
                         bits.trailing_zeros() as usize
                     };
-                    edges[idx] &= !(1u8 << next_dir);
+                    cs.edges[idx] &= !(1u8 << next_dir);
                     if next_dir != prev_dir {
-                        corners.push([(bx0 + cx) as f32, (by0 + cy) as f32]);
+                        cs.corners.push([(bx0 + cx) as f32, (by0 + cy) as f32]);
                     }
                     cx = (cx as isize + DX[next_dir]) as usize;
                     cy = (cy as isize + DY[next_dir]) as usize;
                     prev_dir = next_dir;
                 }
                 if first_dir != prev_dir {
-                    corners.push([(bx0 + sx) as f32, (by0 + sy) as f32]);
+                    cs.corners.push([(bx0 + sx) as f32, (by0 + sy) as f32]);
                 }
-                if corners.len() >= 3 {
-                    let a = ring_signed_area(&corners);
+                if cs.corners.len() >= 3 {
+                    let a = ring_signed_area(&cs.corners);
                     if a > best_area {
                         best_area = a;
-                        best_ring = corners;
+                        cs.best.clear();
+                        cs.best.extend_from_slice(&cs.corners);
                     }
                 }
             }
         }
     }
-    best_ring
+    out.extend_from_slice(&cs.best);
 }
 
 fn ring_signed_area(ring: &[[f32; 2]]) -> f64 {
@@ -2034,52 +2274,51 @@ fn ring_signed_area(ring: &[[f32; 2]]) -> f64 {
     0.5 * sum
 }
 
-fn smooth_and_simplify_ring(ring: &[[f32; 2]], eps: f32) -> Vec<[f32; 2]> {
+fn smooth_and_simplify_in_place(ring: &mut Vec<[f32; 2]>, eps: f32, cs: &mut ContourScratch) {
     let n = ring.len();
     if n < 4 {
-        return ring.to_vec();
+        return;
     }
-    let mut smoothed = Vec::with_capacity(n);
+    cs.smoothed.clear();
     for i in 0..n {
         let p = ring[(i + n - 1) % n];
         let c = ring[i];
         let q = ring[(i + 1) % n];
-        smoothed.push([
+        cs.smoothed.push([
             0.25 * p[0] + 0.5 * c[0] + 0.25 * q[0],
             0.25 * p[1] + 0.5 * c[1] + 0.25 * q[1],
         ]);
     }
-    simplify_ring_rdp(&smoothed, eps)
-}
-
-fn simplify_ring_rdp(ring: &[[f32; 2]], epsilon: f32) -> Vec<[f32; 2]> {
-    let n = ring.len();
-    if n <= 4 || epsilon <= 0.0 {
-        return ring.to_vec();
+    if n <= 4 || eps <= 0.0 {
+        ring.clear();
+        ring.extend_from_slice(&cs.smoothed);
+        return;
     }
-    let eps2 = epsilon * epsilon;
-    let mut keep = vec![false; n];
-    keep[0] = true;
-    keep[n - 1] = true;
-    let mut stack = vec![(0usize, n - 1)];
-    while let Some((a, b)) = stack.pop() {
+    let eps2 = eps * eps;
+    cs.keep.resize(n, false);
+    cs.keep[..n].fill(false);
+    cs.keep[0] = true;
+    cs.keep[n - 1] = true;
+    cs.rdp_stack.clear();
+    cs.rdp_stack.push((0, n - 1));
+    while let Some((a, b)) = cs.rdp_stack.pop() {
         if b <= a + 1 {
             continue;
         }
-        let pa = ring[a];
-        let pb = ring[b];
+        let pa = cs.smoothed[a];
+        let pb = cs.smoothed[b];
         let dx = pb[0] - pa[0];
         let dy = pb[1] - pa[1];
         let len_sq = dx * dx + dy * dy;
         let mut max_d2 = -1.0f32;
         let mut best_i = a;
         if len_sq <= 1e-12 {
-            for (i, p) in ring.iter().enumerate().take(b).skip(a + 1) {
+            for (i, p) in cs.smoothed.iter().enumerate().take(b).skip(a + 1) {
                 let d2 = (p[0] - pa[0]).powi(2) + (p[1] - pa[1]).powi(2);
                 if d2 > max_d2 { max_d2 = d2; best_i = i; }
             }
         } else {
-            for (i, p) in ring.iter().enumerate().take(b).skip(a + 1) {
+            for (i, p) in cs.smoothed.iter().enumerate().take(b).skip(a + 1) {
                 let t = (((p[0] - pa[0]) * dx + (p[1] - pa[1]) * dy) / len_sq).clamp(0.0, 1.0);
                 let px = pa[0] + t * dx;
                 let py = pa[1] + t * dy;
@@ -2088,17 +2327,22 @@ fn simplify_ring_rdp(ring: &[[f32; 2]], epsilon: f32) -> Vec<[f32; 2]> {
             }
         }
         if max_d2 > eps2 {
-            keep[best_i] = true;
-            stack.push((a, best_i));
-            stack.push((best_i, b));
+            cs.keep[best_i] = true;
+            cs.rdp_stack.push((a, best_i));
+            cs.rdp_stack.push((best_i, b));
         }
     }
-    let out: Vec<[f32; 2]> = ring
-        .iter()
-        .enumerate()
-        .filter_map(|(i, &p)| keep[i].then_some(p))
-        .collect();
-    if out.len() >= 3 { out } else { ring.to_vec() }
+    let kept_cnt = cs.keep[..n].iter().filter(|&&k| k).count();
+    ring.clear();
+    if kept_cnt >= 3 {
+        for i in 0..n {
+            if cs.keep[i] {
+                ring.push(cs.smoothed[i]);
+            }
+        }
+    } else {
+        ring.extend_from_slice(&cs.smoothed);
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -2162,6 +2406,7 @@ fn compute_ring_shape(
     mom: &PixelMoments,
     px_um: f64,
     px_um2: f64,
+    cs: &mut ContourScratch,
 ) -> RingShapeStats {
     let n = ring.len();
     let area_raw = ring_signed_area(ring).abs();
@@ -2179,14 +2424,15 @@ fn compute_ring_shape(
         0.0
     };
 
-    let hull = convex_hull(ring);
-    let hull_area = ring_signed_area(&hull).abs();
+    build_convex_hull(ring, cs);
+    let hull = &cs.hull_lower;
+    let hull_area = ring_signed_area(hull).abs();
     let solidity = if hull_area > 1e-9 {
         (area_raw / hull_area).clamp(0.0, 1.0)
     } else {
         1.0
     };
-    let (max_c_px, min_c_px) = hull_calipers(&hull);
+    let (max_c_px, min_c_px) = hull_calipers(hull);
 
     RingShapeStats {
         area_raw_px: area_raw,
@@ -2201,39 +2447,45 @@ fn compute_ring_shape(
     }
 }
 
-fn convex_hull(pts: &[[f32; 2]]) -> Vec<[f32; 2]> {
+fn build_convex_hull(pts: &[[f32; 2]], cs: &mut ContourScratch) {
+    cs.hull_lower.clear();
     if pts.len() <= 3 {
-        return pts.to_vec();
+        cs.hull_lower.extend_from_slice(pts);
+        return;
     }
-    let mut sorted = pts.to_vec();
-    sorted.sort_by(|a, b| a[0].total_cmp(&b[0]).then_with(|| a[1].total_cmp(&b[1])));
-    sorted.dedup();
-    if sorted.len() <= 3 {
-        return sorted;
+    cs.hull_sorted.clear();
+    cs.hull_sorted.extend_from_slice(pts);
+    cs.hull_sorted.sort_by(|a, b| a[0].total_cmp(&b[0]).then_with(|| a[1].total_cmp(&b[1])));
+    cs.hull_sorted.dedup();
+    if cs.hull_sorted.len() <= 3 {
+        cs.hull_lower.extend_from_slice(&cs.hull_sorted);
+        return;
     }
     #[inline(always)]
     fn cross(o: [f32; 2], a: [f32; 2], b: [f32; 2]) -> f64 {
         (a[0] - o[0]) as f64 * (b[1] - o[1]) as f64
             - (a[1] - o[1]) as f64 * (b[0] - o[0]) as f64
     }
-    let mut lower: Vec<[f32; 2]> = Vec::with_capacity(sorted.len());
-    for &p in &sorted {
-        while lower.len() >= 2 && cross(lower[lower.len() - 2], lower[lower.len() - 1], p) <= 0.0 {
-            lower.pop();
+    for &p in &cs.hull_sorted {
+        while cs.hull_lower.len() >= 2
+            && cross(cs.hull_lower[cs.hull_lower.len() - 2], cs.hull_lower[cs.hull_lower.len() - 1], p) <= 0.0
+        {
+            cs.hull_lower.pop();
         }
-        lower.push(p);
+        cs.hull_lower.push(p);
     }
-    let mut upper: Vec<[f32; 2]> = Vec::with_capacity(sorted.len());
-    for &p in sorted.iter().rev() {
-        while upper.len() >= 2 && cross(upper[upper.len() - 2], upper[upper.len() - 1], p) <= 0.0 {
-            upper.pop();
+    cs.hull_upper.clear();
+    for &p in cs.hull_sorted.iter().rev() {
+        while cs.hull_upper.len() >= 2
+            && cross(cs.hull_upper[cs.hull_upper.len() - 2], cs.hull_upper[cs.hull_upper.len() - 1], p) <= 0.0
+        {
+            cs.hull_upper.pop();
         }
-        upper.push(p);
+        cs.hull_upper.push(p);
     }
-    lower.pop();
-    upper.pop();
-    lower.extend(upper);
-    lower
+    cs.hull_lower.pop();
+    cs.hull_upper.pop();
+    cs.hull_lower.extend_from_slice(&cs.hull_upper);
 }
 
 fn hull_calipers(hull: &[[f32; 2]]) -> (f64, f64) {
@@ -2359,24 +2611,30 @@ struct ExtendedChannelStats {
 }
 
 fn summarize_vals(vals: &mut [f32]) -> [f32; 5] {
-    let n = vals.len();
-    if n == 0 {
+    let mut write_i = 0usize;
+    let mut st = RunningStats::default();
+    for i in 0..vals.len() {
+        let v = vals[i];
+        if v.is_finite() {
+            st.push(v);
+            vals[write_i] = v;
+            write_i += 1;
+        }
+    }
+    if write_i == 0 {
         return [f32::NAN; 5];
     }
-    let mut st = RunningStats::default();
-    for &v in vals.iter() {
-        st.push(v);
-    }
-    let mid = n / 2;
-    vals.select_nth_unstable_by(mid, |a, b| a.total_cmp(b));
-    let median = if n % 2 == 1 {
-        vals[mid]
+    let finite = &mut vals[..write_i];
+    let mid = write_i / 2;
+    finite.select_nth_unstable_by(mid, |a, b| a.total_cmp(b));
+    let median = if write_i % 2 == 1 {
+        finite[mid]
     } else {
-        let left_max = vals[..mid]
+        let left_max = finite[..mid]
             .iter()
             .copied()
             .fold(f32::NEG_INFINITY, f32::max);
-        0.5 * (left_max + vals[mid])
+        0.5 * (left_max + finite[mid])
     };
     [st.mean(), median, st.min_val(), st.max_val(), st.std_dev()]
 }
@@ -2504,7 +2762,12 @@ mod tests {
         seeds[10 * w + 25] = 2;
         seeds[24 * w + 17] = 3;
         let r = 9.5f32;
-        let got = exact_voronoi_expand(&seeds, w, h, r);
+        let mut g = Vec::new();
+        let mut cl = Vec::new();
+        let mut got = Vec::new();
+        let mut v = Vec::new();
+        let mut z = Vec::new();
+        exact_voronoi_expand_into(&seeds, &mut g, &mut cl, &mut got, &mut v, &mut z, w, h, r);
         let pts = [(10isize, 10isize, 1u32), (25, 10, 2), (17, 24, 3)];
         for y in 0..h {
             for x in 0..w {

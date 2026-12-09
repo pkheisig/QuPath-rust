@@ -56,15 +56,38 @@ fn write_empty(path: &Path) {
     f.flush().unwrap();
 }
 
-fn record_git_commit(manifest_dir: &Path) {
-    let commit = Command::new("git")
-        .args(["rev-parse", "--short=10", "HEAD"])
+fn git_output(manifest_dir: &Path, args: &[&str]) -> Option<String> {
+    Command::new("git")
+        .args(args)
         .current_dir(manifest_dir)
         .output()
         .ok()
         .filter(|o| o.status.success())
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .filter(|s| !s.is_empty())
+}
+
+fn emit_git_rerun_path(manifest_dir: &Path, git_rel: &str) {
+    if let Some(p) = git_output(manifest_dir, &["rev-parse", "--git-path", git_rel]) {
+        let path = PathBuf::from(&p);
+        let resolved = if path.is_absolute() {
+            path
+        } else {
+            manifest_dir.join(path)
+        };
+        if resolved.exists() {
+            println!("cargo:rerun-if-changed={}", resolved.display());
+        }
+    }
+}
+
+fn record_git_commit(manifest_dir: &Path) {
+    emit_git_rerun_path(manifest_dir, "HEAD");
+    if let Some(symref) = git_output(manifest_dir, &["symbolic-ref", "-q", "HEAD"]) {
+        emit_git_rerun_path(manifest_dir, &symref);
+    }
+    emit_git_rerun_path(manifest_dir, "packed-refs");
+    let commit = git_output(manifest_dir, &["rev-parse", "--short=10", "HEAD"])
         .unwrap_or_else(|| "unknown".to_string());
     println!("cargo:rustc-env=QUPATH_DESKTOP_COMMIT={commit}");
 }
