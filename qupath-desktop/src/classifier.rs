@@ -612,12 +612,116 @@ pub fn deterministic_class_color(name: &str) -> i32 {
     (0xFF00_0000u32 | (r << 16) | (g << 8) | b) as i32
 }
 
+fn canonical_compartment(s: &str) -> Option<&'static str> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "nucleus" => Some("nucleus"),
+        "cytoplasm" => Some("cytoplasm"),
+        "membrane" => Some("membrane"),
+        "cell" => Some("cell"),
+        _ => None,
+    }
+}
+
+fn canonical_stat(s: &str) -> Option<&'static str> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "mean" => Some("mean"),
+        "median" => Some("median"),
+        "min" => Some("min"),
+        "max" => Some("max"),
+        "std.dev." | "std dev" | "stddev" | "std" => Some("stddev"),
+        "range" => Some("range"),
+        _ => None,
+    }
+}
+
+/// Normalize a channel/marker label for smart unambiguous matching across naming conventions:
+/// strips trailing parenthetical fluorophore tags like `(Opal 480)`, `(DAPI)`, `(AF)`,
+/// lowercases, and ignores whitespace/hyphen/underscore separators (`PD-1 (Opal 620)` -> `pd1`,
+/// `CD3 (Opal 480)` -> `cd3`, `FOXP3 (Opal 540)` -> `foxp3`, `DAPI  (DAPI)` -> `dapi`).
+fn canonical_channel_token(raw: &str) -> String {
+    let mut s = raw.trim();
+    while let Some(stripped) = s.strip_suffix(')') {
+        if let Some(open) = stripped.rfind('(') {
+            let prefix = stripped[..open].trim_end();
+            if !prefix.is_empty() {
+                s = prefix;
+                continue;
+            }
+        }
+        break;
+    }
+    s.chars()
+        .filter(|c| !c.is_ascii_whitespace() && *c != '-' && *c != '_')
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+/// Parse a QuPath intensity feature name (v0.6+ `<Comp>: <Ch>: <Stat>`, v0.5 `<Ch>: <Comp>: <Stat>`,
+/// or Classic `<Comp>: <Ch> <stat>`) into a canonical `(compartment, channel_token, stat)` key.
+fn canonical_intensity_key(name: &str) -> Option<(&'static str, String, &'static str)> {
+    let parts: Vec<&str> = name.split(':').map(str::trim).collect();
+    if parts.len() == 3 {
+        if let (Some(comp), Some(stat)) = (canonical_compartment(parts[0]), canonical_stat(parts[2])) {
+            let ch = canonical_channel_token(parts[1]);
+            if !ch.is_empty() {
+                return Some((comp, ch, stat));
+            }
+        }
+        if let (Some(comp), Some(stat)) = (canonical_compartment(parts[1]), canonical_stat(parts[2])) {
+            let ch = canonical_channel_token(parts[0]);
+            if !ch.is_empty() {
+                return Some((comp, ch, stat));
+            }
+        }
+    } else if parts.len() == 2 {
+        if let Some(comp) = canonical_compartment(parts[0]) {
+            let rest = parts[1];
+            let rest_lc = rest.to_ascii_lowercase();
+            // Order longest suffix first so `std dev` / `std.dev.` match before shorter tokens.
+            for (suffix, stat) in [
+                (" std.dev.", "stddev"),
+                (" std dev", "stddev"),
+                (" stddev", "stddev"),
+                (" median", "median"),
+                (" range", "range"),
+                (" mean", "mean"),
+                (" min", "min"),
+                (" max", "max"),
+            ] {
+                if rest_lc.ends_with(suffix) {
+                    let ch = canonical_channel_token(&rest[..rest.len() - suffix.len()]);
+                    if !ch.is_empty() {
+                        return Some((comp, ch, stat));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 fn resolve_col_in_schema(schema: &[String], name: &str) -> i32 {
     if let Some(pos) = schema.iter().position(|s| s == name) {
         return pos as i32;
     }
     if let Some(alt) = swap_legacy_intensity_name(name) {
         if let Some(pos) = schema.iter().position(|s| s == &alt) {
+            return pos as i32;
+        }
+    }
+    // Smart marker-name fallback (e.g. `Nucleus: CD3: Mean` <-> `Nucleus: CD3 (Opal 480): Mean`
+    // or `Nucleus: CD3 (Opal 480) mean`), accepted ONLY when it resolves unambiguously to 1 column.
+    if let Some(target_key) = canonical_intensity_key(name) {
+        let mut found: Option<usize> = None;
+        for (idx, col_name) in schema.iter().enumerate() {
+            if canonical_intensity_key(col_name).as_ref() == Some(&target_key) {
+                if found.is_some() {
+                    return -1; // Ambiguous match across >= 2 channels — do not guess!
+                }
+                found = Some(idx);
+            }
+        }
+        if let Some(pos) = found {
             return pos as i32;
         }
     }
@@ -1095,5 +1199,45 @@ fn flatten_leaves<'a>(c: &'a ParsedClassifier, out: &mut Vec<&'a ParsedClassifie
             }
         }
         other => out.push(other),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn smart_marker_matching_resolves_opal_case_hyphen_and_classic_variants() {
+        let schema = vec![
+            "Nucleus: Area".to_string(),
+            "Nucleus: DAPI  (DAPI): Mean".to_string(),
+            "Nucleus: CD3 (Opal 480): Mean".to_string(),
+            "Cell: PD-1 (Opal 620) std dev".to_string(),
+            "Cytoplasm: FOXP3 (Opal 540): Median".to_string(),
+            "Cell: Autofluorescence (AF): Mean".to_string(),
+        ];
+
+        assert_eq!(resolve_col_in_schema(&schema, "Nucleus: DAPI: Mean"), 1);
+        assert_eq!(resolve_col_in_schema(&schema, "DAPI: Nucleus: Mean"), 1);
+        assert_eq!(resolve_col_in_schema(&schema, "Nucleus: CD3: Mean"), 2);
+        assert_eq!(resolve_col_in_schema(&schema, "CD3: Nucleus: Mean"), 2);
+        assert_eq!(resolve_col_in_schema(&schema, "Nucleus: CD3 mean"), 2);
+        assert_eq!(resolve_col_in_schema(&schema, "Cell: PD1: Std.Dev."), 3);
+        assert_eq!(resolve_col_in_schema(&schema, "PD-1: Cell: Std.Dev."), 3);
+        assert_eq!(resolve_col_in_schema(&schema, "Cytoplasm: Foxp3: Median"), 4);
+        assert_eq!(resolve_col_in_schema(&schema, "Cell: Autofluorescence: Mean"), 5);
+        assert_eq!(resolve_col_in_schema(&schema, "Nucleus: CD8: Mean"), -1);
+    }
+
+    #[test]
+    fn smart_marker_matching_rejects_ambiguous_channels() {
+        let ambiguous = vec![
+            "Nucleus: CD3 (Opal 480): Mean".to_string(),
+            "Nucleus: CD3 (Opal 520): Mean".to_string(),
+        ];
+        // Exact match still works
+        assert_eq!(resolve_col_in_schema(&ambiguous, "Nucleus: CD3 (Opal 520): Mean"), 1);
+        // Bare `CD3` is ambiguous between Opal 480 and Opal 520 -> must return -1
+        assert_eq!(resolve_col_in_schema(&ambiguous, "Nucleus: CD3: Mean"), -1);
     }
 }

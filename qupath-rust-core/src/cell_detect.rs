@@ -1952,6 +1952,14 @@ unsafe fn gaussian_blur_f32_avx2(
                 }
                 out_row[x] = acc;
             }
+        } else {
+            for x in left_end..w {
+                let mut acc = in_row[x] * k0;
+                for k in 1..=r {
+                    acc += (in_row[x.saturating_sub(k)] + in_row[(x + k).min(wi)]) * half_k[k];
+                }
+                out_row[x] = acc;
+            }
         }
     }
 
@@ -2059,6 +2067,14 @@ fn gaussian_blur_f32_into(src: &[f32], tmp: &mut [f32], dst: &mut [f32], w: usiz
                 }
                 out_row[x] = acc;
             }
+        } else {
+            for x in left_end..w {
+                let mut acc = in_row[x] * k0;
+                for k in 1..=r {
+                    acc += (in_row[x.saturating_sub(k)] + in_row[(x + k).min(wi)]) * half_k[k];
+                }
+                out_row[x] = acc;
+            }
         }
     }
 
@@ -2123,6 +2139,12 @@ unsafe fn gaussian_blur_sigma1_avx2(src: &[f32], tmp: &mut [f32], dst: &mut [f32
                     + (r[x.saturating_sub(1)] + r[(x + 1).min(wi)]) * K1
                     + (r[x.saturating_sub(2)] + r[(x + 2).min(wi)]) * K2;
             }
+        } else {
+            for x in 2.min(w)..w {
+                o[x] = r[x] * K0
+                    + (r[x.saturating_sub(1)] + r[(x + 1).min(wi)]) * K1
+                    + (r[x.saturating_sub(2)] + r[(x + 2).min(wi)]) * K2;
+            }
         }
     }
     let hi = h - 1;
@@ -2183,6 +2205,12 @@ fn gaussian_blur_sigma1_into(src: &[f32], tmp: &mut [f32], dst: &mut [f32], w: u
                 o[x] = r[x] * K0 + (r[x - 1] + r[x + 1]) * K1 + (r[x - 2] + r[x + 2]) * K2;
             }
             for x in (w - 2)..w {
+                o[x] = r[x] * K0
+                    + (r[x.saturating_sub(1)] + r[(x + 1).min(wi)]) * K1
+                    + (r[x.saturating_sub(2)] + r[(x + 2).min(wi)]) * K2;
+            }
+        } else {
+            for x in 2.min(w)..w {
                 o[x] = r[x] * K0
                     + (r[x.saturating_sub(1)] + r[(x + 1).min(wi)]) * K1
                     + (r[x.saturating_sub(2)] + r[(x + 2).min(wi)]) * K2;
@@ -3484,6 +3512,27 @@ mod tests {
                     let expected = src[lo..=hi].iter().copied().fold(f32::NEG_INFINITY, f32::max);
                     assert_eq!(dst[i], expected, "sliding_max mismatch n={n} r={r} i={i}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn gaussian_blur_narrow_tiles_write_all_columns() {
+        for w in [1usize, 2, 3, 4, 5, 6, 8, 12] {
+            let h = 5usize;
+            let src = vec![3.25f32; w * h];
+            // Pre-poison `tmp` with a sentinel to guarantee no column is left unwritten when w <= 2*r or w <= 4
+            let mut tmp = vec![9999.0f32; w * h];
+            let mut dst = vec![-1.0f32; w * h];
+            gaussian_blur_f32_into(&src, &mut tmp, &mut dst, w, h, 4.0);
+            for (i, &v) in dst.iter().enumerate() {
+                assert!((v - 3.25).abs() < 1e-3, "gaussian_blur_f32_into stale/wrong at w={w} i={i}: {v}");
+            }
+            tmp.fill(9999.0);
+            dst.fill(-1.0);
+            gaussian_blur_sigma1_into(&src, &mut tmp, &mut dst, w, h);
+            for (i, &v) in dst.iter().enumerate() {
+                assert!((v - 3.25).abs() < 1e-3, "gaussian_blur_sigma1_into stale/wrong at w={w} i={i}: {v}");
             }
         }
     }

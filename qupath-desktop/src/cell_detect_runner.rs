@@ -209,11 +209,20 @@ impl SlideManager {
             return Err(format!("Detection channel {} out of bounds (0..{size_c})", req.channel));
         }
 
-        // 1. Choose finest pyramid level matching `requested_pixel_size_um` (exact QuPath logic)
-        let native_um = meta
+        // 1. Choose finest pyramid level matching `requested_pixel_size_um` (exact QuPath logic).
+        // Require both X and Y calibration to be positive & finite — matching `CellDetectionWindow`
+        // so µm/µm² vs px/px² units never disagree between UI and backend!
+        let has_xy_cal = meta
             .pixel_width_microns
-            .filter(|v| *v > 0.0 && v.is_finite())
-            .unwrap_or(0.0);
+            .is_some_and(|w| w > 0.0 && w.is_finite())
+            && meta
+                .pixel_height_microns
+                .is_some_and(|h| h > 0.0 && h.is_finite());
+        let native_um = if has_xy_cal {
+            meta.pixel_width_microns.unwrap_or(0.0)
+        } else {
+            0.0
+        };
         let requested_ds = if req.requested_pixel_size_um > 0.0 && native_um > 0.0 {
             (req.requested_pixel_size_um / native_um).max(1.0)
         } else {
@@ -573,19 +582,11 @@ impl SlideManager {
             });
         }
 
-        // 5. Collect unique TIFF tiles needed across all cropped jobs & fetch ONCE in parallel!
-        let mut unique_needed: HashSet<(u32, u32)> = HashSet::with_capacity(jobs.len() * 2);
-        for j in &jobs {
-            let ntx0 = j.px0 / tw;
-            let nty0 = j.py0 / th;
-            let ntx1 = (j.px1.saturating_sub(1) / tw).min(ntx - 1);
-            let nty1 = (j.py1.saturating_sub(1) / th).min(nty - 1);
-            for nty_i in nty0..=nty1 {
-                for ntx_i in ntx0..=ntx1 {
-                    unique_needed.insert((ntx_i as u32, nty_i as u32));
-                }
-            }
-        }
+        // 5–6. Process jobs in row-coherent bounded-RAM batches so whole-slide detection never
+        //      pins every tile for all channels in RAM at once (small/medium ROIs <= 64 tiles run
+        //      in a single batch with zero overhead!).
+        let mut jobs = jobs;
+        jobs.sort_unstable_by_key(|j| (j.core_y0, j.core_x0));
 
         let channels_to_read: Vec<u32> = if req.make_measurements {
             (0..size_c as u32).collect()
@@ -594,36 +595,60 @@ impl SlideManager {
         };
         let det_plane_pos = if req.make_measurements { req.channel } else { 0 };
         let lut = f16_lut();
-
-        let fetch_started = Instant::now();
-        let needed_vec: Vec<(u32, u32)> = unique_needed.into_iter().collect();
-        let fetched_list: Result<Vec<((u32, u32), RawTileArcs)>, String> = needed_vec
-            .into_par_iter()
-            .map(|(tx_u, ty_u)| {
-                let arcs = self.read_tile_arcs_foreground(
-                    slide,
-                    chosen_level,
-                    tx_u,
-                    ty_u,
-                    0,
-                    0,
-                    &channels_to_read,
-                )?;
-                Ok(((tx_u, ty_u), arcs))
-            })
-            .collect();
-        let tile_map: HashMap<(u32, u32), RawTileArcs> = fetched_list?.into_iter().collect();
-        let t_fetch_ms = fetch_started.elapsed().as_millis() as u64;
-
-        // 6. Subdivide large (`> 300 px`) tiles into L2-cache-resident `<= 256×256` core sub-jobs
-        //    (`~306×306` padded = `374 KB` per f32 plane -> `src + dst = 748 KB` fits inside a 1 MB
-        //    private L2 cache per core AND eliminates 16-on-10 wave imbalance / preemption stragglers!).
-        let detect_started = Instant::now();
         let tiles_processed = jobs.len();
         let n_meas_ch = if req.make_measurements { size_c } else { 0 };
+
+        // Cap pinned `RawTileArcs` per batch (~64 TIFF tiles ≈ 200–350 MB for 10-ch F16 slides),
+        // dropping each batch's `tile_map` immediately once its sub-jobs finish.
+        const MAX_BATCH_JOBS: usize = 64;
         const MAX_SUB_DIM: usize = 256;
-        let mut sub_jobs: Vec<TileJob> = Vec::with_capacity(jobs.len() * 4);
-        for job in jobs {
+        let mut t_fetch_ns = 0u128;
+        let mut t_detect_ns = 0u128;
+        let mut per_tile_cells: Vec<Vec<DetectedCell>> = Vec::with_capacity(tiles_processed * 2);
+
+        let mut job_iter = jobs.into_iter().peekable();
+        while job_iter.peek().is_some() {
+            let batch_jobs: Vec<TileJob> = job_iter.by_ref().take(MAX_BATCH_JOBS).collect();
+
+            let mut unique_needed: HashSet<(u32, u32)> = HashSet::with_capacity(batch_jobs.len() * 2);
+            for j in &batch_jobs {
+                let ntx0 = j.px0 / tw;
+                let nty0 = j.py0 / th;
+                let ntx1 = (j.px1.saturating_sub(1) / tw).min(ntx - 1);
+                let nty1 = (j.py1.saturating_sub(1) / th).min(nty - 1);
+                for nty_i in nty0..=nty1 {
+                    for ntx_i in ntx0..=ntx1 {
+                        unique_needed.insert((ntx_i as u32, nty_i as u32));
+                    }
+                }
+            }
+
+            let fetch_started = Instant::now();
+            let needed_vec: Vec<(u32, u32)> = unique_needed.into_iter().collect();
+            let fetched_list: Result<Vec<((u32, u32), RawTileArcs)>, String> = needed_vec
+                .into_par_iter()
+                .map(|(tx_u, ty_u)| {
+                    let arcs = self.read_tile_arcs_foreground(
+                        slide,
+                        chosen_level,
+                        tx_u,
+                        ty_u,
+                        0,
+                        0,
+                        &channels_to_read,
+                    )?;
+                    Ok(((tx_u, ty_u), arcs))
+                })
+                .collect();
+            let tile_map: HashMap<(u32, u32), RawTileArcs> = fetched_list?.into_iter().collect();
+            t_fetch_ns += fetch_started.elapsed().as_nanos();
+
+            // Subdivide large (`> 300 px`) tiles into L2-cache-resident `<= 256×256` core sub-jobs
+            // (`~306×306` padded = `374 KB` per f32 plane -> `src + dst = 748 KB` fits inside a 1 MB
+            // private L2 cache per core AND eliminates 16-on-10 wave imbalance / preemption stragglers!).
+            let detect_started = Instant::now();
+            let mut sub_jobs: Vec<TileJob> = Vec::with_capacity(batch_jobs.len() * 4);
+            for job in batch_jobs {
             let cw = job.core_x1 - job.core_x0;
             let ch = job.core_y1 - job.core_y0;
             if cw <= 300 && ch <= 300 {
@@ -699,9 +724,9 @@ impl SlideManager {
             }
         }
 
-        let per_tile_cells: Vec<Vec<DetectedCell>> = sub_jobs
-            .par_iter()
-            .map(|job| {
+            let batch_cells: Vec<Vec<DetectedCell>> = sub_jobs
+                .par_iter()
+                .map(|job| {
                 let pw = job.px1 - job.px0;
                 let ph = job.py1 - job.py0;
                 let core = [
@@ -862,8 +887,13 @@ impl SlideManager {
             })
             .collect();
 
-        drop(tile_map);
-        let t_detect_ms = detect_started.elapsed().as_millis() as u64;
+            drop(tile_map);
+            t_detect_ns += detect_started.elapsed().as_nanos();
+            per_tile_cells.extend(batch_cells);
+        }
+
+        let t_fetch_ms = (t_fetch_ns / 1_000_000) as u64;
+        let t_detect_ms = (t_detect_ns / 1_000_000) as u64;
         let detected_count: usize = per_tile_cells.iter().map(Vec::len).sum();
 
         // 7. Atomically rebuild & swap in-memory `QpRustStore` (ZERO disk I/O!)
