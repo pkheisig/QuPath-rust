@@ -21,6 +21,8 @@ pub struct ProjectEntry {
     pub qpdata_path: Option<String>,
     pub has_qpdata: bool,
     pub metadata: BTreeMap<String, String>,
+    #[serde(default)]
+    pub channel_names: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -933,6 +935,17 @@ fn open_qpproj(qpproj_path: &Path, eager_scan: bool) -> Result<LoadedProject, St
             false
         };
 
+        let channel_names: Vec<String> = server_builder
+            .get("metadata")
+            .and_then(|m| m.get("channels"))
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|ch| ch.get("name").and_then(|n| n.as_str()).map(ToString::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+
         entries.push(ProjectEntry {
             index: idx,
             id: entry_id,
@@ -942,6 +955,7 @@ fn open_qpproj(qpproj_path: &Path, eager_scan: bool) -> Result<LoadedProject, St
             qpdata_path: Some(qpdata_candidate.to_string_lossy().into_owned()),
             has_qpdata,
             metadata,
+            channel_names,
         });
     }
 
@@ -987,6 +1001,7 @@ fn open_standalone_slide(image_path: &Path) -> Result<LoadedProject, String> {
         qpdata_path: Some(sibling_qpdata.to_string_lossy().into_owned()),
         has_qpdata,
         metadata: BTreeMap::new(),
+        channel_names: Vec::new(),
     };
 
     Ok(LoadedProject {

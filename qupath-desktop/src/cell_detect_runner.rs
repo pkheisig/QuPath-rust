@@ -3,33 +3,45 @@
 
 //! Tiled parallel Watershed Cell Detection runner for `qupath-desktop`.
 //!
-//! Reads tiles zero-copy via `SlideManager::read_tile_arcs_foreground` (hitting `TILE_RAM` first,
-//! local NVMe `.qptl` per-channel Zstd cache second, and BigTIFF third), prunes tiles outside the
-//! target annotation(s), executes `qupath_rust_core::cell_detect::detect_cells_in_tile` in parallel
-//! across Rayon workers, and atomically updates `OpenedSlide`'s live `QpRustStore`.
+//! Optimizations for sub-100 ms interactive detection on 10-channel whole-slide imaging:
+//! 1. Tight ROI sub-rect cropping per tile (skipping empty margins on boundary tissue tiles).
+//! 2. Zero-copy foreground-only multi-channel sampling directly from `RawTileArcs` with a static
+//!    65,536-entry `f16 -> f32` LUT (only decodes the 1 detection channel across the tile and
+//!    samples measurement channels strictly at the ~15–25% owned foreground cell pixels!).
+//! 3. Zero-disk-I/O in-memory `QpRustStore::from_in_memory` swap + parallel per-ring-bbox scope
+//!    filtering + parallel Rayon base-slice preservation (eliminating 800 ms `.qprust` disk writes
+//!    and single-threaded `point_in_rings` loops!).
 
 use crate::geometry::{encode_wkb_rings, point_in_rings, ring_perimeter, Ring};
 use crate::slides::{generate_uuid, LiveAnnotation, OpenedSlide, SlideManager, StoreClassEntry};
 use bytemuck::Zeroable;
-use qupath_rust_core::cache;
 use qupath_rust_core::cell_detect::{
-    build_measurement_schema, detect_cells_in_tile, CellDetectTileParams, DetectedCell,
-    MeasurementSchemaMode,
+    build_measurement_schema, detect_cells_in_tile_with_sampler, CellDetectTileParams,
+    DetectedCell, MeasurementSchemaMode,
 };
 use qupath_rust_core::qpdata::{
-    write_store_file_rust, CompactObject, QpRustStore, KIND_ANNOTATION, KIND_CELL, KIND_DETECTION,
-    KIND_ROOT, ROI_NONE, ROI_POLYGON, ROI_WKB_GEOMETRY,
+    CompactObject, QpRustStore, KIND_ANNOTATION, KIND_CELL, KIND_DETECTION, KIND_ROOT, ROI_NONE,
+    ROI_POLYGON, ROI_WKB_GEOMETRY,
 };
 use qupath_rust_core::tiff::{
     f16_bits_to_f32, RawTileArcs, PIXEL_FLOAT16, PIXEL_FLOAT32, PIXEL_UINT16, PIXEL_UINT8,
 };
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
-use std::fs;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
+
+/// Static 256 KB L2-resident lookup table for 1-load `f16 -> f32` conversion.
+fn f16_lut() -> &'static [f32; 65536] {
+    static LUT: OnceLock<Box<[f32; 65536]>> = OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut v = vec![0.0f32; 65536];
+        for i in 0..65536u32 {
+            v[i as usize] = f16_bits_to_f32(i as u16);
+        }
+        v.into_boxed_slice().try_into().unwrap()
+    })
+}
 
 /// High-level request parameters for `SlideManager::detect_cells`.
 #[derive(Clone, Debug)]
@@ -49,12 +61,8 @@ pub struct CellDetectRequest {
     pub smooth_boundaries: bool,
     pub make_measurements: bool,
     pub schema_mode: MeasurementSchemaMode,
-    /// Optional annotation IDs to restrict detection to.
     pub annotation_ids: Option<Vec<String>>,
-    /// Optional explicit full-res rectangle `[min_x, min_y, max_x, max_y]` (used when no
-    /// `annotation_ids` are supplied, e.g. current viewport or ROI benchmark).
     pub region: Option<[f64; 4]>,
-    /// Replace existing detections/cells inside the target region (default `true`).
     pub replace_existing: bool,
 }
 
@@ -92,6 +100,70 @@ pub struct CellDetectOutcome {
     pub t_store_ms: u64,
     pub tiles_processed: usize,
     pub downsample: f64,
+}
+
+struct PreparedRing<'a> {
+    ring: &'a Ring,
+    bbox: [f32; 4],
+}
+
+struct PreparedAnn<'a> {
+    bbox: [f32; 4],
+    rings: Vec<PreparedRing<'a>>,
+}
+
+impl<'a> PreparedAnn<'a> {
+    fn from_ann(a: &'a LiveAnnotation) -> Self {
+        let rings = a
+            .rings
+            .iter()
+            .map(|r| {
+                let mut b = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
+                for &[x, y] in r {
+                    if x < b[0] { b[0] = x; }
+                    if y < b[1] { b[1] = y; }
+                    if x > b[2] { b[2] = x; }
+                    if y > b[3] { b[3] = y; }
+                }
+                PreparedRing { ring: r, bbox: b }
+            })
+            .collect();
+        Self { bbox: a.bbox, rings }
+    }
+
+    #[inline]
+    fn contains(&self, x: f32, y: f32) -> bool {
+        if x < self.bbox[0] || x > self.bbox[2] || y < self.bbox[1] || y > self.bbox[3] {
+            return false;
+        }
+        // Even-odd point-in-polygon with per-ring bbox skip (touches only 1–2 rings instead of 266!)
+        let mut inside = false;
+        for pr in &self.rings {
+            if x < pr.bbox[0] || x > pr.bbox[2] || y < pr.bbox[1] || y > pr.bbox[3] {
+                continue;
+            }
+            let r = pr.ring;
+            let n = r.len();
+            if n < 3 {
+                continue;
+            }
+            let mut j = n - 1;
+            for i in 0..n {
+                let yi = r[i][1];
+                let yj = r[j][1];
+                if (yi > y) != (yj > y) {
+                    let xi = r[i][0];
+                    let xj = r[j][0];
+                    let x_int = xi + (y - yi) * (xj - xi) / (yj - yi);
+                    if x < x_int {
+                        inside = !inside;
+                    }
+                }
+                j = i;
+            }
+        }
+        inside
+    }
 }
 
 enum TargetScope {
@@ -179,12 +251,12 @@ impl SlideManager {
             .max(tile_params.cell_expansion_px)
             .max(tile_params.sigma_px * 3.0)
             .ceil() as usize
-            + 12)
+            + 8)
             .clamp(16, 96);
 
         let _pin = slide.pin_store();
 
-        // 2. Resolve target scope (selected annotations -> explicit region -> all annotations -> whole slide)
+        // 2. Resolve target scope
         let scope = {
             let live = slide.live.read();
             if let Some(ref ids) = req.annotation_ids {
@@ -298,21 +370,166 @@ impl SlideManager {
             });
         }
 
-        // 4. Collect every unique TIFF tile needed (including ±halo neighbor tiles) & fetch ONCE in parallel!
-        let mut unique_needed: HashSet<(u32, u32)> = HashSet::with_capacity(active_tiles.len() * 2);
-        for &(tx, ty) in &active_tiles {
-            let cx0 = tx * tw;
-            let cy0 = ty * th;
-            let cx1 = ((tx + 1) * tw).min(lw);
-            let cy1 = ((ty + 1) * th).min(lh);
-            let px0 = cx0.saturating_sub(halo);
-            let py0 = cy0.saturating_sub(halo);
-            let px1 = (cx1 + halo).min(lw);
-            let py1 = (cy1 + halo).min(lh);
-            let ntx0 = px0 / tw;
-            let nty0 = py0 / th;
-            let ntx1 = (px1.saturating_sub(1) / tw).min(ntx - 1);
-            let nty1 = (py1.saturating_sub(1) / th).min(nty - 1);
+        // 4. Pre-crop each active tile's tight ROI core bbox BEFORE fetching neighbor tiles!
+        // On partial boundary tiles (e.g. Slide 0 Tissue), this skips empty tile margins & cuts
+        // both tile fetches AND processed pixels by ~2.5×!
+        struct TileJob {
+            core_x0: usize,
+            core_y0: usize,
+            core_x1: usize,
+            core_y1: usize,
+            px0: usize,
+            py0: usize,
+            px1: usize,
+            py1: usize,
+            roi_mask: Option<Vec<u8>>,
+        }
+
+        qupath_rust_core::init_rayon_once();
+        let jobs: Vec<TileJob> = active_tiles
+            .par_iter()
+            .filter_map(|&(tx, ty)| {
+                let mut cx0 = tx * tw;
+                let mut cy0 = ty * th;
+                let mut cx1 = ((tx + 1) * tw).min(lw);
+                let mut cy1 = ((ty + 1) * th).min(lh);
+
+                match &scope {
+                    TargetScope::WholeSlide => {
+                        let px0 = cx0.saturating_sub(halo);
+                        let py0 = cy0.saturating_sub(halo);
+                        let px1 = (cx1 + halo).min(lw);
+                        let py1 = (cy1 + halo).min(lh);
+                        Some(TileJob {
+                            core_x0: cx0,
+                            core_y0: cy0,
+                            core_x1: cx1,
+                            core_y1: cy1,
+                            px0,
+                            py0,
+                            px1,
+                            py1,
+                            roi_mask: None,
+                        })
+                    }
+                    TargetScope::Rect(r) => {
+                        let rx0 = (r[0].min(r[2]) / ds).floor().max(0.0) as usize;
+                        let ry0 = (r[1].min(r[3]) / ds).floor().max(0.0) as usize;
+                        let rx1 = ((r[0].max(r[2]) / ds).ceil() as usize).min(lw);
+                        let ry1 = ((r[1].max(r[3]) / ds).ceil() as usize).min(lh);
+                        cx0 = cx0.max(rx0);
+                        cy0 = cy0.max(ry0);
+                        cx1 = cx1.min(rx1);
+                        cy1 = cy1.min(ry1);
+                        if cx0 >= cx1 || cy0 >= cy1 {
+                            return None;
+                        }
+                        let px0 = cx0.saturating_sub(halo);
+                        let py0 = cy0.saturating_sub(halo);
+                        let px1 = (cx1 + halo).min(lw);
+                        let py1 = (cy1 + halo).min(lh);
+                        let pw = px1 - px0;
+                        let ph = py1 - py0;
+                        // Fast check: if the entire padded box lies inside the rect, no mask needed!
+                        let roi_mask = if px0 >= rx0 && py0 >= ry0 && px1 <= rx1 && py1 <= ry1 {
+                            None
+                        } else {
+                            let mut m = vec![0u8; pw * ph];
+                            let lx0 = rx0.saturating_sub(px0).min(pw);
+                            let lx1 = rx1.saturating_sub(px0).min(pw);
+                            let ly0 = ry0.saturating_sub(py0).min(ph);
+                            let ly1 = ry1.saturating_sub(py0).min(ph);
+                            for ly in ly0..ly1 {
+                                m[ly * pw + lx0..ly * pw + lx1].fill(1);
+                            }
+                            Some(m)
+                        };
+                        Some(TileJob {
+                            core_x0: cx0,
+                            core_y0: cy0,
+                            core_x1: cx1,
+                            core_y1: cy1,
+                            px0,
+                            py0,
+                            px1,
+                            py1,
+                            roi_mask,
+                        })
+                    }
+                    TargetScope::Annotations(anns) => {
+                        let cw = cx1 - cx0;
+                        let ch = cy1 - cy0;
+                        let core_mask = rasterize_annotations_mask(anns, cx0, cy0, cw, ch, ds);
+                        let mut mx0 = cw;
+                        let mut my0 = ch;
+                        let mut mx1 = 0usize;
+                        let mut my1 = 0usize;
+                        let mut any = false;
+                        for ly in 0..ch {
+                            let row = &core_mask[ly * cw..(ly + 1) * cw];
+                            if let Some(first) = row.iter().position(|&v| v != 0) {
+                                let last = row.iter().rposition(|&v| v != 0).unwrap();
+                                any = true;
+                                if first < mx0 { mx0 = first; }
+                                if last > mx1 { mx1 = last; }
+                                if ly < my0 { my0 = ly; }
+                                my1 = ly;
+                            }
+                        }
+                        if !any {
+                            return None;
+                        }
+                        let tight_cx0 = cx0 + mx0;
+                        let tight_cy0 = cy0 + my0;
+                        let tight_cx1 = cx0 + mx1 + 1;
+                        let tight_cy1 = cy0 + my1 + 1;
+                        let px0 = tight_cx0.saturating_sub(halo);
+                        let py0 = tight_cy0.saturating_sub(halo);
+                        let px1 = (tight_cx1 + halo).min(lw);
+                        let py1 = (tight_cy1 + halo).min(lh);
+                        let full_mask = rasterize_annotations_mask(
+                            anns,
+                            px0,
+                            py0,
+                            px1 - px0,
+                            py1 - py0,
+                            ds,
+                        );
+                        Some(TileJob {
+                            core_x0: tight_cx0,
+                            core_y0: tight_cy0,
+                            core_x1: tight_cx1,
+                            core_y1: tight_cy1,
+                            px0,
+                            py0,
+                            px1,
+                            py1,
+                            roi_mask: Some(full_mask),
+                        })
+                    }
+                }
+            })
+            .collect();
+
+        if jobs.is_empty() {
+            return Ok(CellDetectOutcome {
+                detected_count: 0,
+                elapsed_ms: total_started.elapsed().as_millis() as u64,
+                t_fetch_ms: 0,
+                t_detect_ms: 0,
+                t_store_ms: 0,
+                tiles_processed: 0,
+                downsample: ds,
+            });
+        }
+
+        // 5. Collect unique TIFF tiles needed across all cropped jobs & fetch ONCE in parallel!
+        let mut unique_needed: HashSet<(u32, u32)> = HashSet::with_capacity(jobs.len() * 2);
+        for j in &jobs {
+            let ntx0 = j.px0 / tw;
+            let nty0 = j.py0 / th;
+            let ntx1 = (j.px1.saturating_sub(1) / tw).min(ntx - 1);
+            let nty1 = (j.py1.saturating_sub(1) / th).min(nty - 1);
             for nty_i in nty0..=nty1 {
                 for ntx_i in ntx0..=ntx1 {
                     unique_needed.insert((ntx_i as u32, nty_i as u32));
@@ -326,8 +543,8 @@ impl SlideManager {
             vec![req.channel as u32]
         };
         let det_plane_pos = if req.make_measurements { req.channel } else { 0 };
+        let lut = f16_lut();
 
-        qupath_rust_core::init_rayon_once();
         let fetch_started = Instant::now();
         let needed_vec: Vec<(u32, u32)> = unique_needed.into_iter().collect();
         let fetched_list: Result<Vec<((u32, u32), RawTileArcs)>, String> = needed_vec
@@ -348,145 +565,147 @@ impl SlideManager {
         let tile_map: HashMap<(u32, u32), RawTileArcs> = fetched_list?.into_iter().collect();
         let t_fetch_ms = fetch_started.elapsed().as_millis() as u64;
 
-        // 5. Run pure-Rust Watershed Cell Detection in parallel across all active tiles!
+        // 6. Run pure-Rust Watershed Cell Detection in parallel across all jobs, decoding ONLY the
+        //    single detection channel across the padded tile and sampling measurement channels
+        //    directly from zero-copy `RawTileArcs` ONLY at foreground cell pixels!
         let detect_started = Instant::now();
-        let tiles_processed = active_tiles.len();
-        let per_tile_cells: Vec<Vec<DetectedCell>> = active_tiles
+        let tiles_processed = jobs.len();
+        let n_meas_ch = if req.make_measurements { size_c } else { 0 };
+
+        let per_tile_cells: Vec<Vec<DetectedCell>> = jobs
             .par_iter()
-            .map(|&(tx, ty)| {
-                let cx0 = tx * tw;
-                let cy0 = ty * th;
-                let cx1 = ((tx + 1) * tw).min(lw);
-                let cy1 = ((ty + 1) * th).min(lh);
-                let px0 = cx0.saturating_sub(halo);
-                let py0 = cy0.saturating_sub(halo);
-                let px1 = (cx1 + halo).min(lw);
-                let py1 = (cy1 + halo).min(lh);
-                let pw = px1 - px0;
-                let ph = py1 - py0;
-                let core = [cx0 - px0, cy0 - py0, cx1 - px0, cy1 - py0];
+            .map(|job| {
+                let pw = job.px1 - job.px0;
+                let ph = job.py1 - job.py0;
+                let core = [
+                    job.core_x0 - job.px0,
+                    job.core_y0 - job.py0,
+                    job.core_x1 - job.px0,
+                    job.core_y1 - job.py0,
+                ];
 
-                let n_read_ch = channels_to_read.len();
-                let mut planes_f32: Vec<Vec<f32>> = vec![vec![0.0f32; pw * ph]; n_read_ch];
+                let ntx0 = job.px0 / tw;
+                let nty0 = job.py0 / th;
+                let ntx1 = (job.px1.saturating_sub(1) / tw).min(ntx - 1);
+                let nty1 = (job.py1.saturating_sub(1) / th).min(nty - 1);
+                let grid_nx = ntx1 - ntx0 + 1;
+                let grid_ny = nty1 - nty0 + 1;
 
-                let ntx0 = px0 / tw;
-                let nty0 = py0 / th;
-                let ntx1 = (px1.saturating_sub(1) / tw).min(ntx - 1);
-                let nty1 = (py1.saturating_sub(1) / th).min(nty - 1);
+                // Small local grid of `Option<&RawTileArcs>` (typically 2×2 or 3×3) for O(1) indexing!
+                let mut local_tiles: Vec<Option<&RawTileArcs>> = vec![None; grid_nx * grid_ny];
+                let mut det_plane = vec![0.0f32; pw * ph];
 
-                for nty_i in nty0..=nty1 {
+                for gy_i in 0..grid_ny {
+                    let nty_i = nty0 + gy_i;
                     let tile_gy0 = nty_i * th;
-                    for ntx_i in ntx0..=ntx1 {
+                    for gx_i in 0..grid_nx {
+                        let ntx_i = ntx0 + gx_i;
                         let Some(arcs) = tile_map.get(&(ntx_i as u32, nty_i as u32)) else {
                             continue;
                         };
+                        local_tiles[gy_i * grid_nx + gx_i] = Some(arcs);
                         let tile_gx0 = ntx_i * tw;
                         let tile_w = arcs.width as usize;
                         let tile_h = arcs.height as usize;
-                        let ov_x0 = px0.max(tile_gx0);
-                        let ov_y0 = py0.max(tile_gy0);
-                        let ov_x1 = px1.min(tile_gx0 + tile_w);
-                        let ov_y1 = py1.min(tile_gy0 + tile_h);
+                        let ov_x0 = job.px0.max(tile_gx0);
+                        let ov_y0 = job.py0.max(tile_gy0);
+                        let ov_x1 = job.px1.min(tile_gx0 + tile_w);
+                        let ov_y1 = job.py1.min(tile_gy0 + tile_h);
                         if ov_x0 >= ov_x1 || ov_y0 >= ov_y1 {
                             continue;
                         }
-                        let copy_w = ov_x1 - ov_x0;
-                        let copy_h = ov_y1 - ov_y0;
-                        let sx0 = ov_x0 - tile_gx0;
-                        let sy0 = ov_y0 - tile_gy0;
-                        let dx0 = ov_x0 - px0;
-                        let dy0 = ov_y0 - py0;
-
-                        for c_i in 0..n_read_ch {
-                            let ch_idx = channels_to_read[c_i] as usize;
-                            copy_tile_channel_to_f32(
-                                arcs,
-                                c_i,
-                                ch_idx,
-                                tile_w,
-                                sx0,
-                                sy0,
-                                copy_w,
-                                copy_h,
-                                &mut planes_f32[c_i],
-                                pw,
-                                dx0,
-                                dy0,
-                            );
-                        }
+                        copy_tile_channel_to_f32(
+                            arcs,
+                            det_plane_pos,
+                            req.channel,
+                            tile_w,
+                            ov_x0 - tile_gx0,
+                            ov_y0 - tile_gy0,
+                            ov_x1 - ov_x0,
+                            ov_y1 - ov_y0,
+                            &mut det_plane,
+                            pw,
+                            ov_x0 - job.px0,
+                            ov_y0 - job.py0,
+                            lut,
+                        );
                     }
                 }
 
-                let roi_mask_opt: Option<Vec<u8>> = match &scope {
-                    TargetScope::WholeSlide => None,
-                    TargetScope::Rect(r) => {
-                        let rx0 = (r[0].min(r[2]) / ds).floor() as isize;
-                        let ry0 = (r[1].min(r[3]) / ds).floor() as isize;
-                        let rx1 = (r[0].max(r[2]) / ds).ceil() as isize;
-                        let ry1 = (r[1].max(r[3]) / ds).ceil() as isize;
-                        let mut m = vec![0u8; pw * ph];
-                        for ly in 0..ph {
-                            let gy = (py0 + ly) as isize;
-                            if gy < ry0 || gy >= ry1 {
-                                continue;
-                            }
-                            let lx_start = (rx0 - px0 as isize).clamp(0, pw as isize) as usize;
-                            let lx_end = (rx1 - px0 as isize).clamp(0, pw as isize) as usize;
-                            if lx_start < lx_end {
-                                m[ly * pw + lx_start..ly * pw + lx_end].fill(1);
-                            }
-                        }
-                        Some(m)
-                    }
-                    TargetScope::Annotations(anns) => {
-                        Some(rasterize_annotations_mask(anns, px0, py0, pw, ph, ds))
-                    }
-                };
-
-                let det_slice = &planes_f32[det_plane_pos];
-                let meas_slices: Vec<&[f32]> = if req.make_measurements {
-                    planes_f32.iter().map(Vec::as_slice).collect()
-                } else {
-                    Vec::new()
-                };
-
-                detect_cells_in_tile(
+                // Pre-resolved `(local_tile_slot, pixel_offset_within_tile)` cached once across all C channels!
+                let mut fg_locs: Vec<(u16, u32)> = Vec::new();
+                detect_cells_in_tile_with_sampler(
                     pw,
                     ph,
-                    px0 as f64,
-                    py0 as f64,
+                    job.px0 as f64,
+                    job.py0 as f64,
                     core,
-                    det_slice,
-                    &meas_slices,
-                    roi_mask_opt.as_deref(),
+                    &det_plane,
+                    n_meas_ch,
+                    job.roi_mask.as_deref(),
                     &tile_params,
+                    |ch, fg_indices, out_vals| {
+                        // Fast-path: channel `req.channel` is ALREADY decoded in `det_plane`!
+                        if ch == req.channel {
+                            for (dst, &pi) in out_vals.iter_mut().zip(fg_indices.iter()) {
+                                *dst = unsafe { *det_plane.get_unchecked(pi as usize) };
+                            }
+                            return;
+                        }
+                        // Build `(local_tile_slot, pixel_offset)` ONCE on first non-det channel
+                        if fg_locs.len() != fg_indices.len() {
+                            fg_locs.clear();
+                            fg_locs.reserve(fg_indices.len());
+                            for &pi in fg_indices {
+                                let p = pi as usize;
+                                let gx = job.px0 + (p % pw);
+                                let gy = job.py0 + (p / pw);
+                                let txi = gx / tw;
+                                let tyi = gy / th;
+                                let slot = (tyi - nty0) * grid_nx + (txi - ntx0);
+                                if let Some(arcs) = local_tiles[slot] {
+                                    let lx = gx - txi * tw;
+                                    let ly = gy - tyi * th;
+                                    let off = (ly * (arcs.width as usize) + lx) as u32;
+                                    fg_locs.push((slot as u16, off));
+                                } else {
+                                    fg_locs.push((u16::MAX, 0));
+                                }
+                            }
+                        }
+                        sample_fg_channel_from_tiles(&local_tiles, ch, &fg_locs, out_vals, lut);
+                    },
                 )
             })
             .collect();
 
         drop(tile_map);
         let t_detect_ms = detect_started.elapsed().as_millis() as u64;
-
         let detected_count: usize = per_tile_cells.iter().map(Vec::len).sum();
 
-        // 6. Atomically rebuild & swap slide's live `QpRustStore`
+        // 7. Atomically rebuild & swap in-memory `QpRustStore` (ZERO disk I/O!)
         let store_started = Instant::now();
         let _mutate = slide.store_mutate_lock.lock();
 
-        // Determine channel names (prefer live display names so downstream classifiers match!)
+        // Prefer QuPath project channel names (matching downstream classifiers like `Nucleus: DAPI mean`),
+        // then live display names, then OME-TIFF default channel names.
         let channel_names: Vec<String> = {
-            let live = slide.live.read();
-            if live.channels.len() == size_c {
-                live.channels.iter().map(|c| c.name.clone()).collect()
+            if slide.entry.channel_names.len() == size_c {
+                slide.entry.channel_names.clone()
             } else {
-                (0..size_c)
-                    .map(|i| {
-                        meta.default_channels
-                            .get(i)
-                            .map(|c| c.name.clone())
-                            .unwrap_or_else(|| format!("Channel {}", i + 1))
-                    })
-                    .collect()
+                let live = slide.live.read();
+                if live.channels.len() == size_c {
+                    live.channels.iter().map(|c| c.name.clone()).collect()
+                } else {
+                    (0..size_c)
+                        .map(|i| {
+                            meta.default_channels
+                                .get(i)
+                                .map(|c| c.name.clone())
+                                .unwrap_or_else(|| format!("Channel {}", i + 1))
+                        })
+                        .collect()
+                }
             }
         };
 
@@ -543,10 +762,191 @@ impl SlideManager {
             -1
         };
 
-        let mut objects: Vec<CompactObject> = Vec::with_capacity(live_anns.len() + detected_count + 1);
-        let mut verts: Vec<f32> = Vec::with_capacity(detected_count * 48);
-        let mut wkb: Vec<u8> = Vec::new();
-        let mut meas: Vec<f32> = Vec::with_capacity(detected_count * new_schema.len());
+        // Determine preserved existing detections/cells IN PARALLEL using per-ring-bbox lookup
+        // (eliminating the 705M single-threaded `point_in_rings` bottleneck!).
+        let preserved_objs: Vec<CompactObject> = if let Some(ref s) = old_store_opt {
+            let keep_any_existing = !req.replace_existing || !matches!(scope, TargetScope::WholeSlide);
+            if keep_any_existing {
+                let old_objs = s.objects();
+                let has_ov = live_overrides.len() == old_objs.len();
+                let prep_anns: Vec<PreparedAnn<'_>> = match &scope {
+                    TargetScope::Annotations(anns) => anns.iter().map(PreparedAnn::from_ann).collect(),
+                    _ => Vec::new(),
+                };
+                old_objs
+                    .par_iter()
+                    .enumerate()
+                    .filter_map(|(i, o)| {
+                        if o.kind == KIND_ROOT || o.kind == KIND_ANNOTATION {
+                            return None;
+                        }
+                        if req.replace_existing {
+                            let inside = match &scope {
+                                TargetScope::WholeSlide => true,
+                                TargetScope::Rect(r) => {
+                                    let x0 = r[0].min(r[2]) as f32;
+                                    let y0 = r[1].min(r[3]) as f32;
+                                    let x1 = r[0].max(r[2]) as f32;
+                                    let y1 = r[1].max(r[3]) as f32;
+                                    o.centroid_x >= x0
+                                        && o.centroid_x <= x1
+                                        && o.centroid_y >= y0
+                                        && o.centroid_y <= y1
+                                }
+                                TargetScope::Annotations(_) => {
+                                    prep_anns.iter().any(|pa| pa.contains(o.centroid_x, o.centroid_y))
+                                }
+                            };
+                            if inside {
+                                return None;
+                            }
+                        }
+                        let mut copy = *o;
+                        copy.parent_idx = 0;
+                        if has_ov {
+                            copy.class_idx = live_overrides[i];
+                        }
+                        Some(copy)
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+
+        // Pre-compute total vertex / measurement sizes so we allocate ONCE and copy in parallel!
+        let new_verts_len: usize = per_tile_cells
+            .iter()
+            .flat_map(|v| v.iter())
+            .map(|c| c.cell_verts.len() + c.nuc_verts.len())
+            .sum();
+        let new_meas_len: usize = if new_schema_idx >= 0 {
+            per_tile_cells
+                .iter()
+                .flat_map(|v| v.iter())
+                .map(|c| c.measurements.len())
+                .sum()
+        } else {
+            0
+        };
+        let ann_verts_est: usize = live_anns
+            .iter()
+            .map(|a| a.rings.first().map_or(0, |r| r.len() * 2))
+            .sum();
+
+        // Fast bulk parallel copy of existing base buffers ONLY when preserved cells exist and
+        // dead bytes stay bounded (<= 16 MiB); otherwise compact preserved slices so repeated ROI
+        // tweaks never grow RAM unboundedly.
+        let mut preserved_objs = preserved_objs;
+        let (mut verts, mut wkb, mut meas) = if !preserved_objs.is_empty() {
+            if let Some(ref s) = old_store_opt {
+                let bv = s.verts();
+                let bw = s.wkb();
+                let bm = s.meas();
+                let mut used_v = 0usize;
+                let mut used_w = 0usize;
+                let mut used_m = 0usize;
+                for o in &preserved_objs {
+                    match o.roi_kind {
+                        ROI_NONE => {}
+                        ROI_WKB_GEOMETRY => used_w += o.roi_len as usize,
+                        _ => used_v += o.roi_len as usize,
+                    }
+                    match o.nuc_kind {
+                        ROI_NONE => {}
+                        ROI_WKB_GEOMETRY => used_w += o.nuc_len as usize,
+                        _ => used_v += o.nuc_len as usize,
+                    }
+                    if o.meas_schema_idx >= 0 {
+                        used_m += o.meas_len as usize;
+                    }
+                }
+                let dead_bytes = bv.len().saturating_sub(used_v) * 4
+                    + bw.len().saturating_sub(used_w)
+                    + bm.len().saturating_sub(used_m) * 4;
+                let near_u32 = bv.len() > (u32::MAX as usize) - 64 * 1024 * 1024
+                    || bm.len() > (u32::MAX as usize) - 64 * 1024 * 1024;
+                if dead_bytes <= 16 * 1024 * 1024 && !near_u32 {
+                    let mut v = Vec::with_capacity(bv.len() + ann_verts_est + new_verts_len);
+                    parallel_extend_f32(&mut v, bv);
+                    let mut w = Vec::with_capacity(bw.len() + 64 * 1024);
+                    w.extend_from_slice(bw);
+                    let mut m = Vec::with_capacity(bm.len() + new_meas_len);
+                    parallel_extend_f32(&mut m, bm);
+                    (v, w, m)
+                } else {
+                    let mut v = Vec::with_capacity(used_v + ann_verts_est + new_verts_len);
+                    let mut w = Vec::with_capacity(used_w + 64 * 1024);
+                    let mut m = Vec::with_capacity(used_m + new_meas_len);
+                    for o in &mut preserved_objs {
+                        match o.roi_kind {
+                            ROI_NONE => {}
+                            ROI_WKB_GEOMETRY => {
+                                let off = o.roi_off as usize;
+                                let len = o.roi_len as usize;
+                                if len > 0 && off.saturating_add(len) <= bw.len() {
+                                    o.roi_off = w.len() as u32;
+                                    w.extend_from_slice(&bw[off..off + len]);
+                                }
+                            }
+                            _ => {
+                                let off = o.roi_off as usize;
+                                let len = o.roi_len as usize;
+                                if len > 0 && off.saturating_add(len) <= bv.len() {
+                                    o.roi_off = v.len() as u32;
+                                    v.extend_from_slice(&bv[off..off + len]);
+                                }
+                            }
+                        }
+                        match o.nuc_kind {
+                            ROI_NONE => {}
+                            ROI_WKB_GEOMETRY => {
+                                let off = o.nuc_off as usize;
+                                let len = o.nuc_len as usize;
+                                if len > 0 && off.saturating_add(len) <= bw.len() {
+                                    o.nuc_off = w.len() as u32;
+                                    w.extend_from_slice(&bw[off..off + len]);
+                                }
+                            }
+                            _ => {
+                                let off = o.nuc_off as usize;
+                                let len = o.nuc_len as usize;
+                                if len > 0 && off.saturating_add(len) <= bv.len() {
+                                    o.nuc_off = v.len() as u32;
+                                    v.extend_from_slice(&bv[off..off + len]);
+                                }
+                            }
+                        }
+                        if o.meas_schema_idx >= 0 && o.meas_len > 0 {
+                            let off = o.meas_off as usize;
+                            let len = o.meas_len as usize;
+                            if off.saturating_add(len) <= bm.len() {
+                                o.meas_off = m.len() as u32;
+                                m.extend_from_slice(&bm[off..off + len]);
+                            }
+                        }
+                    }
+                    (v, w, m)
+                }
+            } else {
+                (
+                    Vec::with_capacity(ann_verts_est + new_verts_len),
+                    Vec::new(),
+                    Vec::with_capacity(new_meas_len),
+                )
+            }
+        } else {
+            (
+                Vec::with_capacity(ann_verts_est + new_verts_len),
+                Vec::new(),
+                Vec::with_capacity(new_meas_len),
+            )
+        };
+
+        let mut objects: Vec<CompactObject> =
+            Vec::with_capacity(1 + live_anns.len() + preserved_objs.len() + detected_count);
 
         // Root object (index 0)
         let (root_hi, root_lo) = old_store_opt
@@ -652,82 +1052,8 @@ impl SlideManager {
             });
         }
 
-        // Preserve existing detections/cells outside the replaced target scope (or all if !replace_existing)
-        if let Some(ref s) = old_store_opt {
-            let keep_some_existing = !req.replace_existing || !matches!(scope, TargetScope::WholeSlide);
-            if keep_some_existing {
-                let old_objs = s.objects();
-                let old_verts = s.verts();
-                let old_wkb = s.wkb();
-                let old_meas = s.meas();
-                let has_ov = live_overrides.len() == old_objs.len();
-                for (i, o) in old_objs.iter().enumerate() {
-                    if o.kind == KIND_ROOT || o.kind == KIND_ANNOTATION {
-                        continue;
-                    }
-                    if req.replace_existing && object_in_scope(o, &scope) {
-                        continue;
-                    }
-                    let mut copy = *o;
-                    copy.parent_idx = 0;
-                    if has_ov {
-                        copy.class_idx = live_overrides[i];
-                    }
-                    match o.roi_kind {
-                        ROI_NONE => {}
-                        ROI_WKB_GEOMETRY => {
-                            let off = o.roi_off as usize;
-                            let len = o.roi_len as usize;
-                            if len > 0 && off.saturating_add(len) <= old_wkb.len() {
-                                copy.roi_off = u32::try_from(wkb.len())
-                                    .map_err(|_| "WKB buffer overflow".to_string())?;
-                                wkb.extend_from_slice(&old_wkb[off..off + len]);
-                            }
-                        }
-                        _ => {
-                            let off = o.roi_off as usize;
-                            let len = o.roi_len as usize;
-                            if len > 0 && off.saturating_add(len) <= old_verts.len() {
-                                copy.roi_off = u32::try_from(verts.len())
-                                    .map_err(|_| "vertex buffer overflow".to_string())?;
-                                verts.extend_from_slice(&old_verts[off..off + len]);
-                            }
-                        }
-                    }
-                    match o.nuc_kind {
-                        ROI_NONE => {}
-                        ROI_WKB_GEOMETRY => {
-                            let off = o.nuc_off as usize;
-                            let len = o.nuc_len as usize;
-                            if len > 0 && off.saturating_add(len) <= old_wkb.len() {
-                                copy.nuc_off = u32::try_from(wkb.len())
-                                    .map_err(|_| "WKB buffer overflow".to_string())?;
-                                wkb.extend_from_slice(&old_wkb[off..off + len]);
-                            }
-                        }
-                        _ => {
-                            let off = o.nuc_off as usize;
-                            let len = o.nuc_len as usize;
-                            if len > 0 && off.saturating_add(len) <= old_verts.len() {
-                                copy.nuc_off = u32::try_from(verts.len())
-                                    .map_err(|_| "vertex buffer overflow".to_string())?;
-                                verts.extend_from_slice(&old_verts[off..off + len]);
-                            }
-                        }
-                    }
-                    if o.meas_schema_idx >= 0 && o.meas_len > 0 {
-                        let off = o.meas_off as usize;
-                        let len = o.meas_len as usize;
-                        if off.saturating_add(len) <= old_meas.len() {
-                            copy.meas_off = u32::try_from(meas.len())
-                                .map_err(|_| "measurement buffer overflow".to_string())?;
-                            meas.extend_from_slice(&old_meas[off..off + len]);
-                        }
-                    }
-                    objects.push(copy);
-                }
-            }
-        }
+        // Preserved detections/cells (offsets already point cleanly into `verts`/`wkb`/`meas`!)
+        objects.extend_from_slice(&preserved_objs);
 
         // Append newly detected cells
         for tile_cells in per_tile_cells {
@@ -798,58 +1124,31 @@ impl SlideManager {
         new_meta.measSchemas = meas_schemas;
         let meta_bytes = serde_json::to_vec(&new_meta).unwrap_or_else(|_| b"{}".to_vec());
 
-        // Write live store to a staging file in cache dir (automatically cleaned on next detect/save)
-        let stage_dir = cache::cache_root()
-            .map(|r| r.join("qpdata"))
-            .unwrap_or_else(|| self.data_dir.clone());
-        let _ = fs::create_dir_all(&stage_dir);
-        static DETECT_LIVE_SEQ: AtomicU64 = AtomicU64::new(1);
-        let live_qprust = stage_dir.join(format!(
-            "detect_live_{}_{}.qprust",
-            std::process::id(),
-            DETECT_LIVE_SEQ.fetch_add(1, Ordering::Relaxed)
+        // Zero-disk-I/O in-memory `QpRustStore`!
+        let new_store = Arc::new(QpRustStore::from_in_memory(
+            meta_bytes,
+            objects,
+            verts,
+            wkb,
+            meas,
         ));
-        write_store_file_rust(
-            &live_qprust,
-            0,
-            0,
-            &meta_bytes,
-            &objects,
-            &verts,
-            &wkb,
-            &meas,
-        )?;
-        let new_store = Arc::new(QpRustStore::open(&live_qprust, 0, 0)?);
 
         // Swap atomically under canonical lock order (`store -> store_meta -> qprust_path -> live -> counts_cache`)
-        let old_temp_path: Option<PathBuf> = {
+        {
             let mut s_lock = slide.store.write();
             let mut m_lock = slide.store_meta.write();
             let mut p_lock = slide.qprust_path.write();
             let mut live = slide.live.write();
-            let prev_path = p_lock.clone();
             *s_lock = Some(Arc::clone(&new_store));
             *m_lock = new_meta;
-            *p_lock = Some(live_qprust);
+            *p_lock = None;
             live.object_class_overrides.clear();
             live.object_class_overrides.shrink_to_fit();
             live.dirty = true;
             live.edit_gen = live.edit_gen.wrapping_add(1);
             *slide.counts_cache.write() = None;
-            prev_path
-        };
-
-        // Drop our old reference before attempting to remove superseded temp file
-        drop(old_store_opt);
-        if let Some(prev) = old_temp_path {
-            if prev
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.starts_with("detect_live_"))
-            {
-                let _ = fs::remove_file(prev);
-            }
         }
+        drop(old_store_opt);
 
         // Warm R*-tree in background so immediate hit-test / vector overlay is instant
         let bg_store = Arc::clone(&new_store);
@@ -872,9 +1171,147 @@ impl SlideManager {
     }
 }
 
+/// Parallel multi-threaded bulk copy for large `f32` slices (reaches ~35+ GB/s on DDR4 workstations).
+fn parallel_extend_f32(dst: &mut Vec<f32>, src: &[f32]) {
+    if src.is_empty() {
+        return;
+    }
+    if src.len() < 262_144 {
+        dst.extend_from_slice(src);
+        return;
+    }
+    let start = dst.len();
+    dst.resize(start + src.len(), 0.0);
+    dst[start..]
+        .par_chunks_mut(262_144)
+        .zip(src.par_chunks(262_144))
+        .for_each(|(d, s)| d.copy_from_slice(s));
+}
+
 // ============================================================================
-// Tile Pixel Extraction & Polygon Scanline Rasterization Helpers
+// Zero-Copy Foreground Channel Sampling & Tile Pixel Extraction Helpers
 // ============================================================================
+
+#[inline]
+fn sample_fg_channel_from_tiles(
+    local_tiles: &[Option<&RawTileArcs>],
+    ch_idx: usize,
+    fg_locs: &[(u16, u32)],
+    out_vals: &mut [f32],
+    lut: &[f32; 65536],
+) {
+    // Common fast path: all tiles in the local grid share the same pixel type (`f16` or `f32`)
+    let Some(first_arcs) = local_tiles.iter().flatten().next().copied() else {
+        out_vals.fill(f32::NAN);
+        return;
+    };
+    if !first_arcs.is_rgb {
+        let mut planes: [Option<&[u8]>; 16] = [None; 16];
+        let use_stack = local_tiles.len() <= planes.len();
+        if use_stack {
+            for (i, t) in local_tiles.iter().enumerate() {
+                if let Some(a) = t {
+                    planes[i] = a.planes.get(ch_idx).map(|p| p.as_slice());
+                }
+            }
+        }
+        match first_arcs.pixel_type_code {
+            PIXEL_FLOAT16 if use_stack => {
+                for (dst, &(slot, off)) in out_vals.iter_mut().zip(fg_locs.iter()) {
+                    if let Some(bytes) = planes.get(slot as usize).and_then(|&p| p) {
+                        let o = (off as usize) * 2;
+                        if o + 2 <= bytes.len() {
+                            let bits = u16::from_ne_bytes(unsafe {
+                                [*bytes.get_unchecked(o), *bytes.get_unchecked(o + 1)]
+                            });
+                            *dst = unsafe { *lut.get_unchecked(bits as usize) };
+                            continue;
+                        }
+                    }
+                    *dst = f32::NAN;
+                }
+                return;
+            }
+            PIXEL_FLOAT32 if use_stack => {
+                for (dst, &(slot, off)) in out_vals.iter_mut().zip(fg_locs.iter()) {
+                    if let Some(bytes) = planes.get(slot as usize).and_then(|&p| p) {
+                        let o = (off as usize) * 4;
+                        if o + 4 <= bytes.len() {
+                            *dst = f32::from_ne_bytes(unsafe {
+                                [
+                                    *bytes.get_unchecked(o),
+                                    *bytes.get_unchecked(o + 1),
+                                    *bytes.get_unchecked(o + 2),
+                                    *bytes.get_unchecked(o + 3),
+                                ]
+                            });
+                            continue;
+                        }
+                    }
+                    *dst = f32::NAN;
+                }
+                return;
+            }
+            _ => {}
+        }
+    }
+
+    // Generic fallback for RGB, UINT16, UINT8, or >16 local tile grids
+    for (dst, &(slot, off)) in out_vals.iter_mut().zip(fg_locs.iter()) {
+        let Some(Some(arcs)) = local_tiles.get(slot as usize) else {
+            *dst = f32::NAN;
+            continue;
+        };
+        if arcs.is_rgb {
+            let Some(plane) = arcs.planes.first() else { *dst = f32::NAN; continue; };
+            let bpp = (arcs.bytes_per_sample as usize).max(1);
+            let n_px = (arcs.width as usize) * (arcs.height as usize);
+            let stride: usize = if plane.len() >= n_px * 3 * bpp { 3 } else { 1 };
+            let ch = ch_idx.min(stride.saturating_sub(1));
+            let o = ((off as usize) * stride + ch) * bpp;
+            *dst = if bpp == 1 && o < plane.len() {
+                plane[o] as f32
+            } else if bpp == 2 && o + 2 <= plane.len() {
+                u16::from_ne_bytes([plane[o], plane[o + 1]]) as f32
+            } else {
+                f32::NAN
+            };
+            continue;
+        }
+        let Some(bytes) = arcs.planes.get(ch_idx).map(|p| p.as_slice()) else {
+            *dst = f32::NAN;
+            continue;
+        };
+        *dst = match arcs.pixel_type_code {
+            PIXEL_FLOAT32 => {
+                let o = (off as usize) * 4;
+                if o + 4 <= bytes.len() {
+                    f32::from_ne_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]])
+                } else {
+                    f32::NAN
+                }
+            }
+            PIXEL_FLOAT16 => {
+                let o = (off as usize) * 2;
+                if o + 2 <= bytes.len() {
+                    lut[u16::from_ne_bytes([bytes[o], bytes[o + 1]]) as usize]
+                } else {
+                    f32::NAN
+                }
+            }
+            PIXEL_UINT16 => {
+                let o = (off as usize) * 2;
+                if o + 2 <= bytes.len() {
+                    u16::from_ne_bytes([bytes[o], bytes[o + 1]]) as f32
+                } else {
+                    f32::NAN
+                }
+            }
+            PIXEL_UINT8 => bytes.get(off as usize).map_or(f32::NAN, |&b| b as f32),
+            _ => f32::NAN,
+        };
+    }
+}
 
 #[allow(clippy::too_many_arguments)]
 fn copy_tile_channel_to_f32(
@@ -890,6 +1327,7 @@ fn copy_tile_channel_to_f32(
     dst_w: usize,
     dx0: usize,
     dy0: usize,
+    lut: &[f32; 65536],
 ) {
     if arcs.is_rgb {
         let Some(plane) = arcs.planes.first() else { return };
@@ -940,7 +1378,8 @@ fn copy_tile_channel_to_f32(
                 }
                 for c in 0..copy_w {
                     let o = src_base + c * 2;
-                    dst[dst_base + c] = f16_bits_to_f32(u16::from_ne_bytes([bytes[o], bytes[o + 1]]));
+                    let bits = u16::from_ne_bytes([bytes[o], bytes[o + 1]]);
+                    dst[dst_base + c] = unsafe { *lut.get_unchecked(bits as usize) };
                 }
             }
         }
@@ -1089,7 +1528,6 @@ fn rasterize_annotations_mask(
         {
             continue;
         }
-        // Collect only edges whose vertical span overlaps `[tile_fy0, tile_fy1]`
         let mut edges: Vec<(f64, f64, f64, f64)> = Vec::new();
         for ring in &ann.rings {
             let n = ring.len();
@@ -1139,24 +1577,4 @@ fn rasterize_annotations_mask(
         }
     }
     mask
-}
-
-fn object_in_scope(o: &CompactObject, scope: &TargetScope) -> bool {
-    match scope {
-        TargetScope::WholeSlide => true,
-        TargetScope::Rect(r) => {
-            let x0 = r[0].min(r[2]) as f32;
-            let y0 = r[1].min(r[3]) as f32;
-            let x1 = r[0].max(r[2]) as f32;
-            let y1 = r[1].max(r[3]) as f32;
-            o.centroid_x >= x0 && o.centroid_x <= x1 && o.centroid_y >= y0 && o.centroid_y <= y1
-        }
-        TargetScope::Annotations(anns) => anns.iter().any(|a| {
-            o.centroid_x >= a.bbox[0]
-                && o.centroid_x <= a.bbox[2]
-                && o.centroid_y >= a.bbox[1]
-                && o.centroid_y <= a.bbox[3]
-                && point_in_rings(o.centroid_x, o.centroid_y, &a.rings)
-        }),
-    }
 }

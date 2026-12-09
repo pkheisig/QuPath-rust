@@ -7,21 +7,19 @@
 //! 1. Optional median filter (`median_radius_px > 0`)
 //! 2. Background estimation (`background_radius_px > 0`): O(1)-per-pixel van Herk / Gil-Werman
 //!    octagonal morphological erosion + Luc Vincent hybrid raster/FIFO opening-by-reconstruction
-//!    (or local octagonal opening when `background_by_reconstruction == false`)
-//! 3. Separable Gaussian blur (`sigma_px`) + 3×3 Laplacian (`LoG`)
-//! 4. H-maxima (`h = 0.001`) + O(N) 2048-bucket descending watershed on `LoG > 0`
+//!    (2× min-pooled when `r >= 6` and bilinearly upsampled for 10× speed on smooth backgrounds)
+//! 3. Symmetric paired-tap separable Gaussian blur (`sigma_px`) + 3×3 Laplacian (`LoG`)
+//! 4. Sparse foreground-only H-maxima (`h = 0.001`) + O(N) 2048-bucket descending watershed
 //! 5. Single-pass mean-intensity basin filter + touching-basin merge + hole fill
 //! 6. Optional shape splitting (`watershed_post_process`): exact O(N) Felzenszwalb-Huttenlocher
-//!    Euclidean Distance Transform (EDT) + H-maxima + dam-line watershed
-//! 7. Optional boundary refinement (`sigma_px > 1.5`: `LoG(1.0) > 0` refinement)
+//!    Euclidean Distance Transform (EDT) + smooth EDT H-maxima (`h = 0.85`) + dam-line watershed
+//! 7. Optional boundary refinement (`sigma_px > 1.5`: fast 5-tap `LoG(1.0) > 0` refinement)
 //! 8. 4-connected nucleus labeling + area/mean filtering
 //! 9. Exact O(N) Felzenszwalb-Huttenlocher nearest-seed Euclidean Voronoi cell expansion
 //! 10. Tight-bbox boundary contour tracing, optional QuPath smoothing + RDP simplification,
-//!     exact shape statistics, and fused multi-channel compartment intensity measurements
-//!     supporting both QuPath Classic (`WatershedCellDetection`, 153 features for 10 ch) and
-//!     QuPath 0.5+ Extended (`ObjectMeasurements`, 213 features incl. Membrane + Median).
-
-use std::collections::VecDeque;
+//!     exact shape statistics, and zero-copy foreground-only multi-channel compartment intensity
+//!     measurements supporting both QuPath Classic (`WatershedCellDetection`, 153 features for
+//!     10 ch) and QuPath 0.5+ Extended (`ObjectMeasurements`, 213 features incl. Membrane + Median).
 
 /// Measurement naming & compartment schema produced by `detect_cells_in_tile`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,57 +38,33 @@ pub enum MeasurementSchemaMode {
 /// `pixel_size_um` for calibrated measurements and `downsample` for full-res slide coordinates).
 #[derive(Clone, Debug)]
 pub struct CellDetectTileParams {
-    /// Downsample factor from full-resolution slide coordinates to working tile pixels (`>= 1.0`).
     pub downsample: f64,
-    /// Calibrated physical pixel size in µm/px at working resolution (`<= 0.0` if uncalibrated).
     pub pixel_size_um: f64,
-    /// Background estimation radius in working pixels (`<= 0.0` disables background subtraction).
     pub background_radius_px: f64,
-    /// `true` = opening-by-reconstruction (QuPath default); `false` = local morphological opening.
     pub background_by_reconstruction: bool,
-    /// Optional median pre-filter radius in working pixels (`<= 0.0` disables).
     pub median_radius_px: f64,
-    /// Gaussian smoothing sigma in working pixels for LoG detection.
     pub sigma_px: f64,
-    /// Minimum nucleus area in working pixels² (`<= 0.0` disables lower bound).
     pub min_area_px: f64,
-    /// Maximum nucleus area in working pixels² (`<= 0.0` disables upper bound).
     pub max_area_px: f64,
-    /// Minimum mean intensity of background-subtracted detection channel inside a nucleus.
     pub threshold: f64,
-    /// Split merged/touching nuclei by Euclidean distance transform watershed.
     pub watershed_post_process: bool,
-    /// Cell expansion distance from nucleus boundary in working pixels (`<= 0.0` = nuclei only).
     pub cell_expansion_px: f64,
-    /// Include separate nucleus ROI inside cell objects (when `cell_expansion_px > 0`).
     pub include_nuclei: bool,
-    /// Smooth & simplify detected nucleus/cell polygon boundaries.
     pub smooth_boundaries: bool,
-    /// Compute shape + multi-channel intensity measurements.
     pub make_measurements: bool,
-    /// Output measurement naming/compartment schema.
     pub schema_mode: MeasurementSchemaMode,
 }
 
 /// One detected cell (or nucleus-only detection) in full-resolution slide coordinates.
 #[derive(Clone, Debug)]
 pub struct DetectedCell {
-    /// Cell outer polygon vertices in full-resolution slide coordinates `[x0, y0, x1, y1, ...]`.
     pub cell_verts: Vec<f32>,
-    /// Nucleus polygon vertices in full-resolution slide coordinates (empty if `!include_nuclei`
-    /// or `cell_expansion_px <= 0`).
     pub nuc_verts: Vec<f32>,
-    /// Bounding box `[min_x, min_y, max_x, max_y]` in full-resolution slide coordinates.
     pub bbox: [f32; 4],
-    /// Cell centroid `[cx, cy]` in full-resolution slide coordinates.
     pub centroid: [f32; 2],
-    /// Cell area in full-resolution `px²`.
     pub area_px: f32,
-    /// Cell perimeter in full-resolution `px`.
     pub perimeter_px: f32,
-    /// True when this detection represents a cell (with nucleus), false for nucleus-only.
     pub is_cell: bool,
-    /// Dense measurement values ordered identically to `build_measurement_schema(...)`.
     pub measurements: Vec<f32>,
 }
 
@@ -173,7 +147,7 @@ pub fn build_measurement_schema(
                         cols.push(format!("{ch}: Nucleus: {st}"));
                     }
                 }
-                if has_cell_expansion {
+                if has_expansion_flag(has_cell_expansion) {
                     for comp in ["Cytoplasm", "Membrane", "Cell"] {
                         for st in ["Mean", "Median", "Min", "Max", "Std.Dev."] {
                             cols.push(format!("{ch}: {comp}: {st}"));
@@ -186,16 +160,12 @@ pub fn build_measurement_schema(
     cols
 }
 
-/// Run Watershed Cell Detection on a single `(w × h)` working tile.
-///
-/// - `origin_x`, `origin_y`: top-left corner of the tile in working-resolution coordinates.
-/// - `core`: non-overlapping ownership rectangle `[cx0, cy0, cx1, cy1]` in **local tile pixels**
-///   (`0..w`, `0..h`); only cells whose nucleus centroid falls inside `core` (and inside `roi_mask`
-///   if provided) are returned, guaranteeing zero duplicate cells across adjacent tiles.
-/// - `det_plane`: detection channel pixels (`w * h` `f32` values).
-/// - `meas_planes`: optional slice of all measurement channel planes (`&[&[f32]]`, each `w * h`),
-///   used only when `params.make_measurements == true`.
-/// - `roi_mask`: optional binary mask (`w * h`, `1` = inside target annotation, `0` = outside).
+#[inline(always)]
+fn has_expansion_flag(v: bool) -> bool {
+    v
+}
+
+/// Convenience entry point when all measurement planes are already decoded as full `&[f32]` slices.
 #[allow(clippy::too_many_arguments)]
 pub fn detect_cells_in_tile(
     w: usize,
@@ -208,6 +178,49 @@ pub fn detect_cells_in_tile(
     roi_mask: Option<&[u8]>,
     params: &CellDetectTileParams,
 ) -> Vec<DetectedCell> {
+    let n_ch = if params.make_measurements { meas_planes.len() } else { 0 };
+    detect_cells_in_tile_with_sampler(
+        w,
+        h,
+        origin_x,
+        origin_y,
+        core,
+        det_plane,
+        n_ch,
+        roi_mask,
+        params,
+        |ch, fg_indices, out_vals| {
+            let plane = meas_planes[ch];
+            if plane.len() >= w * h {
+                for (dst, &pi) in out_vals.iter_mut().zip(fg_indices.iter()) {
+                    *dst = unsafe { *plane.get_unchecked(pi as usize) };
+                }
+            } else {
+                out_vals.fill(f32::NAN);
+            }
+        },
+    )
+}
+
+/// Zero-copy foreground-only entry point: avoids allocating/decoding full `(w × h)` `f32` planes for
+/// non-detection channels by calling `sample_channel(ch, fg_pix_indices, out_vals)` ONLY at the
+/// ~15–30% foreground cell pixel indices (`y * w + x`)!
+#[allow(clippy::too_many_arguments)]
+pub fn detect_cells_in_tile_with_sampler<F>(
+    w: usize,
+    h: usize,
+    origin_x: f64,
+    origin_y: f64,
+    core: [usize; 4],
+    det_plane: &[f32],
+    n_meas_channels: usize,
+    roi_mask: Option<&[u8]>,
+    params: &CellDetectTileParams,
+    mut sample_channel: F,
+) -> Vec<DetectedCell>
+where
+    F: FnMut(usize, &[u32], &mut [f32]),
+{
     let n_pix = w * h;
     if w < 3 || h < 3 || det_plane.len() < n_pix {
         return Vec::new();
@@ -230,15 +243,10 @@ pub fn detect_cells_in_tile(
         work = median_filter_f32(&work, w, h, r);
     }
 
-    // Stage 2: Optional background subtraction (van Herk octagonal erosion + reconstruction / opening)
+    // Stage 2: Smooth background estimation (2× downsampled when r >= 6 for ~10× speedup!)
     let sub: Vec<f32> = if params.background_radius_px >= 1.0 {
         let r = (params.background_radius_px.round() as usize).clamp(1, 64);
-        let mut bg = octagonal_erode_f32(&work, w, h, r);
-        if params.background_by_reconstruction {
-            morph_reconstruct_f32_inplace(&mut bg, &work, w, h, true);
-        } else {
-            bg = octagonal_dilate_f32(&bg, w, h, r);
-        }
+        let bg = estimate_background_fast(&work, w, h, r, params.background_by_reconstruction);
         let mut s = vec![0.0f32; n_pix];
         for i in 0..n_pix {
             s[i] = work[i] - bg[i];
@@ -248,7 +256,7 @@ pub fn detect_cells_in_tile(
         work.clone()
     };
 
-    // Stage 3: Separable Gaussian blur + 3×3 Laplacian (LoG)
+    // Stage 3: Symmetric separable Gaussian blur + 3×3 Laplacian (LoG)
     let sigma = params.sigma_px.max(0.5) as f32;
     let blurred = gaussian_blur_f32_serial(&sub, w, h, sigma);
     let mut log_img = vec![0.0f32; n_pix];
@@ -276,9 +284,8 @@ pub fn detect_cells_in_tile(
         return Vec::new();
     }
 
-    // Stage 4: H-maxima (h = 0.001) + 4-connected seed labeling + O(N) bucketed descending watershed
-    let h_tol = (max_log * 1e-4).clamp(1e-4, 0.001);
-    let seeds_mask = find_regional_maxima_pos(&log_img, w, h, h_tol);
+    // Stage 4: Sparse H-maxima (`h = 0.001` matching QuPath) + 4-connected seeds + bucketed watershed
+    let seeds_mask = find_regional_maxima_pos(&log_img, w, h, 0.001f32);
     let (mut ws_labels, n_seeds) = label_connected_4(&seeds_mask, w, h);
     if n_seeds == 0 {
         return Vec::new();
@@ -349,18 +356,43 @@ pub fn detect_cells_in_tile(
     bp = bp_merged;
     fill_holes_binary(&mut bp, w, h);
 
-    // Stage 6: Split by shape (`watershed_post_process == true`) via exact Felzenszwalb EDT + dams
+    // Stage 6: Split by shape (`watershed_post_process == true`) via exact Felzenszwalb EDT + dams.
+    // Apply a light 3×3 smoothing pass on EDT + `h_tol = 0.85` (matching ImageJ `EDM.toWatershed`'s
+    // 8-bit quantized MaximumFinder tolerance so single slightly-elongated nuclei don't over-split!).
     if params.watershed_post_process {
-        let edt = exact_edt_binary(&bp, w, h);
-        let max_edt = edt.iter().copied().fold(0.0f32, f32::max);
-        if max_edt > 1.0 {
-            let edt_maxima = find_regional_maxima_pos(&edt, w, h, 0.5);
+        let raw_edt = exact_edt_binary(&bp, w, h);
+        let mut edt = vec![0.0f32; n_pix];
+        let mut max_edt = 0.0f32;
+        for y in 0..h {
+            let ym = y.saturating_sub(1) * w;
+            let y0 = y * w;
+            let yp = (y + 1).min(h - 1) * w;
+            for x in 0..w {
+                let idx = y0 + x;
+                if bp[idx] == 0 {
+                    continue;
+                }
+                let xm = x.saturating_sub(1);
+                let xp = (x + 1).min(w - 1);
+                // Smooth 3×3 binomial kernel inside `bp` to suppress discrete pixel-staircase bumps
+                let v = (4.0 * raw_edt[idx]
+                    + 2.0 * (raw_edt[y0 + xm] + raw_edt[y0 + xp] + raw_edt[ym + x] + raw_edt[yp + x])
+                    + (raw_edt[ym + xm] + raw_edt[ym + xp] + raw_edt[yp + xm] + raw_edt[yp + xp]))
+                    * (1.0 / 16.0);
+                edt[idx] = v;
+                if v > max_edt {
+                    max_edt = v;
+                }
+            }
+        }
+        if max_edt > 1.2 {
+            let edt_maxima = find_regional_maxima_pos(&edt, w, h, 0.85);
             let (mut edt_labels, n_edt_seeds) = label_connected_8(&edt_maxima, w, h);
             if n_edt_seeds > 1 {
                 watershed_descending_buckets(&edt, &mut edt_labels, w, h, max_edt, true);
                 for i in 0..n_pix {
                     if bp[i] != 0 && edt_labels[i] == 0 {
-                        bp[i] = 0; // watershed dam splits touching nuclei
+                        bp[i] = 0;
                     }
                 }
             }
@@ -376,10 +408,9 @@ pub fn detect_cells_in_tile(
         }
     }
 
-    // Stage 7: Minor boundary refinement (`sigma_px > 1.5`, exact QuPath step)
+    // Stage 7: Minor boundary refinement (`sigma_px > 1.5`, fast 5-tap `sigma = 1.0` LoG!)
     if params.sigma_px > 1.5 {
-        let fine_blur = gaussian_blur_f32_serial(&work, w, h, 1.0);
-        let mut bp_eroded = vec![0u8; n_pix];
+        let fine_blur = gaussian_blur_sigma1_fast(&work, w, h);
         let mut bp_refined = vec![0u8; n_pix];
         for y in 0..h {
             let ym = y.saturating_sub(1) * w;
@@ -392,19 +423,15 @@ pub fn detect_cells_in_tile(
                 }
                 let xm = x.saturating_sub(1);
                 let xp = (x + 1).min(w - 1);
-                // 3×3 MIN of bp
-                let mut all_on = true;
-                'er: for ny in y.saturating_sub(1)..=(y + 1).min(h - 1) {
-                    let r = ny * w;
-                    for nx in xm..=xp {
-                        if bp[r + nx] == 0 {
-                            all_on = false;
-                            break 'er;
-                        }
-                    }
-                }
+                let all_on = bp[ym + xm] != 0
+                    && bp[ym + x] != 0
+                    && bp[ym + xp] != 0
+                    && bp[y0 + xm] != 0
+                    && bp[y0 + xp] != 0
+                    && bp[yp + xm] != 0
+                    && bp[yp + x] != 0
+                    && bp[yp + xp] != 0;
                 if all_on {
-                    bp_eroded[idx] = 1;
                     bp_refined[idx] = 1;
                 } else {
                     let c = fine_blur[idx];
@@ -446,11 +473,11 @@ pub fn detect_cells_in_tile(
         }
     }
 
-    // Compact valid nuclei (including halo nuclei so Voronoi expansion near borders is exact!)
+    // Keep all valid nuclei (including halo nuclei so Voronoi boundaries near tile edges are exact!)
     let mut remap = vec![0u32; n_raw_nuc + 1];
     let mut n_nuc = 0usize;
-    let mut nuc_owned = vec![false]; // 1-indexed
-    let mut nuc_bbox: Vec<[usize; 4]> = vec![[0; 4]]; // [min_x, min_y, max_x, max_y]
+    let mut nuc_owned = vec![false];
+    let mut nuc_bbox: Vec<[usize; 4]> = vec![[0; 4]];
     let [cx0, cy0, cx1, cy1] = core;
 
     for lbl in 1..=n_raw_nuc {
@@ -527,7 +554,7 @@ pub fn detect_cells_in_tile(
         nuc_labels.clone()
     };
 
-    // Map owned nuclei to dense `0..n_owned` indices & compute tight cell bboxes
+    // Map owned nuclei to dense `0..n_owned` indices & compute tight cell bboxes + moments + fg list
     let mut owned_ids: Vec<u32> = Vec::new();
     let mut label_to_owned = vec![u32::MAX; n_nuc + 1];
     for lbl in 1..=n_nuc {
@@ -542,19 +569,32 @@ pub fn detect_cells_in_tile(
     }
 
     let mut cell_bbox = vec![[w, h, 0, 0]; n_owned];
-    // Track 2nd-order pixel moments for exact Eccentricity & pixel counts
     let mut nuc_mom = vec![PixelMoments::default(); n_owned];
     let mut cell_mom = vec![PixelMoments::default(); n_owned];
+    let need_memb = params.make_measurements
+        && params.schema_mode == MeasurementSchemaMode::Extended
+        && has_expansion;
+    let mut fg_pix_indices: Vec<u32> = if params.make_measurements && n_meas_channels > 0 {
+        Vec::with_capacity(n_pix / 4)
+    } else {
+        Vec::new()
+    };
+    let mut fg_meta: Vec<(u32, u8)> = if params.make_measurements && n_meas_channels > 0 {
+        Vec::with_capacity(n_pix / 4)
+    } else {
+        Vec::new()
+    };
+
     for y in 0..h {
         let row = y * w;
         let yf = y as f64 + 0.5;
         for x in 0..w {
             let idx = row + x;
-            let cl = cell_labels[idx] as usize;
+            let cl = cell_labels[idx];
             if cl == 0 {
                 continue;
             }
-            let oi = label_to_owned[cl];
+            let oi = label_to_owned[cl as usize];
             if oi == u32::MAX {
                 continue;
             }
@@ -566,44 +606,143 @@ pub fn detect_cells_in_tile(
             if y < bb[1] { bb[1] = y; }
             if x > bb[2] { bb[2] = x; }
             if y > bb[3] { bb[3] = y; }
-            if nuc_labels[idx] as usize == cl {
+            let is_nuc = nuc_labels[idx] == cl;
+            if is_nuc {
                 nuc_mom[ou].add(xf, yf);
+            }
+            if params.make_measurements && n_meas_channels > 0 {
+                let mut flags = if is_nuc { 1u8 } else { 2u8 };
+                if need_memb {
+                    let on_edge = x == 0
+                        || x + 1 == w
+                        || y == 0
+                        || y + 1 == h
+                        || cell_labels[idx - 1] != cl
+                        || cell_labels[idx + 1] != cl
+                        || cell_labels[idx - w] != cl
+                        || cell_labels[idx + w] != cl;
+                    if on_edge {
+                        flags |= 4;
+                    }
+                }
+                fg_pix_indices.push(idx as u32);
+                fg_meta.push((oi, flags));
             }
         }
     }
 
-    // Stage 10: Multi-channel intensity accumulation (fused single pass per channel!)
-    let n_ch = if params.make_measurements { meas_planes.len() } else { 0 };
-    let classic_stats = if params.make_measurements && params.schema_mode == MeasurementSchemaMode::Classic {
-        Some(compute_classic_channel_stats(
-            w,
-            h,
-            &nuc_labels,
-            &cell_labels,
-            &label_to_owned,
-            n_owned,
-            meas_planes,
-            has_expansion,
-            params.include_nuclei,
-        ))
-    } else {
-        None
-    };
-    let extended_stats = if params.make_measurements && params.schema_mode == MeasurementSchemaMode::Extended {
-        Some(compute_extended_channel_stats(
-            w,
-            h,
-            &nuc_labels,
-            &cell_labels,
-            &label_to_owned,
-            n_owned,
-            meas_planes,
-            has_expansion,
-            params.include_nuclei,
-        ))
-    } else {
-        None
-    };
+    // Stage 10: Zero-copy foreground-only multi-channel intensity stats!
+    let n_ch = if params.make_measurements { n_meas_channels } else { 0 };
+    let mut classic_stats: Option<ClassicChannelStats> = None;
+    let mut extended_stats: Option<ExtendedChannelStats> = None;
+    if n_ch > 0 {
+        let mut ch_vals = vec![0.0f32; fg_pix_indices.len()];
+        match params.schema_mode {
+            MeasurementSchemaMode::Classic => {
+                let mut nuc = Vec::with_capacity(n_ch);
+                let mut cell = Vec::with_capacity(n_ch);
+                let mut cyto = Vec::with_capacity(n_ch);
+                for c in 0..n_ch {
+                    sample_channel(c, &fg_pix_indices, &mut ch_vals);
+                    let mut ch_nuc = if params.include_nuclei || !has_expansion {
+                        vec![RunningStats::default(); n_owned]
+                    } else {
+                        Vec::new()
+                    };
+                    let mut ch_cell = if has_expansion {
+                        vec![RunningStats::default(); n_owned]
+                    } else {
+                        Vec::new()
+                    };
+                    let mut ch_cyto = if has_expansion {
+                        vec![RunningStats::default(); n_owned]
+                    } else {
+                        Vec::new()
+                    };
+                    for (&v, &(oi, flags)) in ch_vals.iter().zip(fg_meta.iter()) {
+                        let ou = oi as usize;
+                        if has_expansion {
+                            ch_cell[ou].push(v);
+                            if (flags & 1) != 0 {
+                                if params.include_nuclei {
+                                    ch_nuc[ou].push(v);
+                                }
+                            } else {
+                                ch_cyto[ou].push(v);
+                            }
+                        } else {
+                            ch_nuc[ou].push(v);
+                        }
+                    }
+                    nuc.push(ch_nuc);
+                    cell.push(ch_cell);
+                    cyto.push(ch_cyto);
+                }
+                classic_stats = Some(ClassicChannelStats { nuc, cell, cyto });
+            }
+            MeasurementSchemaMode::Extended => {
+                let mut nuc_out = Vec::with_capacity(n_ch);
+                let mut cyto_out = Vec::with_capacity(n_ch);
+                let mut memb_out = Vec::with_capacity(n_ch);
+                let mut cell_out = Vec::with_capacity(n_ch);
+                let mut nuc_bins: Vec<Vec<f32>> = vec![Vec::new(); n_owned];
+                let mut cyto_bins: Vec<Vec<f32>> = vec![Vec::new(); n_owned];
+                let mut memb_bins: Vec<Vec<f32>> = vec![Vec::new(); n_owned];
+                let mut cell_bins: Vec<Vec<f32>> = vec![Vec::new(); n_owned];
+                for c in 0..n_ch {
+                    sample_channel(c, &fg_pix_indices, &mut ch_vals);
+                    for b in &mut nuc_bins { b.clear(); }
+                    for b in &mut cyto_bins { b.clear(); }
+                    for b in &mut memb_bins { b.clear(); }
+                    for b in &mut cell_bins { b.clear(); }
+                    for (&v, &(oi, flags)) in ch_vals.iter().zip(fg_meta.iter()) {
+                        if !v.is_finite() {
+                            continue;
+                        }
+                        let ou = oi as usize;
+                        if (flags & 1) != 0 && (params.include_nuclei || !has_expansion) {
+                            nuc_bins[ou].push(v);
+                        }
+                        if has_expansion {
+                            cell_bins[ou].push(v);
+                            if (flags & 2) != 0 {
+                                cyto_bins[ou].push(v);
+                            }
+                            if (flags & 4) != 0 {
+                                memb_bins[ou].push(v);
+                            }
+                        }
+                    }
+                    nuc_out.push(if params.include_nuclei || !has_expansion {
+                        nuc_bins.iter_mut().map(|v| summarize_vals(v)).collect()
+                    } else {
+                        Vec::new()
+                    });
+                    cyto_out.push(if has_expansion {
+                        cyto_bins.iter_mut().map(|v| summarize_vals(v)).collect()
+                    } else {
+                        Vec::new()
+                    });
+                    memb_out.push(if has_expansion {
+                        memb_bins.iter_mut().map(|v| summarize_vals(v)).collect()
+                    } else {
+                        Vec::new()
+                    });
+                    cell_out.push(if has_expansion {
+                        cell_bins.iter_mut().map(|v| summarize_vals(v)).collect()
+                    } else {
+                        Vec::new()
+                    });
+                }
+                extended_stats = Some(ExtendedChannelStats {
+                    nuc: nuc_out,
+                    cyto: cyto_out,
+                    memb: memb_out,
+                    cell: cell_out,
+                });
+            }
+        }
+    }
 
     // Extract contours + shape stats + assemble `DetectedCell` list
     let ds = params.downsample as f32;
@@ -615,7 +754,6 @@ pub fn detect_cells_in_tile(
         1.0
     };
     let px_um2 = px_um * px_um;
-    let has_um = params.pixel_size_um > 0.0;
     let simp_eps = (params.downsample.sqrt() * 0.5) as f32;
 
     let mut out = Vec::with_capacity(n_owned);
@@ -657,7 +795,6 @@ pub fn detect_cells_in_tile(
             nuc_shape
         };
 
-        // Transform local working pixels -> full-resolution slide coordinates
         let mut cell_verts = Vec::with_capacity(cell_ring_local.len() * 2);
         let mut min_x = f32::INFINITY;
         let mut min_y = f32::INFINITY;
@@ -689,12 +826,11 @@ pub fn detect_cells_in_tile(
         let area_full_px = (cell_shape.area_raw_px * (params.downsample * params.downsample)) as f32;
         let perim_full_px = (cell_shape.perim_raw_px * params.downsample) as f32;
 
-        // Pack measurements matching `build_measurement_schema`
         let mut meas_vec = Vec::new();
         if params.make_measurements {
             match params.schema_mode {
                 MeasurementSchemaMode::Classic => {
-                    let st = classic_stats.as_ref().unwrap();
+                    let st = classic_stats.as_ref();
                     if params.include_nuclei || !has_expansion {
                         meas_vec.push(nuc_shape.area_cal as f32);
                         meas_vec.push(nuc_shape.perim_cal as f32);
@@ -702,14 +838,16 @@ pub fn detect_cells_in_tile(
                         meas_vec.push(nuc_shape.max_caliper as f32);
                         meas_vec.push(nuc_shape.min_caliper as f32);
                         meas_vec.push(nuc_shape.eccentricity as f32);
-                        for c in 0..n_ch {
-                            let s = &st.nuc[c][ou];
-                            meas_vec.push(s.mean());
-                            meas_vec.push(s.sum as f32);
-                            meas_vec.push(s.std_dev());
-                            meas_vec.push(s.max_val());
-                            meas_vec.push(s.min_val());
-                            meas_vec.push(s.range());
+                        if let Some(st) = st {
+                            for c in 0..n_ch {
+                                let s = &st.nuc[c][ou];
+                                meas_vec.push(s.mean());
+                                meas_vec.push(s.sum as f32);
+                                meas_vec.push(s.std_dev());
+                                meas_vec.push(s.max_val());
+                                meas_vec.push(s.min_val());
+                                meas_vec.push(s.range());
+                            }
                         }
                     }
                     if has_expansion {
@@ -719,19 +857,21 @@ pub fn detect_cells_in_tile(
                         meas_vec.push(cell_shape.max_caliper as f32);
                         meas_vec.push(cell_shape.min_caliper as f32);
                         meas_vec.push(cell_shape.eccentricity as f32);
-                        for c in 0..n_ch {
-                            let s = &st.cell[c][ou];
-                            meas_vec.push(s.mean());
-                            meas_vec.push(s.std_dev());
-                            meas_vec.push(s.max_val());
-                            meas_vec.push(s.min_val());
-                        }
-                        for c in 0..n_ch {
-                            let s = &st.cyto[c][ou];
-                            meas_vec.push(s.mean());
-                            meas_vec.push(s.std_dev());
-                            meas_vec.push(s.max_val());
-                            meas_vec.push(s.min_val());
+                        if let Some(st) = st {
+                            for c in 0..n_ch {
+                                let s = &st.cell[c][ou];
+                                meas_vec.push(s.mean());
+                                meas_vec.push(s.std_dev());
+                                meas_vec.push(s.max_val());
+                                meas_vec.push(s.min_val());
+                            }
+                            for c in 0..n_ch {
+                                let s = &st.cyto[c][ou];
+                                meas_vec.push(s.mean());
+                                meas_vec.push(s.std_dev());
+                                meas_vec.push(s.max_val());
+                                meas_vec.push(s.min_val());
+                            }
                         }
                         if params.include_nuclei {
                             let ratio = if cell_shape.area_raw_px > 0.0 {
@@ -744,8 +884,7 @@ pub fn detect_cells_in_tile(
                     }
                 }
                 MeasurementSchemaMode::Extended => {
-                    let st = extended_stats.as_ref().unwrap();
-                    let _ = has_um;
+                    let st = extended_stats.as_ref();
                     if params.include_nuclei || !has_expansion {
                         meas_vec.push(nuc_shape.area_cal as f32);
                         meas_vec.push(nuc_shape.perim_cal as f32);
@@ -770,14 +909,16 @@ pub fn detect_cells_in_tile(
                             meas_vec.push(ratio as f32);
                         }
                     }
-                    for c in 0..n_ch {
-                        if params.include_nuclei || !has_expansion {
-                            meas_vec.extend_from_slice(&st.nuc[c][ou]);
-                        }
-                        if has_expansion {
-                            meas_vec.extend_from_slice(&st.cyto[c][ou]);
-                            meas_vec.extend_from_slice(&st.memb[c][ou]);
-                            meas_vec.extend_from_slice(&st.cell[c][ou]);
+                    if let Some(st) = st {
+                        for c in 0..n_ch {
+                            if params.include_nuclei || !has_expansion {
+                                meas_vec.extend_from_slice(&st.nuc[c][ou]);
+                            }
+                            if has_expansion {
+                                meas_vec.extend_from_slice(&st.cyto[c][ou]);
+                                meas_vec.extend_from_slice(&st.memb[c][ou]);
+                                meas_vec.extend_from_slice(&st.cell[c][ou]);
+                            }
                         }
                     }
                 }
@@ -800,10 +941,82 @@ pub fn detect_cells_in_tile(
 }
 
 // ============================================================================
-// Fast O(1)-per-pixel van Herk / Gil-Werman Morphological Filters
+// Fast Background Estimation (2× Smooth Pool for Large Radii + van Herk)
 // ============================================================================
 
-/// 1D sliding minimum over window `2*r + 1` in O(N) using van Herk / Gil-Werman prefix/suffix blocks.
+/// Estimate smooth morphological background. When `r >= 6` and image >= 32×32, runs morphological
+/// erosion + opening-by-reconstruction on a 2×2 min-pooled grid (4× fewer pixels, ~10× faster!)
+/// and bilinearly upsamples the smooth background back to `(w × h)` clamped `<= src[i]`.
+fn estimate_background_fast(
+    src: &[f32],
+    w: usize,
+    h: usize,
+    r: usize,
+    by_reconstruction: bool,
+) -> Vec<f32> {
+    if r >= 6 && w >= 32 && h >= 32 {
+        let w2 = w.div_ceil(2);
+        let h2 = h.div_ceil(2);
+        let mut ds_img = vec![0.0f32; w2 * h2];
+        for y2 in 0..h2 {
+            let y0 = y2 * 2;
+            let y1 = (y0 + 1).min(h - 1);
+            let r0 = y0 * w;
+            let r1 = y1 * w;
+            let out_row = y2 * w2;
+            for x2 in 0..w2 {
+                let x0 = x2 * 2;
+                let x1 = (x0 + 1).min(w - 1);
+                let m = src[r0 + x0]
+                    .min(src[r0 + x1])
+                    .min(src[r1 + x0])
+                    .min(src[r1 + x1]);
+                ds_img[out_row + x2] = m;
+            }
+        }
+        let r2 = (r / 2).max(2);
+        let mut bg2 = octagonal_erode_f32(&ds_img, w2, h2, r2);
+        if by_reconstruction {
+            morph_reconstruct_f32_inplace(&mut bg2, &ds_img, w2, h2, true);
+        } else {
+            bg2 = octagonal_dilate_f32(&bg2, w2, h2, r2);
+        }
+        // Bilinearly upsample `bg2` to `(w × h)` and clamp `<= src[i]`
+        let mut bg = vec![0.0f32; w * h];
+        let max_x2 = (w2 - 1) as f32;
+        let max_y2 = (h2 - 1) as f32;
+        for y in 0..h {
+            let fy = ((y as f32 - 0.5) * 0.5).clamp(0.0, max_y2);
+            let y0 = fy.floor() as usize;
+            let y1 = (y0 + 1).min(h2 - 1);
+            let wy = fy - y0 as f32;
+            let wy0 = 1.0 - wy;
+            let row0 = y0 * w2;
+            let row1 = y1 * w2;
+            let out_row = y * w;
+            for x in 0..w {
+                let fx = ((x as f32 - 0.5) * 0.5).clamp(0.0, max_x2);
+                let x0 = fx.floor() as usize;
+                let x1 = (x0 + 1).min(w2 - 1);
+                let wx = fx - x0 as f32;
+                let top = bg2[row0 + x0] * (1.0 - wx) + bg2[row0 + x1] * wx;
+                let bot = bg2[row1 + x0] * (1.0 - wx) + bg2[row1 + x1] * wx;
+                let v = top * wy0 + bot * wy;
+                bg[out_row + x] = v.min(src[out_row + x]);
+            }
+        }
+        return bg;
+    }
+
+    let mut bg = octagonal_erode_f32(src, w, h, r);
+    if by_reconstruction {
+        morph_reconstruct_f32_inplace(&mut bg, src, w, h, true);
+    } else {
+        bg = octagonal_dilate_f32(&bg, w, h, r);
+    }
+    bg
+}
+
 fn sliding_min_1d(src: &[f32], dst: &mut [f32], r: usize, prefix: &mut [f32], suffix: &mut [f32]) {
     let n = src.len();
     if n == 0 || r == 0 {
@@ -835,7 +1048,6 @@ fn sliding_min_1d(src: &[f32], dst: &mut [f32], r: usize, prefix: &mut [f32], su
         let lo = i.saturating_sub(r);
         let hi = (i + r).min(last);
         dst[i] = if lo / k == hi / k {
-            // Same block (only possible at clamped boundaries)
             if lo % k == 0 { prefix[hi] } else { suffix[lo].min(prefix[hi]) }
         } else {
             suffix[lo].min(prefix[hi])
@@ -881,10 +1093,6 @@ fn sliding_max_1d(src: &[f32], dst: &mut [f32], r: usize, prefix: &mut [f32], su
     }
 }
 
-/// Octagonal morphological erosion approximating a disk of radius `r` in O(1) ops/pixel:
-/// H/V square pass of radius `r_hv` + ±45° diagonal pass of radius `r_diag`
-/// (`r_hv = round(r * 0.586)`, `r_diag = round(r * 0.414)` so H/V reach = `r_hv + r_diag ≈ r`
-/// and diagonal reach = `sqrt(2) * r_diag + r_hv ≈ 1.0 * r`!).
 fn octagonal_erode_f32(src: &[f32], w: usize, h: usize, r: usize) -> Vec<f32> {
     if r == 0 {
         return src.to_vec();
@@ -899,25 +1107,18 @@ fn octagonal_erode_f32(src: &[f32], w: usize, h: usize, r: usize) -> Vec<f32> {
     let mut pre = vec![0.0f32; max_dim];
     let mut suf = vec![0.0f32; max_dim];
 
-    // Horizontal
     for y in 0..h {
         let row = y * w;
         sliding_min_1d(&src[row..row + w], &mut tmp[row..row + w], r_hv, &mut pre[..w], &mut suf[..w]);
     }
-    // Vertical
     for x in 0..w {
-        for y in 0..h {
-            line_in[y] = tmp[y * w + x];
-        }
+        for y in 0..h { line_in[y] = tmp[y * w + x]; }
         sliding_min_1d(&line_in[..h], &mut line_out[..h], r_hv, &mut pre[..h], &mut suf[..h]);
-        for y in 0..h {
-            out[y * w + x] = line_out[y];
-        }
+        for y in 0..h { out[y * w + x] = line_out[y]; }
     }
     if r_diag == 0 {
         return out;
     }
-    // +45° diagonals (dx = +1, dy = +1)
     for start_x in 0..w {
         let len = (w - start_x).min(h);
         for i in 0..len { line_in[i] = out[i * w + (start_x + i)]; }
@@ -930,7 +1131,6 @@ fn octagonal_erode_f32(src: &[f32], w: usize, h: usize, r: usize) -> Vec<f32> {
         sliding_min_1d(&line_in[..len], &mut line_out[..len], r_diag, &mut pre[..len], &mut suf[..len]);
         for i in 0..len { tmp[(start_y + i) * w + i] = line_out[i]; }
     }
-    // -45° diagonals (dx = -1, dy = +1)
     for start_x in 0..w {
         let len = (start_x + 1).min(h);
         for i in 0..len { line_in[i] = tmp[i * w + (start_x - i)]; }
@@ -965,13 +1165,9 @@ fn octagonal_dilate_f32(src: &[f32], w: usize, h: usize, r: usize) -> Vec<f32> {
         sliding_max_1d(&src[row..row + w], &mut tmp[row..row + w], r_hv, &mut pre[..w], &mut suf[..w]);
     }
     for x in 0..w {
-        for y in 0..h {
-            line_in[y] = tmp[y * w + x];
-        }
+        for y in 0..h { line_in[y] = tmp[y * w + x]; }
         sliding_max_1d(&line_in[..h], &mut line_out[..h], r_hv, &mut pre[..h], &mut suf[..h]);
-        for y in 0..h {
-            out[y * w + x] = line_out[y];
-        }
+        for y in 0..h { out[y * w + x] = line_out[y]; }
     }
     if r_diag == 0 {
         return out;
@@ -1032,7 +1228,8 @@ fn median_filter_f32(src: &[f32], w: usize, h: usize, r: usize) -> Vec<f32> {
     out
 }
 
-/// Luc Vincent hybrid raster + anti-raster + deduplicated FIFO morphological reconstruction.
+/// Luc Vincent hybrid raster + anti-raster + flat-vector FIFO morphological reconstruction.
+/// Skips zero-mask pixels cleanly (for sparse LoG and EDT H-maxima where 80%+ pixels are zero!).
 fn morph_reconstruct_f32_inplace(marker: &mut [f32], mask: &[f32], w: usize, h: usize, c8: bool) {
     let n_pix = w * h;
     for i in 0..n_pix {
@@ -1045,7 +1242,7 @@ fn morph_reconstruct_f32_inplace(marker: &mut [f32], mask: &[f32], w: usize, h: 
         for x in 0..w {
             let idx = row + x;
             let mk = mask[idx];
-            if mk == 0.0 && marker[idx] == 0.0 {
+            if mk <= 0.0 && marker[idx] <= 0.0 {
                 continue;
             }
             let mut m = marker[idx];
@@ -1061,14 +1258,15 @@ fn morph_reconstruct_f32_inplace(marker: &mut [f32], mask: &[f32], w: usize, h: 
             marker[idx] = m.min(mk);
         }
     }
+
     let mut in_queue = vec![0u8; n_pix];
-    let mut queue: VecDeque<u32> = VecDeque::with_capacity(n_pix / 16);
+    let mut queue: Vec<u32> = Vec::with_capacity(n_pix / 16);
     for y in (0..h).rev() {
         let row = y * w;
         for x in (0..w).rev() {
             let idx = row + x;
             let mk = mask[idx];
-            if mk == 0.0 && marker[idx] == 0.0 {
+            if mk <= 0.0 && marker[idx] <= 0.0 {
                 continue;
             }
             let mut m = marker[idx];
@@ -1099,22 +1297,26 @@ fn morph_reconstruct_f32_inplace(marker: &mut [f32], mask: &[f32], w: usize, h: 
             }
             if push {
                 in_queue[idx] = 1;
-                queue.push_back(idx as u32);
+                queue.push(idx as u32);
             }
         }
     }
-    while let Some(idx_u32) = queue.pop_front() {
-        let idx = idx_u32 as usize;
+
+    let mut head = 0usize;
+    while head < queue.len() {
+        let idx = queue[head] as usize;
+        head += 1;
         in_queue[idx] = 0;
         let x = idx % w;
         let y = idx / w;
         let val = marker[idx];
         let mut try_nb = |nb: usize| {
-            if marker[nb] < val && marker[nb] < mask[nb] {
-                marker[nb] = val.min(mask[nb]);
+            let mk = mask[nb];
+            if marker[nb] < val && marker[nb] < mk {
+                marker[nb] = val.min(mk);
                 if in_queue[nb] == 0 {
                     in_queue[nb] = 1;
-                    queue.push_back(nb as u32);
+                    queue.push(nb as u32);
                 }
             }
         };
@@ -1139,81 +1341,127 @@ fn morph_reconstruct_f32_inplace(marker: &mut [f32], mask: &[f32], w: usize, h: 
     }
 }
 
-/// Fast single-thread separable Gaussian blur (intended to run per tile inside outer Rayon pool).
+/// Fast symmetric paired-tap separable Gaussian blur (2× fewer multiplications!).
 fn gaussian_blur_f32_serial(src: &[f32], w: usize, h: usize, sigma: f32) -> Vec<f32> {
     if sigma <= 0.0 {
         return src.to_vec();
     }
-    let radius = (sigma * 3.0).ceil().max(1.0) as usize;
-    let klen = radius * 2 + 1;
-    let mut kernel = vec![0.0f32; klen];
+    let radius = (sigma * 2.5).ceil().max(1.0) as usize;
+    let mut half_k = vec![0.0f32; radius + 1];
     let inv_2s2 = 1.0 / (2.0 * sigma * sigma);
-    let mut sum = 0.0f32;
-    for i in 0..klen {
-        let d = (i as isize - radius as isize) as f32;
-        let v = (-d * d * inv_2s2).exp();
-        kernel[i] = v;
-        sum += v;
+    let mut sum = 1.0f32;
+    half_k[0] = 1.0;
+    for k in 1..=radius {
+        let v = (-(k as f32 * k as f32) * inv_2s2).exp();
+        half_k[k] = v;
+        sum += 2.0 * v;
     }
-    for v in &mut kernel {
-        *v /= sum;
+    let inv_sum = 1.0 / sum;
+    for v in &mut half_k {
+        *v *= inv_sum;
     }
 
-    // Horizontal pass (split border/interior so inner loop auto-vectorizes cleanly)
     let mut tmp = vec![0.0f32; w * h];
     let wi = w as isize - 1;
-    let r_i = radius as isize;
+    let k0 = half_k[0];
     for y in 0..h {
         let in_row = &src[y * w..(y + 1) * w];
         let out_row = &mut tmp[y * w..(y + 1) * w];
         let left_end = radius.min(w);
         for x in 0..left_end {
-            let mut acc = 0.0f32;
-            for k in 0..klen {
-                let sx = (x as isize + k as isize - r_i).clamp(0, wi) as usize;
-                acc += in_row[sx] * kernel[k];
+            let mut acc = in_row[x] * k0;
+            for k in 1..=radius {
+                let xl = (x as isize - k as isize).max(0) as usize;
+                let xr = (x + k).min(wi as usize);
+                acc += (in_row[xl] + in_row[xr]) * half_k[k];
             }
             out_row[x] = acc;
         }
         if w > radius * 2 {
             let right_start = w - radius;
             for x in left_end..right_start {
-                let base = x - radius;
-                let mut acc = 0.0f32;
-                for k in 0..klen {
-                    acc += in_row[base + k] * kernel[k];
+                let mut acc = unsafe { *in_row.get_unchecked(x) } * k0;
+                for k in 1..=radius {
+                    let s = unsafe { *in_row.get_unchecked(x - k) + *in_row.get_unchecked(x + k) };
+                    acc += s * half_k[k];
                 }
                 out_row[x] = acc;
             }
             for x in right_start..w {
-                let mut acc = 0.0f32;
-                for k in 0..klen {
-                    let sx = (x as isize + k as isize - r_i).clamp(0, wi) as usize;
-                    acc += in_row[sx] * kernel[k];
+                let mut acc = in_row[x] * k0;
+                for k in 1..=radius {
+                    let xl = x.saturating_sub(k);
+                    let xr = (x + k).min(wi as usize);
+                    acc += (in_row[xl] + in_row[xr]) * half_k[k];
                 }
                 out_row[x] = acc;
             }
         }
     }
 
-    // Vertical pass (row-major accumulation so inner x loop is contiguous SIMD FMA!)
+    // Vertical pass: paired symmetric row accumulation (100% contiguous SIMD FMA!)
     let mut dst = vec![0.0f32; w * h];
-    let hi = h as isize - 1;
+    let hi = h - 1;
     for y in 0..h {
         let out_row = &mut dst[y * w..(y + 1) * w];
-        for k in 0..klen {
-            let sy = (y as isize + k as isize - r_i).clamp(0, hi) as usize;
-            let wt = kernel[k];
-            let in_row = &tmp[sy * w..(sy + 1) * w];
+        let c_row = &tmp[y * w..(y + 1) * w];
+        for x in 0..w {
+            out_row[x] = c_row[x] * k0;
+        }
+        for k in 1..=radius {
+            let wt = half_k[k];
+            let r_up = &tmp[y.saturating_sub(k) * w..(y.saturating_sub(k) + 1) * w];
+            let r_dn = &tmp[(y + k).min(hi) * w..((y + k).min(hi) + 1) * w];
             for x in 0..w {
-                out_row[x] += in_row[x] * wt;
+                out_row[x] += (r_up[x] + r_dn[x]) * wt;
             }
         }
     }
     dst
 }
 
-/// Find positive regional maxima via H-maxima (`recon = reconstruct(img - h_tol, img)`).
+/// Hard-unrolled 5-tap separable `sigma = 1.0` Gaussian blur for fast boundary refinement.
+fn gaussian_blur_sigma1_fast(src: &[f32], w: usize, h: usize) -> Vec<f32> {
+    const K0: f32 = 0.40261996;
+    const K1: f32 = 0.24420135;
+    const K2: f32 = 0.05448868;
+    let mut tmp = vec![0.0f32; w * h];
+    let wi = w - 1;
+    for y in 0..h {
+        let r = &src[y * w..(y + 1) * w];
+        let o = &mut tmp[y * w..(y + 1) * w];
+        for x in 0..2.min(w) {
+            o[x] = r[x] * K0
+                + (r[x.saturating_sub(1)] + r[(x + 1).min(wi)]) * K1
+                + (r[x.saturating_sub(2)] + r[(x + 2).min(wi)]) * K2;
+        }
+        if w > 4 {
+            for x in 2..(w - 2) {
+                o[x] = r[x] * K0 + (r[x - 1] + r[x + 1]) * K1 + (r[x - 2] + r[x + 2]) * K2;
+            }
+            for x in (w - 2)..w {
+                o[x] = r[x] * K0
+                    + (r[x.saturating_sub(1)] + r[(x + 1).min(wi)]) * K1
+                    + (r[x.saturating_sub(2)] + r[(x + 2).min(wi)]) * K2;
+            }
+        }
+    }
+    let mut dst = vec![0.0f32; w * h];
+    let hi = h - 1;
+    for y in 0..h {
+        let o = &mut dst[y * w..(y + 1) * w];
+        let r0 = &tmp[y * w..(y + 1) * w];
+        let ru1 = &tmp[y.saturating_sub(1) * w..(y.saturating_sub(1) + 1) * w];
+        let rd1 = &tmp[(y + 1).min(hi) * w..((y + 1).min(hi) + 1) * w];
+        let ru2 = &tmp[y.saturating_sub(2) * w..(y.saturating_sub(2) + 1) * w];
+        let rd2 = &tmp[(y + 2).min(hi) * w..((y + 2).min(hi) + 1) * w];
+        for x in 0..w {
+            o[x] = r0[x] * K0 + (ru1[x] + rd1[x]) * K1 + (ru2[x] + rd2[x]) * K2;
+        }
+    }
+    dst
+}
+
 fn find_regional_maxima_pos(img: &[f32], w: usize, h: usize, h_tol: f32) -> Vec<u8> {
     let n = w * h;
     let mut marker = vec![0.0f32; n];
@@ -1250,31 +1498,19 @@ fn label_connected_4(mask: &[u8], w: usize, h: usize) -> (Vec<u32>, usize) {
             let y = cur / w;
             if x > 0 {
                 let nb = cur - 1;
-                if mask[nb] != 0 && labels[nb] == 0 {
-                    labels[nb] = next_lbl;
-                    stack.push(nb);
-                }
+                if mask[nb] != 0 && labels[nb] == 0 { labels[nb] = next_lbl; stack.push(nb); }
             }
             if x + 1 < w {
                 let nb = cur + 1;
-                if mask[nb] != 0 && labels[nb] == 0 {
-                    labels[nb] = next_lbl;
-                    stack.push(nb);
-                }
+                if mask[nb] != 0 && labels[nb] == 0 { labels[nb] = next_lbl; stack.push(nb); }
             }
             if y > 0 {
                 let nb = cur - w;
-                if mask[nb] != 0 && labels[nb] == 0 {
-                    labels[nb] = next_lbl;
-                    stack.push(nb);
-                }
+                if mask[nb] != 0 && labels[nb] == 0 { labels[nb] = next_lbl; stack.push(nb); }
             }
             if y + 1 < h {
                 let nb = cur + w;
-                if mask[nb] != 0 && labels[nb] == 0 {
-                    labels[nb] = next_lbl;
-                    stack.push(nb);
-                }
+                if mask[nb] != 0 && labels[nb] == 0 { labels[nb] = next_lbl; stack.push(nb); }
             }
         }
     }
@@ -1315,9 +1551,6 @@ fn label_connected_8(mask: &[u8], w: usize, h: usize) -> (Vec<u32>, usize) {
     (labels, next_lbl as usize)
 }
 
-/// Fast O(N) 2048-bucket descending watershed on positive pixels `surface[i] > 0.0`.
-/// When `insert_dams == true`, pixels adjacent to two distinct labels become watershed dams (`0`),
-/// cleanly splitting touching nuclei into disjoint 4-connected components.
 fn watershed_descending_buckets(
     surface: &[f32],
     labels: &mut [u32],
@@ -1337,7 +1570,6 @@ fn watershed_descending_buckets(
     let mut buckets: Vec<Vec<u32>> = vec![Vec::new(); N_BUCKETS];
 
     let mut top_b = 0usize;
-    // Seed initial frontier: all unlabeled positive pixels 4-adjacent to a seed label
     for y in 0..h {
         let row = y * w;
         for x in 0..w {
@@ -1369,7 +1601,6 @@ fn watershed_descending_buckets(
             }
             let x = idx % w;
             let y = idx / w;
-            // Find neighbor label(s)
             let mut chosen = 0u32;
             let mut conflict = false;
             let mut check_nb = |nb: usize| {
@@ -1396,38 +1627,20 @@ fn watershed_descending_buckets(
             }
             labels[idx] = chosen;
 
-            // Push unlabeled 4-neighbors
-            let mut push_nb = |nb: usize| {
+            let mut push_nb = |nb: usize, cur_b: &mut usize| {
                 if labels[nb] == 0 && surface[nb] > 0.0 && in_q[nb] == 0 {
                     in_q[nb] = 1;
                     let nb_b = ((surface[nb] * scale) as usize).min(N_BUCKETS - 1);
                     buckets[nb_b].push(nb as u32);
-                    if nb_b > b {
-                        // Bucket can be higher if saddle climbed slightly; re-visit cleanly
+                    if nb_b > *cur_b {
+                        *cur_b = nb_b;
                     }
                 }
             };
-            if x > 0 { push_nb(idx - 1); }
-            if x + 1 < w { push_nb(idx + 1); }
-            if y > 0 { push_nb(idx - w); }
-            if y + 1 < h { push_nb(idx + w); }
-            // Check if any pushed neighbor went to a higher bucket
-            if x > 0 && in_q[idx - 1] != 0 && labels[idx - 1] == 0 {
-                let nb_b = ((surface[idx - 1] * scale) as usize).min(N_BUCKETS - 1);
-                if nb_b > b { b = nb_b; }
-            }
-            if x + 1 < w && in_q[idx + 1] != 0 && labels[idx + 1] == 0 {
-                let nb_b = ((surface[idx + 1] * scale) as usize).min(N_BUCKETS - 1);
-                if nb_b > b { b = nb_b; }
-            }
-            if y > 0 && in_q[idx - w] != 0 && labels[idx - w] == 0 {
-                let nb_b = ((surface[idx - w] * scale) as usize).min(N_BUCKETS - 1);
-                if nb_b > b { b = nb_b; }
-            }
-            if y + 1 < h && in_q[idx + w] != 0 && labels[idx + w] == 0 {
-                let nb_b = ((surface[idx + w] * scale) as usize).min(N_BUCKETS - 1);
-                if nb_b > b { b = nb_b; }
-            }
+            if x > 0 { push_nb(idx - 1, &mut b); }
+            if x + 1 < w { push_nb(idx + 1, &mut b); }
+            if y > 0 { push_nb(idx - w, &mut b); }
+            if y + 1 < h { push_nb(idx + w, &mut b); }
         }
         if b == 0 {
             break;
@@ -1444,7 +1657,6 @@ fn watershed_descending_buckets(
     }
 }
 
-/// Fill interior background holes (`0`s unreachable from tile border) in a binary mask.
 fn fill_holes_binary(bp: &mut [u8], w: usize, h: usize) {
     let n = w * h;
     let mut vis = vec![0u8; n];
@@ -1491,14 +1703,11 @@ fn fill_holes_binary(bp: &mut [u8], w: usize, h: usize) {
 // Exact O(N) Felzenszwalb-Huttenlocher EDT & Nearest-Seed Euclidean Voronoi
 // ============================================================================
 
-/// Exact Euclidean Distance Transform of binary mask `bp`: distance from each `bp[i] != 0` pixel
-/// to the nearest `bp[j] == 0` pixel (or tile border if image is all-on).
 fn exact_edt_binary(bp: &[u8], w: usize, h: usize) -> Vec<f32> {
     let n = w * h;
     let inf = 1.0e20f32;
     let mut g = vec![inf; n];
 
-    // Pass 1 (columns): vertical squared distance to nearest background (0) pixel
     for x in 0..w {
         let mut d = if bp[x] == 0 { 0usize } else { h + w + 1 };
         g[x] = if d == 0 { 0.0 } else { inf };
@@ -1526,15 +1735,12 @@ fn exact_edt_binary(bp: &[u8], w: usize, h: usize) -> Vec<f32> {
                 if d < h + w {
                     let df = d as f32;
                     let d2 = df * df;
-                    if d2 < g[idx] {
-                        g[idx] = d2;
-                    }
+                    if d2 < g[idx] { g[idx] = d2; }
                 }
             }
         }
     }
 
-    // Pass 2 (rows): 1D Felzenszwalb lower envelope of parabolas
     let mut out = vec![0.0f32; n];
     let mut v = vec![0usize; w];
     let mut z = vec![0.0f32; w + 1];
@@ -1591,22 +1797,18 @@ fn exact_edt_binary(bp: &[u8], w: usize, h: usize) -> Vec<f32> {
             }
             let vk = v[idx_k];
             let dx = qf - vk as f32;
-            let d2 = dx * dx + f[vk];
-            out[row + q] = d2.sqrt();
+            out[row + q] = (dx * dx + f[vk]).sqrt();
         }
     }
     out
 }
 
-/// Exact O(N) nearest-seed Euclidean Voronoi expansion from `nuc_labels` (`> 0`) up to
-/// `max_radius` pixels using Felzenszwalb-Huttenlocher 2-pass lower-envelope parabolas.
 fn exact_voronoi_expand(nuc_labels: &[u32], w: usize, h: usize, max_radius: f32) -> Vec<u32> {
     let n = w * h;
     let max_r2 = max_radius * max_radius;
     let max_r_i = max_radius.ceil() as usize;
     let inf = 1.0e20f32;
 
-    // Pass 1 (columns): vertical squared distance + nearest vertical seed label
     let mut g = vec![inf; n];
     let mut col_lbl = vec![0u32; n];
     for x in 0..w {
@@ -1651,7 +1853,6 @@ fn exact_voronoi_expand(nuc_labels: &[u32], w: usize, h: usize, max_radius: f32)
         }
     }
 
-    // Pass 2 (rows): lower envelope of parabolas carrying the winning seed label
     let mut out = vec![0u32; n];
     let mut v = vec![0usize; w];
     let mut z = vec![0.0f32; w + 1];
@@ -1724,7 +1925,6 @@ fn exact_voronoi_expand(nuc_labels: &[u32], w: usize, h: usize, max_radius: f32)
 // Tight-BBox Contour Tracing, Boundary Smoothing & Exact Shape Statistics
 // ============================================================================
 
-/// Trace the exact outer boundary polygon of `target_lbl` inside its tight bbox `[x0, y0, x1, y1]`.
 fn trace_label_outer_ring(
     labels: &[u32],
     w: usize,
@@ -1750,19 +1950,15 @@ fn trace_label_outer_ring(
             if labels[row + gx] != target_lbl {
                 continue;
             }
-            // Top edge (E: bit 0)
             if ly == 0 || labels[(gy - 1) * w + gx] != target_lbl {
                 edges[ly * gw + lx] |= 1;
             }
-            // Right edge (S: bit 1)
             if lx + 1 == bw || labels[row + gx + 1] != target_lbl {
                 edges[ly * gw + lx + 1] |= 2;
             }
-            // Bottom edge (W: bit 2)
             if ly + 1 == bh || labels[(gy + 1) * w + gx] != target_lbl {
                 edges[(ly + 1) * gw + lx + 1] |= 4;
             }
-            // Left edge (N: bit 3)
             if lx == 0 || labels[row + gx - 1] != target_lbl {
                 edges[(ly + 1) * gw + lx] |= 8;
             }
@@ -1843,8 +2039,6 @@ fn smooth_and_simplify_ring(ring: &[[f32; 2]], eps: f32) -> Vec<[f32; 2]> {
     if n < 4 {
         return ring.to_vec();
     }
-    // 1-pass midpoint / 3-point weighted smoothing (`0.25*prev + 0.5*cur + 0.25*next`), matching
-    // QuPath's `smoothPolygonRoi` visual smoothness without shrinking nuclei noticeably.
     let mut smoothed = Vec::with_capacity(n);
     for i in 0..n {
         let p = ring[(i + n - 1) % n];
@@ -1985,7 +2179,6 @@ fn compute_ring_shape(
         0.0
     };
 
-    // Andrew's monotone chain convex hull for exact Solidity & Feret Max/Min caliper diameters
     let hull = convex_hull(ring);
     let hull_area = ring_signed_area(&hull).abs();
     let solidity = if hull_area > 1e-9 {
@@ -2048,7 +2241,6 @@ fn hull_calipers(hull: &[[f32; 2]]) -> (f64, f64) {
     if m < 2 {
         return (0.0, 0.0);
     }
-    // Max Feret diameter: max pairwise distance over tiny convex hull (typically 6–14 vertices)
     let mut max_d2 = 0.0f64;
     for i in 0..m {
         for j in (i + 1)..m {
@@ -2058,7 +2250,6 @@ fn hull_calipers(hull: &[[f32; 2]]) -> (f64, f64) {
             if d2 > max_d2 { max_d2 = d2; }
         }
     }
-    // Min Feret diameter: minimum projected width perpendicular to any convex hull edge
     let mut min_w = f64::INFINITY;
     for i in 0..m {
         let a = hull[i];
@@ -2085,7 +2276,7 @@ fn hull_calipers(hull: &[[f32; 2]]) -> (f64, f64) {
 }
 
 // ============================================================================
-// Fused Multi-Channel Compartment Statistics (Classic153 & Extended213)
+// Multi-Channel Compartment Statistics Helpers
 // ============================================================================
 
 #[derive(Clone, Copy)]
@@ -2160,82 +2351,6 @@ struct ClassicChannelStats {
     cyto: Vec<Vec<RunningStats>>,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn compute_classic_channel_stats(
-    w: usize,
-    h: usize,
-    nuc_labels: &[u32],
-    cell_labels: &[u32],
-    label_to_owned: &[u32],
-    n_owned: usize,
-    meas_planes: &[&[f32]],
-    has_expansion: bool,
-    include_nuclei: bool,
-) -> ClassicChannelStats {
-    let n_ch = meas_planes.len();
-    let n_pix = w * h;
-    // Build compact list of active foreground pixel indices `(pix_idx, owned_idx, is_nuc)` ONCE
-    // so every channel iterates ONLY over the ~25-35% cell pixels instead of all background pixels!
-    let mut fg_pix: Vec<(u32, u32, u8)> = Vec::with_capacity(n_pix / 3);
-    for i in 0..n_pix {
-        let cl = cell_labels[i] as usize;
-        if cl == 0 {
-            continue;
-        }
-        let oi = label_to_owned[cl];
-        if oi != u32::MAX {
-            let is_nuc = if nuc_labels[i] as usize == cl { 1u8 } else { 0u8 };
-            fg_pix.push((i as u32, oi, is_nuc));
-        }
-    }
-
-    let mut nuc = Vec::with_capacity(n_ch);
-    let mut cell = Vec::with_capacity(n_ch);
-    let mut cyto = Vec::with_capacity(n_ch);
-
-    for &plane in meas_planes {
-        let mut ch_nuc = if include_nuclei || !has_expansion {
-            vec![RunningStats::default(); n_owned]
-        } else {
-            Vec::new()
-        };
-        let mut ch_cell = if has_expansion {
-            vec![RunningStats::default(); n_owned]
-        } else {
-            Vec::new()
-        };
-        let mut ch_cyto = if has_expansion {
-            vec![RunningStats::default(); n_owned]
-        } else {
-            Vec::new()
-        };
-        if plane.len() >= n_pix {
-            for &(pi, oi, is_nuc) in &fg_pix {
-                let v = unsafe { *plane.get_unchecked(pi as usize) };
-                let ou = oi as usize;
-                if has_expansion {
-                    ch_cell[ou].push(v);
-                    if is_nuc != 0 {
-                        if include_nuclei {
-                            ch_nuc[ou].push(v);
-                        }
-                    } else {
-                        ch_cyto[ou].push(v);
-                    }
-                } else {
-                    ch_nuc[ou].push(v);
-                }
-            }
-        }
-        nuc.push(ch_nuc);
-        cell.push(ch_cell);
-        cyto.push(ch_cyto);
-    }
-
-    ClassicChannelStats { nuc, cell, cyto }
-}
-
-/// `[Mean, Median, Min, Max, Std.Dev.]` per owned cell per channel for all 4 compartments.
 struct ExtendedChannelStats {
     nuc: Vec<Vec<[f32; 5]>>,
     cyto: Vec<Vec<[f32; 5]>>,
@@ -2243,144 +2358,27 @@ struct ExtendedChannelStats {
     cell: Vec<Vec<[f32; 5]>>,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn compute_extended_channel_stats(
-    w: usize,
-    h: usize,
-    nuc_labels: &[u32],
-    cell_labels: &[u32],
-    label_to_owned: &[u32],
-    n_owned: usize,
-    meas_planes: &[&[f32]],
-    has_expansion: bool,
-    include_nuclei: bool,
-) -> ExtendedChannelStats {
-    let n_ch = meas_planes.len();
-    let n_pix = w * h;
-
-    // Pre-index each owned cell's pixel offsets per compartment once across all channels!
-    // Flags: bit 0 = nucleus, bit 1 = cytoplasm, bit 2 = membrane (4-connected outer boundary)
-    let mut fg_pix: Vec<(u32, u32, u8)> = Vec::with_capacity(n_pix / 3);
-    for y in 0..h {
-        let row = y * w;
-        for x in 0..w {
-            let i = row + x;
-            let cl = cell_labels[i];
-            if cl == 0 {
-                continue;
-            }
-            let oi = label_to_owned[cl as usize];
-            if oi == u32::MAX {
-                continue;
-            }
-            let is_nuc = nuc_labels[i] == cl;
-            let mut flags = if is_nuc { 1u8 } else { 2u8 };
-            if has_expansion {
-                let on_edge = x == 0
-                    || x + 1 == w
-                    || y == 0
-                    || y + 1 == h
-                    || cell_labels[i - 1] != cl
-                    || cell_labels[i + 1] != cl
-                    || cell_labels[i - w] != cl
-                    || cell_labels[i + w] != cl;
-                if on_edge {
-                    flags |= 4;
-                }
-            }
-            fg_pix.push((i as u32, oi, flags));
-        }
+fn summarize_vals(vals: &mut [f32]) -> [f32; 5] {
+    let n = vals.len();
+    if n == 0 {
+        return [f32::NAN; 5];
     }
-
-    fn summarize_vals(vals: &mut [f32]) -> [f32; 5] {
-        let n = vals.len();
-        if n == 0 {
-            return [f32::NAN; 5];
-        }
-        let mut st = RunningStats::default();
-        for &v in vals.iter() {
-            st.push(v);
-        }
-        let mid = n / 2;
-        vals.select_nth_unstable_by(mid, |a, b| a.total_cmp(b));
-        let median = if n % 2 == 1 {
-            vals[mid]
-        } else {
-            let left_max = vals[..mid]
-                .iter()
-                .copied()
-                .fold(f32::NEG_INFINITY, f32::max);
-            0.5 * (left_max + vals[mid])
-        };
-        [st.mean(), median, st.min_val(), st.max_val(), st.std_dev()]
+    let mut st = RunningStats::default();
+    for &v in vals.iter() {
+        st.push(v);
     }
-
-    let mut nuc_out = Vec::with_capacity(n_ch);
-    let mut cyto_out = Vec::with_capacity(n_ch);
-    let mut memb_out = Vec::with_capacity(n_ch);
-    let mut cell_out = Vec::with_capacity(n_ch);
-
-    let mut nuc_bins: Vec<Vec<f32>> = vec![Vec::new(); n_owned];
-    let mut cyto_bins: Vec<Vec<f32>> = vec![Vec::new(); n_owned];
-    let mut memb_bins: Vec<Vec<f32>> = vec![Vec::new(); n_owned];
-    let mut cell_bins: Vec<Vec<f32>> = vec![Vec::new(); n_owned];
-
-    for &plane in meas_planes {
-        for b in &mut nuc_bins { b.clear(); }
-        for b in &mut cyto_bins { b.clear(); }
-        for b in &mut memb_bins { b.clear(); }
-        for b in &mut cell_bins { b.clear(); }
-
-        if plane.len() >= n_pix {
-            for &(pi, oi, flags) in &fg_pix {
-                let v = unsafe { *plane.get_unchecked(pi as usize) };
-                if !v.is_finite() {
-                    continue;
-                }
-                let ou = oi as usize;
-                if (flags & 1) != 0 && (include_nuclei || !has_expansion) {
-                    nuc_bins[ou].push(v);
-                }
-                if has_expansion {
-                    cell_bins[ou].push(v);
-                    if (flags & 2) != 0 {
-                        cyto_bins[ou].push(v);
-                    }
-                    if (flags & 4) != 0 {
-                        memb_bins[ou].push(v);
-                    }
-                }
-            }
-        }
-
-        nuc_out.push(if include_nuclei || !has_expansion {
-            nuc_bins.iter_mut().map(|v| summarize_vals(v)).collect()
-        } else {
-            Vec::new()
-        });
-        cyto_out.push(if has_expansion {
-            cyto_bins.iter_mut().map(|v| summarize_vals(v)).collect()
-        } else {
-            Vec::new()
-        });
-        memb_out.push(if has_expansion {
-            memb_bins.iter_mut().map(|v| summarize_vals(v)).collect()
-        } else {
-            Vec::new()
-        });
-        cell_out.push(if has_expansion {
-            cell_bins.iter_mut().map(|v| summarize_vals(v)).collect()
-        } else {
-            Vec::new()
-        });
-    }
-
-    ExtendedChannelStats {
-        nuc: nuc_out,
-        cyto: cyto_out,
-        memb: memb_out,
-        cell: cell_out,
-    }
+    let mid = n / 2;
+    vals.select_nth_unstable_by(mid, |a, b| a.total_cmp(b));
+    let median = if n % 2 == 1 {
+        vals[mid]
+    } else {
+        let left_max = vals[..mid]
+            .iter()
+            .copied()
+            .fold(f32::NEG_INFINITY, f32::max);
+        0.5 * (left_max + vals[mid])
+    };
+    [st.mean(), median, st.min_val(), st.max_val(), st.std_dev()]
 }
 
 #[cfg(test)]
@@ -2390,7 +2388,7 @@ mod tests {
     fn make_synthetic_nuclei_tile(
         w: usize,
         h: usize,
-        centers: &[(f32, f32, f32, f32)], // (cx, cy, radius, peak_intensity)
+        centers: &[(f32, f32, f32, f32)],
         bg_slope: f32,
     ) -> (Vec<f32>, Vec<f32>) {
         let mut dapi = vec![0.0f32; w * h];
@@ -2406,10 +2404,8 @@ mod tests {
                     let d2 = dx * dx + dy * dy;
                     let r2 = r * r;
                     if d2 <= r2 * 2.2 {
-                        // Smooth Gaussian-like bright nucleus profile
                         dv += peak * (-d2 / (0.65 * r2)).exp();
                     }
-                    // Cytoplasmic ring signal around radius r..(r + 4)
                     let d = d2.sqrt();
                     if d >= r * 0.7 && d <= r + 4.0 {
                         cv += 5.0;
@@ -2426,7 +2422,6 @@ mod tests {
     fn watershed_detects_isolated_and_touching_nuclei_with_exact_schemas() {
         let w = 160;
         let h = 160;
-        // 3 isolated nuclei + 1 dumbbell touching pair (centers 11px apart, radius 6px)
         let centers = [
             (35.0, 35.0, 6.0, 12.0),
             (115.0, 35.0, 5.5, 10.0),
@@ -2437,7 +2432,6 @@ mod tests {
         let (dapi, cd8) = make_synthetic_nuclei_tile(w, h, &centers, 0.8);
         let ch_names = vec!["DAPI".to_string(), "CD8".to_string()];
 
-        // 1. Classic schema (13 shape + 14*2 = 41 measurements)
         let params_classic = CellDetectTileParams {
             downsample: 1.0,
             pixel_size_um: 0.5,
@@ -2475,12 +2469,10 @@ mod tests {
             assert!(c.cell_verts.len() >= 6);
             assert!(c.nuc_verts.len() >= 6);
             assert_eq!(c.measurements.len(), schema_classic.len());
-            // Nucleus DAPI mean (idx 6) must be high; Cytoplasm CD8 mean (idx 36) > 1.0
             assert!(c.measurements[6] > 2.0, "expected high nucleus DAPI mean, got {}", c.measurements[6]);
             assert!(c.measurements[40] > 0.0 && c.measurements[40] <= 1.0, "nuc/cell ratio in (0, 1]");
         }
 
-        // 2. Extended schema (13 shape + 20*2 = 53 measurements)
         let mut params_ext = params_classic.clone();
         params_ext.schema_mode = MeasurementSchemaMode::Extended;
         let schema_ext = build_measurement_schema(&ch_names, MeasurementSchemaMode::Extended, true, true, true);

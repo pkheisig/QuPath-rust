@@ -364,8 +364,19 @@ impl ShardedRTree {
     }
 }
 
+enum StoreBacking {
+    Mmap(Mmap),
+    InMemory {
+        meta_json: Vec<u8>,
+        objects: Vec<CompactObject>,
+        verts: Vec<f32>,
+        wkb: Vec<u8>,
+        meas: Vec<f32>,
+    },
+}
+
 pub struct QpRustStore {
-    mmap: Mmap,
+    backing: StoreBacking,
     header: FileHeader,
     raw_path: PathBuf,
     canonical_path: PathBuf,
@@ -436,7 +447,7 @@ impl QpRustStore {
             .map_err(|e| format!("unaligned meas section: {e}"))?;
 
         Ok(Self {
-            mmap,
+            backing: StoreBacking::Mmap(mmap),
             header,
             raw_path: os_path,
             canonical_path,
@@ -445,6 +456,52 @@ impl QpRustStore {
             has_f32_max: OnceLock::new(),
             dominant_schema_idx: OnceLock::new(),
         })
+    }
+
+    /// Construct a zero-disk-I/O in-memory `QpRustStore` directly from owned columnar buffers
+    /// (used by fast interactive cell detection so live detections never pay `.qprust` disk writes
+    /// until the user explicitly clicks Save).
+    pub fn from_in_memory(
+        meta_json: Vec<u8>,
+        objects: Vec<CompactObject>,
+        verts: Vec<f32>,
+        wkb: Vec<u8>,
+        meas: Vec<f32>,
+    ) -> Self {
+        let header = FileHeader {
+            magic: MAGIC,
+            version: VERSION,
+            flags: 0,
+            src_size: 0,
+            src_mtime_ms: 0,
+            n_objects: objects.len() as u64,
+            n_verts_f32: verts.len() as u64,
+            n_wkb_bytes: wkb.len() as u64,
+            n_meas_f32: meas.len() as u64,
+            meta_json_off: 0,
+            meta_json_len: meta_json.len() as u64,
+            objects_off: 0,
+            verts_off: 0,
+            wkb_off: 0,
+            meas_off: 0,
+            reserved: [0; 2],
+        };
+        Self {
+            backing: StoreBacking::InMemory {
+                meta_json,
+                objects,
+                verts,
+                wkb,
+                meas,
+            },
+            header,
+            raw_path: PathBuf::new(),
+            canonical_path: PathBuf::new(),
+            rtree: OnceLock::new(),
+            global_bounds: OnceLock::new(),
+            has_f32_max: OnceLock::new(),
+            dominant_schema_idx: OnceLock::new(),
+        }
     }
 
     #[inline]
@@ -656,37 +713,62 @@ impl QpRustStore {
 
     #[inline]
     pub fn meta_json(&self) -> &[u8] {
-        let off = self.header.meta_json_off as usize;
-        let len = self.header.meta_json_len as usize;
-        &self.mmap[off..off + len]
+        match &self.backing {
+            StoreBacking::Mmap(mmap) => {
+                let off = self.header.meta_json_off as usize;
+                let len = self.header.meta_json_len as usize;
+                &mmap[off..off + len]
+            }
+            StoreBacking::InMemory { meta_json, .. } => meta_json.as_slice(),
+        }
     }
 
     #[inline]
     pub fn objects(&self) -> &[CompactObject] {
-        let off = self.header.objects_off as usize;
-        let len = (self.header.n_objects as usize) * std::mem::size_of::<CompactObject>();
-        bytemuck::try_cast_slice(&self.mmap[off..off + len]).unwrap_or(&[])
+        match &self.backing {
+            StoreBacking::Mmap(mmap) => {
+                let off = self.header.objects_off as usize;
+                let len = (self.header.n_objects as usize) * std::mem::size_of::<CompactObject>();
+                bytemuck::try_cast_slice(&mmap[off..off + len]).unwrap_or(&[])
+            }
+            StoreBacking::InMemory { objects, .. } => objects.as_slice(),
+        }
     }
 
     #[inline]
     pub fn verts(&self) -> &[f32] {
-        let off = self.header.verts_off as usize;
-        let len = (self.header.n_verts_f32 as usize) * 4;
-        bytemuck::try_cast_slice(&self.mmap[off..off + len]).unwrap_or(&[])
+        match &self.backing {
+            StoreBacking::Mmap(mmap) => {
+                let off = self.header.verts_off as usize;
+                let len = (self.header.n_verts_f32 as usize) * 4;
+                bytemuck::try_cast_slice(&mmap[off..off + len]).unwrap_or(&[])
+            }
+            StoreBacking::InMemory { verts, .. } => verts.as_slice(),
+        }
     }
 
     #[inline]
     pub fn wkb(&self) -> &[u8] {
-        let off = self.header.wkb_off as usize;
-        let len = self.header.n_wkb_bytes as usize;
-        &self.mmap[off..off + len]
+        match &self.backing {
+            StoreBacking::Mmap(mmap) => {
+                let off = self.header.wkb_off as usize;
+                let len = self.header.n_wkb_bytes as usize;
+                &mmap[off..off + len]
+            }
+            StoreBacking::InMemory { wkb, .. } => wkb.as_slice(),
+        }
     }
 
     #[inline]
     pub fn meas(&self) -> &[f32] {
-        let off = self.header.meas_off as usize;
-        let len = (self.header.n_meas_f32 as usize) * 4;
-        bytemuck::try_cast_slice(&self.mmap[off..off + len]).unwrap_or(&[])
+        match &self.backing {
+            StoreBacking::Mmap(mmap) => {
+                let off = self.header.meas_off as usize;
+                let len = (self.header.n_meas_f32 as usize) * 4;
+                bytemuck::try_cast_slice(&mmap[off..off + len]).unwrap_or(&[])
+            }
+            StoreBacking::InMemory { meas, .. } => meas.as_slice(),
+        }
     }
 
     /// Cached once per opened store: whether any measurement equals the OpenCV `f32::MAX` missing
