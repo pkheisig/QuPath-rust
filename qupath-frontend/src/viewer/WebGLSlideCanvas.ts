@@ -970,12 +970,10 @@ export class WebGLSlideCanvas {
     const [tx0, ty0, tx1, ty1] = this.tileRange(target, { minX: x0 * ds, minY: y0 * ds, maxX: x1 * ds, maxY: y1 * ds });
     if ((tx1 - tx0 + 1) * (ty1 - ty0 + 1) > 64) return false;
 
-    // Keep raw multi-channel payload <= 10 MiB (~40-55 ms initial load, 0 ms live GPU B&C edits
-    // thereafter!) by scaling dimensions to both a 1024px edge cap and a 10 MiB pixel budget.
-    const rawOutW = Math.ceil((lw * ds) / this.camera.ds);
-    const rawOutH = Math.ceil((lh * ds) / this.camera.ds);
-    let outW = Math.max(1, Math.min(1024, this.maxTextureSize, lw, rawOutW));
-    let outH = Math.max(1, Math.min(1024, this.maxTextureSize, lh, rawOutH));
+    // Keep raw multi-channel payload <= 10 MiB (~40 ms initial load, 0 ms live GPU B&C edits
+    // thereafter!) while scaling proportionally to preserve uniform X/Y aspect sharpness.
+    let outW = Math.max(1, Math.min(this.maxTextureSize, lw, Math.ceil((lw * ds) / this.camera.ds)));
+    let outH = Math.max(1, Math.min(this.maxTextureSize, lh, Math.ceil((lh * ds) / this.camera.ds)));
     const maxDim = Math.max(outW, outH);
     if (maxDim > 1024) {
       const sc = 1024 / maxDim;

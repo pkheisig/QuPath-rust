@@ -276,12 +276,60 @@ where
     (label, best_votes)
 }
 
-/// Owned, pre-validated decision forest for fused multi-forest cell-at-a-time evaluation
-/// (keeps each cell's measurement slice hot in L1 cache across all leaves of a composite
-/// classifier, eliminating N-1 passes over the ~370 MiB measurement buffer!).
+/// Ultra-compact 12-byte node (5.3 nodes per 64-byte cache line!) used when `missing_subst` is
+/// absent and `missing_child == right` for every internal node (standard OpenCV RTrees).
+/// - `left < 0`: leaf node; `class_idx = !(left) as usize`
+/// - `left >= 0`: internal node; `right` is right child index, `feat` is pre-baked column index
+///   (`-1` if missing) or feature index (`0..n_active`).
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct CompactNode {
+    thresh: f32,
+    left: i32,
+    /// Low 20 bits: `right` child index (< 1,048,576). High 12 bits (signed): `feat` (`-1..2047`).
+    right_and_feat: u32,
+}
+
+impl CompactNode {
+    #[inline(always)]
+    fn try_from_flat(nd: FlatNode) -> Option<Self> {
+        if nd.left < 0 {
+            Some(Self {
+                thresh: 0.0,
+                left: !nd.class_idx,
+                right_and_feat: 0,
+            })
+        } else {
+            if nd.right < 0 || nd.right >= (1 << 20) || nd.feat < -1 || nd.feat >= 2047 {
+                return None;
+            }
+            let feat_enc = ((nd.feat + 1) as u32) & 0xFFF;
+            Some(Self {
+                thresh: nd.thresh,
+                left: nd.left,
+                right_and_feat: (nd.right as u32) | (feat_enc << 20),
+            })
+        }
+    }
+
+    #[inline(always)]
+    fn right(self) -> usize {
+        (self.right_and_feat & 0xF_FFFF) as usize
+    }
+
+    #[inline(always)]
+    fn feat(self) -> i32 {
+        ((self.right_and_feat >> 20) as i32) - 1
+    }
+}
+
+/// Owned, pre-validated decision forest for L2-cache-blocked multi-forest evaluation.
 pub struct PreparedForest {
     roots: Vec<usize>,
     nodes: Vec<FlatNode>,
+    /// Populated when `missing_subst` is `None` and every internal node has `missing_child == right`
+    /// with finite `thresh < f32::MAX` (2× smaller footprint, zero `f32::MAX` branch!).
+    compact_nodes: Option<Vec<CompactNode>>,
     missing_subst: Option<Vec<f32>>,
     n_classes: usize,
     class_labels: Vec<i32>,
@@ -350,9 +398,25 @@ impl PreparedForest {
         } else {
             false
         };
+
+        let compact_nodes = if node_missing_subst.is_none()
+            && nodes
+                .iter()
+                .all(|nd| nd.left < 0 || (nd.missing_child == nd.right && nd.thresh < f32::MAX))
+        {
+            nodes
+                .iter()
+                .copied()
+                .map(CompactNode::try_from_flat)
+                .collect::<Option<Vec<CompactNode>>>()
+        } else {
+            None
+        };
+
         Ok(Self {
             roots: view.roots,
             nodes,
+            compact_nodes,
             missing_subst: node_missing_subst.map(|s| s.to_vec()),
             n_classes: view.n_classes,
             class_labels: class_labels.to_vec(),
@@ -363,6 +427,286 @@ impl PreparedForest {
     #[inline]
     pub fn n_classes(&self) -> usize {
         self.n_classes
+    }
+
+    /// Evaluate a micro-batch of cells against this single forest so the forest's compact 12-byte
+    /// nodes stay 100% resident in L2 cache and 4-wide ILP hides tree-walk memory latency.
+    #[inline]
+    pub fn eval_flat_batch(
+        &self,
+        rows: &[&[f32]],
+        cmaps: &[&[i32]],
+        out_labels: &mut [i32],
+        votes_buf: &mut [u32],
+    ) {
+        let n = rows.len();
+        if let Some(ref cnodes) = self.compact_nodes {
+            if self.prebaked_single_schema && self.n_classes == 2 && self.roots.len() > 1 {
+                self.eval_batch_compact_binary_prebaked(cnodes, rows, out_labels);
+                return;
+            }
+            if self.prebaked_single_schema {
+                for i in 0..n {
+                    out_labels[i] =
+                        self.eval_one_compact_prebaked(cnodes, rows[i], votes_buf);
+                }
+                return;
+            }
+        }
+        for i in 0..n {
+            out_labels[i] = self.eval_flat_row(rows[i], cmaps[i], votes_buf);
+        }
+    }
+
+    /// Ultra-fast 4-wide ILP batch evaluator for pre-baked single-schema binary forests using
+    /// 12-byte `CompactNode`s with exact majority early-exit.
+    #[inline]
+    fn eval_batch_compact_binary_prebaked(
+        &self,
+        cnodes: &[CompactNode],
+        rows: &[&[f32]],
+        out_labels: &mut [i32],
+    ) {
+        let roots = &self.roots;
+        let n_trees = roots.len();
+        let need0 = n_trees.div_ceil(2) as u32;
+        let need1 = (n_trees / 2 + 1) as u32;
+        let lbl0 = self.class_labels[0];
+        let lbl1 = self.class_labels[1];
+
+        #[inline(always)]
+        fn walk_one(cnodes: &[CompactNode], root: usize, row: &[f32]) -> i32 {
+            let rlen = row.len();
+            let mut n = root;
+            loop {
+                let nd = unsafe { *cnodes.get_unchecked(n) };
+                if nd.left < 0 {
+                    return !nd.left;
+                }
+                let col = nd.feat();
+                let val = if col >= 0 && (col as usize) < rlen {
+                    unsafe { *row.get_unchecked(col as usize) }
+                } else {
+                    f32::NAN
+                };
+                n = if val <= nd.thresh {
+                    nd.left as usize
+                } else {
+                    nd.right()
+                };
+            }
+        }
+
+        let mut i = 0usize;
+        let n = rows.len();
+        while i + 4 <= n {
+            let r0 = rows[i];
+            let r1 = rows[i + 1];
+            let r2 = rows[i + 2];
+            let r3 = rows[i + 3];
+            let (l0, l1, l2, l3) = (r0.len(), r1.len(), r2.len(), r3.len());
+            let (mut v0_0, mut v0_1) = (0u32, 0u32);
+            let (mut v1_0, mut v1_1) = (0u32, 0u32);
+            let (mut v2_0, mut v2_1) = (0u32, 0u32);
+            let (mut v3_0, mut v3_1) = (0u32, 0u32);
+            let (mut d0, mut d1, mut d2, mut d3) = (false, false, false, false);
+
+            for &root in roots {
+                // Step all 4 active cells in lockstep through `root` for 4× memory-level parallelism
+                let mut n0 = root;
+                let mut n1 = root;
+                let mut n2 = root;
+                let mut n3 = root;
+                let mut a0 = !d0;
+                let mut a1 = !d1;
+                let mut a2 = !d2;
+                let mut a3 = !d3;
+                while a0 | a1 | a2 | a3 {
+                    if a0 {
+                        let nd = unsafe { *cnodes.get_unchecked(n0) };
+                        if nd.left < 0 {
+                            if !nd.left == 0 {
+                                v0_0 += 1;
+                                if v0_0 >= need0 {
+                                    d0 = true;
+                                }
+                            } else {
+                                v0_1 += 1;
+                                if v0_1 >= need1 {
+                                    d0 = true;
+                                }
+                            }
+                            a0 = false;
+                        } else {
+                            let c = nd.feat();
+                            let val = if c >= 0 && (c as usize) < l0 {
+                                unsafe { *r0.get_unchecked(c as usize) }
+                            } else {
+                                f32::NAN
+                            };
+                            n0 = if val <= nd.thresh { nd.left as usize } else { nd.right() };
+                        }
+                    }
+                    if a1 {
+                        let nd = unsafe { *cnodes.get_unchecked(n1) };
+                        if nd.left < 0 {
+                            if !nd.left == 0 {
+                                v1_0 += 1;
+                                if v1_0 >= need0 {
+                                    d1 = true;
+                                }
+                            } else {
+                                v1_1 += 1;
+                                if v1_1 >= need1 {
+                                    d1 = true;
+                                }
+                            }
+                            a1 = false;
+                        } else {
+                            let c = nd.feat();
+                            let val = if c >= 0 && (c as usize) < l1 {
+                                unsafe { *r1.get_unchecked(c as usize) }
+                            } else {
+                                f32::NAN
+                            };
+                            n1 = if val <= nd.thresh { nd.left as usize } else { nd.right() };
+                        }
+                    }
+                    if a2 {
+                        let nd = unsafe { *cnodes.get_unchecked(n2) };
+                        if nd.left < 0 {
+                            if !nd.left == 0 {
+                                v2_0 += 1;
+                                if v2_0 >= need0 {
+                                    d2 = true;
+                                }
+                            } else {
+                                v2_1 += 1;
+                                if v2_1 >= need1 {
+                                    d2 = true;
+                                }
+                            }
+                            a2 = false;
+                        } else {
+                            let c = nd.feat();
+                            let val = if c >= 0 && (c as usize) < l2 {
+                                unsafe { *r2.get_unchecked(c as usize) }
+                            } else {
+                                f32::NAN
+                            };
+                            n2 = if val <= nd.thresh { nd.left as usize } else { nd.right() };
+                        }
+                    }
+                    if a3 {
+                        let nd = unsafe { *cnodes.get_unchecked(n3) };
+                        if nd.left < 0 {
+                            if !nd.left == 0 {
+                                v3_0 += 1;
+                                if v3_0 >= need0 {
+                                    d3 = true;
+                                }
+                            } else {
+                                v3_1 += 1;
+                                if v3_1 >= need1 {
+                                    d3 = true;
+                                }
+                            }
+                            a3 = false;
+                        } else {
+                            let c = nd.feat();
+                            let val = if c >= 0 && (c as usize) < l3 {
+                                unsafe { *r3.get_unchecked(c as usize) }
+                            } else {
+                                f32::NAN
+                            };
+                            n3 = if val <= nd.thresh { nd.left as usize } else { nd.right() };
+                        }
+                    }
+                }
+                if d0 & d1 & d2 & d3 {
+                    break;
+                }
+            }
+            out_labels[i] = if v0_0 >= v0_1 { lbl0 } else { lbl1 };
+            out_labels[i + 1] = if v1_0 >= v1_1 { lbl0 } else { lbl1 };
+            out_labels[i + 2] = if v2_0 >= v2_1 { lbl0 } else { lbl1 };
+            out_labels[i + 3] = if v3_0 >= v3_1 { lbl0 } else { lbl1 };
+            i += 4;
+        }
+        while i < n {
+            let row = rows[i];
+            let mut v0 = 0u32;
+            let mut v1 = 0u32;
+            for &root in roots {
+                if walk_one(cnodes, root, row) == 0 {
+                    v0 += 1;
+                    if v0 >= need0 {
+                        break;
+                    }
+                } else {
+                    v1 += 1;
+                    if v1 >= need1 {
+                        break;
+                    }
+                }
+            }
+            out_labels[i] = if v0 >= v1 { lbl0 } else { lbl1 };
+            i += 1;
+        }
+    }
+
+    #[inline(always)]
+    fn eval_one_compact_prebaked(
+        &self,
+        cnodes: &[CompactNode],
+        row_slice: &[f32],
+        votes_buf: &mut [u32],
+    ) -> i32 {
+        let rlen = row_slice.len();
+        let n_classes = self.n_classes;
+        if self.roots.len() == 1 {
+            let mut n = self.roots[0];
+            loop {
+                let nd = unsafe { *cnodes.get_unchecked(n) };
+                if nd.left < 0 {
+                    return unsafe { *self.class_labels.get_unchecked((!nd.left) as usize) };
+                }
+                let col = nd.feat();
+                let val = if col >= 0 && (col as usize) < rlen {
+                    unsafe { *row_slice.get_unchecked(col as usize) }
+                } else {
+                    f32::NAN
+                };
+                n = if val <= nd.thresh { nd.left as usize } else { nd.right() };
+            }
+        }
+        votes_buf[..n_classes].fill(0);
+        for &root in &self.roots {
+            let mut n = root;
+            loop {
+                let nd = unsafe { *cnodes.get_unchecked(n) };
+                if nd.left < 0 {
+                    unsafe { *votes_buf.get_unchecked_mut((!nd.left) as usize) += 1 };
+                    break;
+                }
+                let col = nd.feat();
+                let val = if col >= 0 && (col as usize) < rlen {
+                    unsafe { *row_slice.get_unchecked(col as usize) }
+                } else {
+                    f32::NAN
+                };
+                n = if val <= nd.thresh { nd.left as usize } else { nd.right() };
+            }
+        }
+        let mut best_idx = 0usize;
+        let mut best_votes = votes_buf[0];
+        for c in 1..n_classes {
+            if votes_buf[c] > best_votes {
+                best_votes = votes_buf[c];
+                best_idx = c;
+            }
+        }
+        unsafe { *self.class_labels.get_unchecked(best_idx) }
     }
 
     /// Evaluate one cell's measurement slice against this forest with exact OpenCV 4.11.0 parity
@@ -1145,5 +1489,23 @@ mod tests {
         }
         // Check exact tie-break (2.5 -> 2 votes c0, 2 votes c1 -> 10; 3.5 -> 1 vote c0, 3 votes c1 -> 20)
         assert_eq!(expected, [10, 10, 10, 20, 20, 20, 10]);
+
+        // Also test compact 12-byte 4-wide ILP batch evaluator (`missing_child == right` for all nodes)
+        let missing_right = [2, -1, -1, 5, -1, -1, 8, -1, -1, 11, -1, -1];
+        let prep_compact = PreparedForest::new(
+            1, &roots, &feat, &thresh, &left, &right, &missing_right, &class_idx, None, &labels, Some(&col_maps),
+        )
+        .unwrap();
+        assert!(prep_compact.compact_nodes.is_some());
+        let expected_r = eval_rtrees_flat(
+            &meas, &offs, &cnts, None, 1, 1, &col_maps, &roots, &feat, &thresh, &left, &right,
+            &missing_right, &class_idx, None, &labels,
+        )
+        .unwrap();
+        let row_slices: Vec<&[f32]> = (0..samples.len()).map(|i| &meas[i * 2..i * 2 + 2]).collect();
+        let cmaps_vec: Vec<&[i32]> = vec![&col_maps[..]; samples.len()];
+        let mut batch_out = vec![-1i32; samples.len()];
+        prep_compact.eval_flat_batch(&row_slices, &cmaps_vec, &mut batch_out, &mut votes);
+        assert_eq!(batch_out, expected_r, "4-wide compact ILP batch must match eval_rtrees_flat bit-for-bit");
     }
 }

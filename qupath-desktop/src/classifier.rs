@@ -798,12 +798,15 @@ pub fn run_classifier_on_store(
 
     qupath_rust_core::init_rayon_once();
     const CHUNK: usize = 4096;
+    const MICRO: usize = 512;
     let reset_existing = !is_composite;
     let meas_total = meas.len();
 
-    // Phase 1: Fused single-pass parallel evaluation over 4,096-object chunks.
-    // Every RTrees + Threshold leaf runs on each cell while its measurement slice sits hot in L1
-    // cache (eliminating 8-9 full scans of the 370 MiB measurement buffer + 40+ MiB scratch Vecs!).
+    // Phase 1: L2-cache-blocked parallel evaluation over 4,096-object chunks processed in 512-cell
+    // micro-batches, OUTER-looping over one forest/leaf at a time:
+    // - 512 cells' measurements (~440 KB) + 1 compact 12-byte forest (~150-250 KB) fit SIMULTANEOUSLY
+    //   inside each CPU core's 1 MB L2 cache (eliminating the 8-9-forest L2 thrashing!), and
+    // - `eval_flat_batch` walks 4 cells in lockstep per tree for 4x memory-level parallelism!
     let chunk_results: Vec<(usize, Vec<Vec<i32>>)> = objs
         .par_chunks(CHUNK)
         .zip(live_idx.par_chunks_mut(CHUNK))
@@ -811,98 +814,79 @@ pub fn run_classifier_on_store(
             let mut touched_cnt = 0usize;
             let mut combo_map: HashMap<Vec<i32>, u32> = HashMap::new();
             let mut combos: Vec<Vec<i32>> = Vec::new();
-            let mut seq: Vec<i32> = Vec::with_capacity(prepared.len().min(16));
             let mut votes_buf: Vec<u32> = vec![0u32; max_rtrees_classes.max(1)];
 
-            for (o, out_slot) in obj_chunk.iter().zip(out_chunk.iter_mut()) {
-                if !kind_matches_any[o.kind as usize] {
-                    continue;
-                }
-                let mut cur = -1i32;
-                let mut obj_touched = reset_existing;
-                seq.clear();
+            // Tiny L1-resident scratch buffers reused across every 512-cell micro-batch
+            let mut active_local: Vec<usize> = Vec::with_capacity(MICRO);
+            let mut batch_rows: Vec<&[f32]> = Vec::with_capacity(MICRO);
+            let mut batch_sids: Vec<i32> = Vec::with_capacity(MICRO);
+            let mut leaf_in_idx: Vec<usize> = Vec::with_capacity(MICRO);
+            let mut leaf_rows: Vec<&[f32]> = Vec::with_capacity(MICRO);
+            let mut leaf_cmaps: Vec<&[i32]> = Vec::with_capacity(MICRO);
+            let mut leaf_labels: Vec<i32> = Vec::with_capacity(MICRO);
 
-                // Resolve cell's measurement slice ONCE for all leaves in this composite classifier
-                let sid = o.meas_schema_idx;
-                let has_valid_row = sid >= 0 && (sid as usize) < n_schemas;
-                let row_slice: &[f32] = if has_valid_row {
-                    let off_u = o.meas_off as usize;
-                    let end_u = off_u.saturating_add(o.meas_len as usize).min(meas_total);
-                    if off_u <= end_u {
-                        &meas[off_u..end_u]
-                    } else {
-                        &[]
-                    }
-                } else {
-                    &[]
-                };
+            let mut cur_cls = [-1i32; MICRO];
+            let mut obj_touched = [false; MICRO];
+            let mut seqs: Vec<Vec<i32>> = (0..MICRO).map(|_| Vec::new()).collect();
 
-                for leaf in &prepared {
-                    let add_id = match leaf {
-                        PreparedLeaf::Threshold {
-                            filter,
-                            col_per_schema,
-                            threshold,
-                            below_id,
-                            equals_id,
-                            above_id,
-                        } => {
-                            if !filter.matches_kind(o.kind) || !has_valid_row {
-                                -1
-                            } else if (sid as usize) < col_per_schema.len() {
-                                let col = col_per_schema[sid as usize];
-                                if col >= 0 && (col as usize) < row_slice.len() {
-                                    let val = unsafe { *row_slice.get_unchecked(col as usize) } as f64;
-                                    if val.is_finite() {
-                                        if val > *threshold {
-                                            *above_id
-                                        } else if val < *threshold {
-                                            *below_id
-                                        } else {
-                                            *equals_id
-                                        }
-                                    } else {
-                                        -1
-                                    }
-                                } else {
-                                    -1
-                                }
-                            } else {
-                                -1
-                            }
-                        }
-                        PreparedLeaf::RTrees {
-                            filter,
-                            n_active,
-                            col_maps,
-                            class_ids,
-                            forest,
-                        } => {
-                            if !filter.matches_kind(o.kind) || !has_valid_row {
-                                -1
-                            } else {
-                                let cmap = if *n_active == 0 {
-                                    &[][..]
-                                } else {
-                                    let s = sid as usize;
-                                    &col_maps[s * *n_active..(s + 1) * *n_active]
-                                };
-                                let lbl = forest.eval_flat_row(row_slice, cmap, &mut votes_buf);
-                                if lbl >= 0 && (lbl as usize) < class_ids.len() {
-                                    class_ids[lbl as usize]
-                                } else {
-                                    -1
-                                }
-                            }
-                        }
-                    };
-                    if add_id < 0 {
+            let mut m_start = 0usize;
+            while m_start < obj_chunk.len() {
+                let m_end = (m_start + MICRO).min(obj_chunk.len());
+                let m_len = m_end - m_start;
+                active_local.clear();
+                batch_rows.clear();
+                batch_sids.clear();
+
+                for rel in 0..m_len {
+                    let o = &obj_chunk[m_start + rel];
+                    if !kind_matches_any[o.kind as usize] {
                         continue;
                     }
-                    obj_touched = true;
+                    let slot = active_local.len();
+                    active_local.push(rel);
+                    cur_cls[slot] = -1;
+                    obj_touched[slot] = reset_existing;
+                    seqs[slot].clear();
+                    let sid = o.meas_schema_idx;
+                    if sid >= 0 && (sid as usize) < n_schemas {
+                        let off_u = o.meas_off as usize;
+                        let end_u = off_u.saturating_add(o.meas_len as usize).min(meas_total);
+                        batch_rows.push(if off_u <= end_u {
+                            &meas[off_u..end_u]
+                        } else {
+                            &[]
+                        });
+                        batch_sids.push(sid);
+                    } else {
+                        batch_rows.push(&[]);
+                        batch_sids.push(-1);
+                    }
+                }
+
+                let n_act = active_local.len();
+                if n_act == 0 {
+                    m_start = m_end;
+                    continue;
+                }
+
+                // Helper closure to apply one predicted `add_id` to slot `s`
+                #[inline(always)]
+                fn apply_add(
+                    slot: usize,
+                    add_id: i32,
+                    cur_cls: &mut [i32; MICRO],
+                    obj_touched: &mut [bool; MICRO],
+                    seqs: &mut [Vec<i32>],
+                ) {
+                    if add_id < 0 {
+                        return;
+                    }
+                    obj_touched[slot] = true;
+                    let seq = &mut seqs[slot];
                     if seq.is_empty() {
+                        let cur = cur_cls[slot];
                         if cur < 0 || cur == add_id {
-                            cur = add_id;
+                            cur_cls[slot] = add_id;
                         } else {
                             seq.push(cur);
                             seq.push(add_id);
@@ -912,22 +896,113 @@ pub fn run_classifier_on_store(
                     }
                 }
 
-                if obj_touched {
-                    touched_cnt += 1;
+                for leaf in &prepared {
+                    match leaf {
+                        PreparedLeaf::Threshold {
+                            filter,
+                            col_per_schema,
+                            threshold,
+                            below_id,
+                            equals_id,
+                            above_id,
+                        } => {
+                            for s in 0..n_act {
+                                let o = &obj_chunk[m_start + active_local[s]];
+                                let sid = batch_sids[s];
+                                if sid < 0 || !filter.matches_kind(o.kind) {
+                                    continue;
+                                }
+                                if (sid as usize) >= col_per_schema.len() {
+                                    continue;
+                                }
+                                let col = col_per_schema[sid as usize];
+                                let row = batch_rows[s];
+                                if col < 0 || (col as usize) >= row.len() {
+                                    continue;
+                                }
+                                let val = unsafe { *row.get_unchecked(col as usize) } as f64;
+                                if !val.is_finite() {
+                                    continue;
+                                }
+                                let add_id = if val > *threshold {
+                                    *above_id
+                                } else if val < *threshold {
+                                    *below_id
+                                } else {
+                                    *equals_id
+                                };
+                                apply_add(s, add_id, &mut cur_cls, &mut obj_touched, &mut seqs);
+                            }
+                        }
+                        PreparedLeaf::RTrees {
+                            filter,
+                            n_active,
+                            col_maps,
+                            class_ids,
+                            forest,
+                        } => {
+                            leaf_in_idx.clear();
+                            leaf_rows.clear();
+                            leaf_cmaps.clear();
+                            for s in 0..n_act {
+                                let o = &obj_chunk[m_start + active_local[s]];
+                                let sid = batch_sids[s];
+                                if sid < 0 || !filter.matches_kind(o.kind) {
+                                    continue;
+                                }
+                                leaf_in_idx.push(s);
+                                leaf_rows.push(batch_rows[s]);
+                                if *n_active == 0 {
+                                    leaf_cmaps.push(&[][..]);
+                                } else {
+                                    let su = sid as usize;
+                                    leaf_cmaps.push(&col_maps[su * *n_active..(su + 1) * *n_active]);
+                                }
+                            }
+                            if leaf_in_idx.is_empty() {
+                                continue;
+                            }
+                            leaf_labels.resize(leaf_in_idx.len(), -1);
+                            forest.eval_flat_batch(
+                                &leaf_rows,
+                                &leaf_cmaps,
+                                &mut leaf_labels,
+                                &mut votes_buf,
+                            );
+                            for (&s, &lbl) in leaf_in_idx.iter().zip(leaf_labels.iter()) {
+                                let add_id = if lbl >= 0 && (lbl as usize) < class_ids.len() {
+                                    class_ids[lbl as usize]
+                                } else {
+                                    -1
+                                };
+                                apply_add(s, add_id, &mut cur_cls, &mut obj_touched, &mut seqs);
+                            }
+                        }
+                    }
                 }
-                if seq.is_empty() {
-                    *out_slot = cur;
-                } else {
-                    let cid = if let Some(&existing) = combo_map.get(&seq) {
-                        existing
+
+                for s in 0..n_act {
+                    if obj_touched[s] {
+                        touched_cnt += 1;
+                    }
+                    let out_slot = &mut out_chunk[m_start + active_local[s]];
+                    let seq = &seqs[s];
+                    if seq.is_empty() {
+                        *out_slot = cur_cls[s];
                     } else {
-                        let id = combos.len() as u32;
-                        combos.push(seq.clone());
-                        combo_map.insert(seq.clone(), id);
-                        id
-                    };
-                    *out_slot = -(cid as i32) - 2;
+                        let cid = if let Some(&existing) = combo_map.get(seq) {
+                            existing
+                        } else {
+                            let id = combos.len() as u32;
+                            combos.push(seq.clone());
+                            combo_map.insert(seq.clone(), id);
+                            id
+                        };
+                        *out_slot = -(cid as i32) - 2;
+                    }
                 }
+
+                m_start = m_end;
             }
             (touched_cnt, combos)
         })
