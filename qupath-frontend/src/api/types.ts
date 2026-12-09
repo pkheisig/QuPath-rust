@@ -95,6 +95,7 @@ export interface SlideInfo {
   class_counts: ClassCount[];
   rtree_ready: boolean;
   dirty: boolean;
+  metadata_warning?: string | null;
 }
 
 export interface ChannelHistogram {

@@ -3164,4 +3164,67 @@ mod tests {
         let _ = server_thread.join();
         let _ = fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn metadata_dimension_mismatch_warns_and_uses_file_size() {
+        let base = std::env::temp_dir().join(format!(
+            "qp_desktop_meta_mismatch_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let proj_dir = base.join("proj");
+        let data_dir = base.join("data");
+        fs::create_dir_all(&proj_dir).unwrap();
+        let tif_path = proj_dir.join("I18_2.ome.tif");
+        write_synthetic_10ch_f32_bigtiff(&tif_path);
+
+        let qpproj = json!({
+            "version": "0.7.0",
+            "images": [{
+                "entryID": 15,
+                "imageName": "I18_1.ome.tif",
+                "serverBuilder": {
+                    "builderType": "uri",
+                    "uri": "I18_2.ome.tif",
+                    "metadata": {
+                        "width": 960,
+                        "height": 900,
+                        "channels": [{ "name": "DAPI" }, { "name": "CD8" }]
+                    }
+                }
+            }]
+        });
+        fs::write(
+            proj_dir.join("project.qpproj"),
+            serde_json::to_vec_pretty(&qpproj).unwrap(),
+        )
+        .unwrap();
+
+        let (port, state, server_thread) =
+            start_headless_server(0, data_dir, None, Some(&proj_dir)).unwrap();
+        let origin = format!("http://127.0.0.1:{port}");
+        let hdr = [
+            ("Origin", origin.as_str()),
+            ("Sec-Fetch-Site", "same-origin"),
+            ("X-QuPath-Token", state.token.as_str()),
+        ];
+
+        let r_info = http_call(port, "GET", "/api/slide/0/info", &hdr, &[]);
+        assert_eq!(r_info.status, 200);
+        let v: Value = serde_json::from_slice(&r_info.body).unwrap();
+        // Viewer always uses the actual TIFF file's dimensions, never stale .qpproj dimensions.
+        assert_eq!(v["width"].as_u64(), Some(1088));
+        assert_eq!(v["height"].as_u64(), Some(1024));
+        let warn = v["metadata_warning"].as_str().expect("expected metadata_warning");
+        assert!(warn.contains("960×900"), "warning missing expected dims: {warn}");
+        assert!(warn.contains("1088×1024"), "warning missing actual dims: {warn}");
+        assert!(warn.contains("I18_2.ome.tif"), "warning missing filename: {warn}");
+
+        request_shutdown(&state);
+        let _ = server_thread.join();
+        let _ = fs::remove_dir_all(&base);
+    }
 }

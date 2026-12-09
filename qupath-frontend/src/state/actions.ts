@@ -116,6 +116,7 @@ function applyProject(project: Project): void {
           }
         : s.status,
     }));
+    if (initialInfo.metadata_warning) toast(initialInfo.metadata_warning, 'error');
     schedulePostPaintWork(initialInfo.index);
     return;
   }
@@ -248,6 +249,7 @@ export async function selectSlide(index: number): Promise<void> {
       invert: false,
       gamma: 1,
     });
+    if (info.metadata_warning) toast(info.metadata_warning, 'error');
     schedulePostPaintWork(index);
   } catch (e) {
     if (ctrl.signal.aborted) return;

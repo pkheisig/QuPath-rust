@@ -483,6 +483,20 @@ fn slide_info_json(slide: &OpenedSlide) -> Value {
     let live = slide.live.read();
     let (object_counts, class_counts) = slide.cached_counts(store_opt.as_ref(), &live);
 
+    let metadata_warning = match (slide.entry.expected_width, slide.entry.expected_height) {
+        (Some(ew), Some(eh)) if ew != meta.width || eh != meta.height => {
+            let fname = std::path::Path::new(&slide.entry.image_path)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(&slide.entry.image_path);
+            Some(format!(
+                "Image size mismatch: project expects {ew}×{eh}, but {fname} is {}×{} (using file size)",
+                meta.width, meta.height
+            ))
+        }
+        _ => None,
+    };
+
     json!({
         "index": slide.index,
         "id": slide.entry.id,
@@ -505,6 +519,7 @@ fn slide_info_json(slide: &OpenedSlide) -> Value {
         "class_counts": class_counts,
         "rtree_ready": rtree_ready,
         "dirty": live.dirty,
+        "metadata_warning": metadata_warning,
     })
 }
 
