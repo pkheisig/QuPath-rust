@@ -1,14 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Paul Heisig — QuPath-Rust
 
-//! Self-updater backend for packaged pure-Rust `QuPath-Rust Dev` desktop builds
-//! (macOS Apple Silicon `.app` bundle and Windows x64 folder).
+//! Self-updater backend for packaged pure-Rust `QuPath-Rust` (stable) and `QuPath-Rust-Dev` (dev)
+//! desktop builds (macOS Apple Silicon `.app` bundle and Windows x64 folder).
 //!
-//! Fetches `version.json` from the Cloudflare R2 dev channel, compares the remote commit SHA
-//! against the compiled-in `QUPATH_DESKTOP_COMMIT`, downloads and SHA-256-verifies the platform
-//! archive into a sibling staging folder, pre-extracts it, and spawns a detached OS swap-and-
-//! relaunch script that waits for the current process to exit, atomically replaces the install,
-//! and relaunches with `--project <path>` if a project was open.
+//! Automatically selects the release channel from the installed bundle/executable name (or
+//! `QUPATH_RUST_UPDATE_CHANNEL`), fetches `version.json` from the matching Cloudflare R2 channel,
+//! compares the remote commit SHA against the compiled-in `QUPATH_DESKTOP_COMMIT`, downloads and
+//! SHA-256-verifies the platform archive into a sibling staging folder, pre-extracts it, and spawns
+//! a detached OS swap-and-relaunch script that waits for the current process to exit, atomically
+//! replaces the install, and relaunches with `--project <path>` if a project was open.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -18,7 +19,88 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const DEFAULT_UPDATE_BASE: &str = "https://qupath-rust-dev.pkheisig.workers.dev/downloads";
+pub const DEFAULT_STABLE_UPDATE_BASE: &str = "https://qupath-rust.pkheisig.workers.dev/downloads";
+pub const DEFAULT_DEV_UPDATE_BASE: &str = "https://qupath-rust-dev.pkheisig.workers.dev/downloads";
+pub const DEFAULT_UPDATE_BASE: &str = DEFAULT_STABLE_UPDATE_BASE;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReleaseChannel {
+    Stable,
+    Dev,
+}
+
+impl ReleaseChannel {
+    pub const fn update_base(self) -> &'static str {
+        match self {
+            Self::Stable => DEFAULT_STABLE_UPDATE_BASE,
+            Self::Dev => DEFAULT_DEV_UPDATE_BASE,
+        }
+    }
+
+    pub const fn app_name(self) -> &'static str {
+        match self {
+            Self::Stable => "QuPath-Rust",
+            Self::Dev => "QuPath-Rust-Dev",
+        }
+    }
+
+    pub fn artifact_name_for_platform(self) -> Option<String> {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            return Some(format!("{}-darwin-arm64.tar.gz", self.app_name()));
+        }
+        #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+        {
+            return Some(format!("{}-windows-x64.zip", self.app_name()));
+        }
+        #[allow(unreachable_code)]
+        None
+    }
+}
+
+/// Detect whether an installed app or executable path belongs to the `Dev` or `Stable` channel.
+/// Inspects only the last 4 path segments (handling both `/` and `\` separators) so unrelated
+/// ancestor directories like `/Users/dev/...` do not affect channel detection.
+pub fn detect_channel_from_path(path: &Path) -> ReleaseChannel {
+    let raw = path.to_string_lossy();
+    let is_dev = raw
+        .rsplit(['/', '\\'])
+        .filter(|seg| !seg.is_empty())
+        .take(4)
+        .any(|seg| {
+            let lower = seg.to_ascii_lowercase();
+            let stem = lower
+                .strip_suffix(".app")
+                .or_else(|| lower.strip_suffix(".exe"))
+                .unwrap_or(&lower);
+            stem == "qupath-rust-dev"
+        });
+    if is_dev {
+        ReleaseChannel::Dev
+    } else {
+        ReleaseChannel::Stable
+    }
+}
+
+pub fn detect_release_channel() -> ReleaseChannel {
+    if let Ok(ov) = std::env::var("QUPATH_RUST_UPDATE_CHANNEL") {
+        match ov.trim().to_ascii_lowercase().as_str() {
+            "dev" => return ReleaseChannel::Dev,
+            "stable" | "main" => return ReleaseChannel::Stable,
+            _ => {}
+        }
+    }
+    if let Ok(test_root) = std::env::var("QUPATH_RUST_TEST_INSTALL_ROOT") {
+        let t = test_root.trim();
+        if !t.is_empty() {
+            return detect_channel_from_path(Path::new(t));
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        return detect_channel_from_path(&exe);
+    }
+    ReleaseChannel::Stable
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct InstallTarget {
@@ -52,7 +134,7 @@ pub fn get_update_base_url() -> String {
                 .ok()
                 .filter(|s| !s.trim().is_empty())
         })
-        .unwrap_or_else(|| DEFAULT_UPDATE_BASE.to_string());
+        .unwrap_or_else(|| detect_release_channel().update_base().to_string());
     raw.trim().trim_end_matches('/').to_string()
 }
 
@@ -73,16 +155,7 @@ pub fn detect_artifact_name() -> Option<String> {
             return Some(t.to_string());
         }
     }
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    {
-        return Some("QuPath-Rust-Dev-darwin-arm64.tar.gz".to_string());
-    }
-    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-    {
-        return Some("QuPath-Rust-Dev-windows-x64.zip".to_string());
-    }
-    #[allow(unreachable_code)]
-    None
+    detect_release_channel().artifact_name_for_platform()
 }
 
 pub fn commits_match(a: &str, b: &str) -> bool {
@@ -119,8 +192,9 @@ fn dir_is_writable(dir: &Path) -> bool {
     }
 }
 
-/// Detect whether we are running from an installed `QuPath-Rust-Dev.app` bundle (macOS) or
-/// `QuPath-Rust-Dev\` directory (Windows). Returns `None` for `cargo run` / `target/` dev binaries.
+/// Detect whether we are running from an installed `QuPath-Rust.app` / `QuPath-Rust-Dev.app`
+/// bundle (macOS) or `QuPath-Rust\` / `QuPath-Rust-Dev\` directory (Windows). Returns `None` for
+/// `cargo run` / `target/` dev binaries.
 pub fn detect_install_target() -> Option<InstallTarget> {
     if let Ok(test_root) = std::env::var("QUPATH_RUST_TEST_INSTALL_ROOT") {
         let t = test_root.trim();
@@ -134,7 +208,8 @@ pub fn detect_install_target() -> Option<InstallTarget> {
             let relaunch_exe = if is_mac_app {
                 root.clone()
             } else {
-                root.join("QuPath-Rust-Dev.exe")
+                let app_name = detect_channel_from_path(&root).app_name();
+                root.join(format!("{app_name}.exe"))
             };
             let writable = root.parent().is_some_and(dir_is_writable);
             return Some(InstallTarget {
@@ -208,7 +283,10 @@ pub fn resolve_install_target_from_exe(exe: &Path) -> Option<InstallTarget> {
             .and_then(|n| n.to_str())
             .unwrap_or("")
             .to_ascii_lowercase();
-        if exe_name.contains("qupath-rust-dev") || exe_name == "qupath-desktop.exe" {
+        if exe_name == "qupath-rust.exe"
+            || exe_name == "qupath-rust-dev.exe"
+            || exe_name == "qupath-desktop.exe"
+        {
             let writable = dir.parent().is_some_and(dir_is_writable);
             return Some(InstallTarget {
                 install_root: dir.to_path_buf(),
@@ -295,7 +373,7 @@ pub fn parse_manifest(
     let remote_version = root
         .get("version")
         .and_then(|v| v.as_str())
-        .unwrap_or("0.1.0-dev")
+        .unwrap_or("0.1.0")
         .to_string();
     let remote_commit = root
         .get("commit")
@@ -418,7 +496,7 @@ pub fn stage_update() -> Result<StagedUpdate, String> {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0);
-    let staging_dir = parent.join(format!(".qupath-rust-dev-update-{pid}-{ts}"));
+    let staging_dir = parent.join(format!(".qupath-rust-update-{pid}-{ts}"));
     fs::create_dir_all(&staging_dir)
         .map_err(|e| format!("Failed creating staging directory: {e}"))?;
 
@@ -724,7 +802,7 @@ fn spawn_swap_and_relaunch(
     let tmp_dir = std::env::temp_dir();
 
     if target.is_mac_app {
-        let script_path = tmp_dir.join(format!("qupath-rust-dev-swap-{pid}.sh"));
+        let script_path = tmp_dir.join(format!("qupath-rust-swap-{pid}.sh"));
         let script = build_mac_swap_script(
             pid,
             &target.install_root,
@@ -752,7 +830,7 @@ fn spawn_swap_and_relaunch(
             .map_err(|e| format!("Failed launching macOS swap script: {e}"))?;
         Ok(())
     } else {
-        let script_path = tmp_dir.join(format!("qupath-rust-dev-swap-{pid}.ps1"));
+        let script_path = tmp_dir.join(format!("qupath-rust-swap-{pid}.ps1"));
         let script = build_windows_swap_script(
             pid,
             &target.install_root,
@@ -845,6 +923,17 @@ pub fn build_windows_swap_script(
 ) -> String {
     let proj = open_project_path.unwrap_or("");
     let backup = format!("{}.old.{pid}", target.to_string_lossy());
+    let channel = if detect_channel_from_path(relaunch_exe) == ReleaseChannel::Dev
+        || detect_channel_from_path(target) == ReleaseChannel::Dev
+    {
+        ReleaseChannel::Dev
+    } else {
+        ReleaseChannel::Stable
+    };
+    let app_name = channel.app_name();
+    let ico_name = format!("{app_name}.ico");
+    let lnk_name = format!("{app_name}.lnk");
+    let fallback_exe_name = format!("{app_name}.exe");
     format!(
         "$ErrorActionPreference = 'Stop'\n\
          Set-Location -LiteralPath $env:TEMP\n\
@@ -885,12 +974,15 @@ pub fn build_windows_swap_script(
          if ($swapped -and (Test-Path -LiteralPath $backup)) {{\n\
            Remove-Item -LiteralPath $backup -Recurse -Force -ErrorAction SilentlyContinue\n\
          }}\n\
+         if (-not (Test-Path -LiteralPath $exe)) {{\n\
+           $exe = Join-Path $target {fallback_exe_name}\n\
+         }}\n\
          if ($swapped) {{\n\
            try {{\n\
-             $ico = Join-Path $target 'QuPath-Rust-Dev.ico'\n\
+             $ico = Join-Path $target {ico_name}\n\
              $iconLoc = if (Test-Path -LiteralPath $ico) {{ \"$ico,0\" }} else {{ \"$exe,0\" }}\n\
              $ws = New-Object -ComObject WScript.Shell\n\
-             foreach ($lnk in @((Join-Path ([Environment]::GetFolderPath('Desktop')) 'QuPath-Rust-Dev.lnk'), (Join-Path ([Environment]::GetFolderPath('Programs')) 'QuPath-Rust-Dev.lnk'))) {{\n\
+             foreach ($lnk in @((Join-Path ([Environment]::GetFolderPath('Desktop')) {lnk_name}), (Join-Path ([Environment]::GetFolderPath('Programs')) {lnk_name}))) {{\n\
                if (Test-Path -LiteralPath $lnk) {{\n\
                  $s = $ws.CreateShortcut($lnk)\n\
                  $s.TargetPath = $exe\n\
@@ -917,6 +1009,9 @@ pub fn build_windows_swap_script(
         staging_parent = ps_quote(&staging_parent.to_string_lossy()),
         exe = ps_quote(&relaunch_exe.to_string_lossy()),
         proj = ps_quote(proj),
+        ico_name = ps_quote(&ico_name),
+        lnk_name = ps_quote(&lnk_name),
+        fallback_exe_name = ps_quote(&fallback_exe_name),
     )
 }
 
@@ -1204,7 +1299,65 @@ mod tests {
     }
 
     #[test]
+    fn release_channel_detection_distinguishes_stable_and_dev() {
+        assert_eq!(
+            detect_channel_from_path(Path::new("/Applications/QuPath-Rust.app/Contents/MacOS/QuPath-Rust")),
+            ReleaseChannel::Stable
+        );
+        assert_eq!(
+            detect_channel_from_path(Path::new("/Users/dev/Applications/QuPath-Rust.app/Contents/MacOS/QuPath-Rust")),
+            ReleaseChannel::Stable
+        );
+        assert_eq!(
+            detect_channel_from_path(Path::new("/Applications/QuPath-Rust-Dev.app/Contents/MacOS/QuPath-Rust-Dev")),
+            ReleaseChannel::Dev
+        );
+        assert_eq!(
+            detect_channel_from_path(Path::new(r"C:\Users\me\AppData\Local\QuPath-Rust\QuPath-Rust.exe")),
+            ReleaseChannel::Stable
+        );
+        assert_eq!(
+            detect_channel_from_path(Path::new(r"C:\Users\me\AppData\Local\QuPath-Rust-Dev\QuPath-Rust-Dev.exe")),
+            ReleaseChannel::Dev
+        );
+        assert_eq!(
+            ReleaseChannel::Stable.update_base(),
+            "https://qupath-rust.pkheisig.workers.dev/downloads"
+        );
+        assert_eq!(
+            ReleaseChannel::Dev.update_base(),
+            "https://qupath-rust-dev.pkheisig.workers.dev/downloads"
+        );
+
+        let win_stable = build_windows_swap_script(
+            101,
+            Path::new(r"C:\Users\me\AppData\Local\QuPath-Rust"),
+            Path::new(r"C:\Users\me\AppData\Local\.stage\QuPath-Rust"),
+            Path::new(r"C:\Users\me\AppData\Local\.stage"),
+            Path::new(r"C:\Users\me\AppData\Local\QuPath-Rust\QuPath-Rust.exe"),
+            None,
+        );
+        assert!(win_stable.contains("'QuPath-Rust.ico'"));
+        assert!(win_stable.contains("'QuPath-Rust.lnk'"));
+        assert!(!win_stable.contains("QuPath-Rust-Dev"));
+
+        let win_dev = build_windows_swap_script(
+            102,
+            Path::new(r"C:\Users\me\AppData\Local\QuPath-Rust-Dev"),
+            Path::new(r"C:\Users\me\AppData\Local\.stage\QuPath-Rust-Dev"),
+            Path::new(r"C:\Users\me\AppData\Local\.stage"),
+            Path::new(r"C:\Users\me\AppData\Local\QuPath-Rust-Dev\QuPath-Rust-Dev.exe"),
+            None,
+        );
+        assert!(win_dev.contains("'QuPath-Rust-Dev.ico'"));
+        assert!(win_dev.contains("'QuPath-Rust-Dev.lnk'"));
+    }
+
+    #[test]
     fn windows_install_target_rejects_shared_folders() {
+        assert!(is_dedicated_windows_install_dir(Path::new(
+            r"C:\Users\me\AppData\Local\QuPath-Rust"
+        )));
         assert!(is_dedicated_windows_install_dir(Path::new(
             r"C:\Users\me\AppData\Local\QuPath-Rust-Dev"
         )));
