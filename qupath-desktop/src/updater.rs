@@ -1003,14 +1003,18 @@ pub fn build_windows_swap_script(
                if (Test-Path -LiteralPath $candIco) {{ $ico = $candIco; break }}\n\
              }}\n\
              $iconLoc = if ($ico) {{ \"$ico,0\" }} else {{ \"$exe,0\" }}\n\
+             $targetPrefix = $target.Replace('/', '\\').TrimEnd('\\') + '\\'\n\
              $ws = New-Object -ComObject WScript.Shell\n\
              foreach ($lnk in {lnk_names_ps}) {{\n\
                if (Test-Path -LiteralPath $lnk) {{\n\
                  $s = $ws.CreateShortcut($lnk)\n\
-                 $s.TargetPath = $exe\n\
-                 $s.WorkingDirectory = $target\n\
-                 $s.IconLocation = $iconLoc\n\
-                 $s.Save()\n\
+                 $curTarget = ([string]$s.TargetPath).Replace('/', '\\')\n\
+                 if ($curTarget.StartsWith($targetPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {{\n\
+                   $s.TargetPath = $exe\n\
+                   $s.WorkingDirectory = $target\n\
+                   $s.IconLocation = $iconLoc\n\
+                   $s.Save()\n\
+                 }}\n\
                }}\n\
              }}\n\
              Start-Process -FilePath 'ie4uinit.exe' -ArgumentList '-show' -WindowStyle Hidden -ErrorAction SilentlyContinue\n\
@@ -1398,6 +1402,9 @@ mod tests {
         assert!(win_dev_to_stable.contains("(Join-Path $target 'QuPath-Rust.ico')"));
         assert!(win_dev_to_stable.contains("'QuPath-Rust-Dev.lnk'"));
         assert!(win_dev_to_stable.contains("'QuPath-Rust.lnk'"));
+        assert!(win_dev_to_stable.contains(r#"$targetPrefix = $target.Replace('/', '\').TrimEnd('\') + '\'"#));
+        assert!(win_dev_to_stable.contains(r#"$curTarget = ([string]$s.TargetPath).Replace('/', '\')"#));
+        assert!(win_dev_to_stable.contains("$curTarget.StartsWith($targetPrefix, [System.StringComparison]::OrdinalIgnoreCase)"));
     }
 
     #[test]

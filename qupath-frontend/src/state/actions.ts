@@ -590,7 +590,7 @@ export async function checkForUpdates(silent = false): Promise<void> {
       return;
     }
     if (!info.update_available) {
-      toast('QuPath-Rust Dev is up to date.');
+      toast('QuPath-Rust is up to date.');
       return;
     }
     if (!info.can_self_update) {
@@ -599,7 +599,7 @@ export async function checkForUpdates(silent = false): Promise<void> {
     }
     setState({
       confirm: {
-        question: `Update QuPath-Rust Dev to ${info.remote_commit.slice(0, 7)} and restart?`,
+        question: `Update QuPath-Rust to ${info.remote_commit.slice(0, 7)} and restart?`,
         action: 'Update',
         run: () => void applyUpdate(),
       },
@@ -620,7 +620,7 @@ export async function handleUpdateButtonClick(): Promise<void> {
   if (s.updateInfo?.update_available && s.updateInfo.can_self_update) {
     setState({
       confirm: {
-        question: `Update QuPath-Rust Dev to ${s.updateInfo.remote_commit.slice(0, 7)} and restart?`,
+        question: `Update QuPath-Rust to ${s.updateInfo.remote_commit.slice(0, 7)} and restart?`,
         action: 'Update',
         run: () => void applyUpdate(),
       },
