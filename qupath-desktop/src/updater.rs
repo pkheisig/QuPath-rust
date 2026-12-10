@@ -59,27 +59,25 @@ impl ReleaseChannel {
 }
 
 /// Detect whether an installed app or executable path belongs to the `Dev` or `Stable` channel.
-/// Inspects only the last 4 path segments (handling both `/` and `\` separators) so unrelated
-/// ancestor directories like `/Users/dev/...` do not affect channel detection.
+/// Scans from the innermost segment outward (up to 4 segments, handling both `/` and `\`
+/// separators) and returns on the first explicit channel match (`qupath-rust-dev` or
+/// `qupath-rust`) so unrelated outer ancestor directories cannot override the actual install name.
 pub fn detect_channel_from_path(path: &Path) -> ReleaseChannel {
     let raw = path.to_string_lossy();
-    let is_dev = raw
-        .rsplit(['/', '\\'])
-        .filter(|seg| !seg.is_empty())
-        .take(4)
-        .any(|seg| {
-            let lower = seg.to_ascii_lowercase();
-            let stem = lower
-                .strip_suffix(".app")
-                .or_else(|| lower.strip_suffix(".exe"))
-                .unwrap_or(&lower);
-            stem == "qupath-rust-dev"
-        });
-    if is_dev {
-        ReleaseChannel::Dev
-    } else {
-        ReleaseChannel::Stable
+    for seg in raw.rsplit(['/', '\\']).filter(|seg| !seg.is_empty()).take(4) {
+        let lower = seg.to_ascii_lowercase();
+        let stem = lower
+            .strip_suffix(".app")
+            .or_else(|| lower.strip_suffix(".exe"))
+            .unwrap_or(&lower);
+        if stem == "qupath-rust-dev" {
+            return ReleaseChannel::Dev;
+        }
+        if stem == "qupath-rust" {
+            return ReleaseChannel::Stable;
+        }
     }
+    ReleaseChannel::Stable
 }
 
 pub fn detect_release_channel() -> ReleaseChannel {
@@ -923,17 +921,32 @@ pub fn build_windows_swap_script(
 ) -> String {
     let proj = open_project_path.unwrap_or("");
     let backup = format!("{}.old.{pid}", target.to_string_lossy());
-    let channel = if detect_channel_from_path(relaunch_exe) == ReleaseChannel::Dev
+    let installed_channel = if detect_channel_from_path(relaunch_exe) == ReleaseChannel::Dev
         || detect_channel_from_path(target) == ReleaseChannel::Dev
     {
         ReleaseChannel::Dev
     } else {
         ReleaseChannel::Stable
     };
-    let app_name = channel.app_name();
-    let ico_name = format!("{app_name}.ico");
-    let lnk_name = format!("{app_name}.lnk");
-    let fallback_exe_name = format!("{app_name}.exe");
+    let staged_channel = detect_channel_from_path(staged);
+    let installed_app_name = installed_channel.app_name();
+    let staged_app_name = staged_channel.app_name();
+    let staged_exe_name = format!("{staged_app_name}.exe");
+    let installed_exe_name = format!("{installed_app_name}.exe");
+    let staged_ico_name = format!("{staged_app_name}.ico");
+    let installed_ico_name = format!("{installed_app_name}.ico");
+    let lnk_names_ps = if installed_app_name == staged_app_name {
+        format!(
+            "@((Join-Path ([Environment]::GetFolderPath('Desktop')) {l}), (Join-Path ([Environment]::GetFolderPath('Programs')) {l}))",
+            l = ps_quote(&format!("{installed_app_name}.lnk")),
+        )
+    } else {
+        format!(
+            "@((Join-Path ([Environment]::GetFolderPath('Desktop')) {l1}), (Join-Path ([Environment]::GetFolderPath('Programs')) {l1}), (Join-Path ([Environment]::GetFolderPath('Desktop')) {l2}), (Join-Path ([Environment]::GetFolderPath('Programs')) {l2}))",
+            l1 = ps_quote(&format!("{installed_app_name}.lnk")),
+            l2 = ps_quote(&format!("{staged_app_name}.lnk")),
+        )
+    };
     format!(
         "$ErrorActionPreference = 'Stop'\n\
          Set-Location -LiteralPath $env:TEMP\n\
@@ -975,14 +988,23 @@ pub fn build_windows_swap_script(
            Remove-Item -LiteralPath $backup -Recurse -Force -ErrorAction SilentlyContinue\n\
          }}\n\
          if (-not (Test-Path -LiteralPath $exe)) {{\n\
-           $exe = Join-Path $target {fallback_exe_name}\n\
+           foreach ($cand in @((Join-Path $target {staged_exe_name}), (Join-Path $target {installed_exe_name}))) {{\n\
+             if (Test-Path -LiteralPath $cand) {{ $exe = $cand; break }}\n\
+           }}\n\
+         }}\n\
+         if (-not (Test-Path -LiteralPath $exe)) {{\n\
+           $foundExe = Get-ChildItem -LiteralPath $target -Filter '*.exe' -File -ErrorAction SilentlyContinue | Where-Object {{ $_.Name -notlike '*console*' }} | Select-Object -First 1\n\
+           if ($foundExe) {{ $exe = $foundExe.FullName }}\n\
          }}\n\
          if ($swapped) {{\n\
            try {{\n\
-             $ico = Join-Path $target {ico_name}\n\
-             $iconLoc = if (Test-Path -LiteralPath $ico) {{ \"$ico,0\" }} else {{ \"$exe,0\" }}\n\
+             $ico = $null\n\
+             foreach ($candIco in @((Join-Path $target {staged_ico_name}), (Join-Path $target {installed_ico_name}))) {{\n\
+               if (Test-Path -LiteralPath $candIco) {{ $ico = $candIco; break }}\n\
+             }}\n\
+             $iconLoc = if ($ico) {{ \"$ico,0\" }} else {{ \"$exe,0\" }}\n\
              $ws = New-Object -ComObject WScript.Shell\n\
-             foreach ($lnk in @((Join-Path ([Environment]::GetFolderPath('Desktop')) {lnk_name}), (Join-Path ([Environment]::GetFolderPath('Programs')) {lnk_name}))) {{\n\
+             foreach ($lnk in {lnk_names_ps}) {{\n\
                if (Test-Path -LiteralPath $lnk) {{\n\
                  $s = $ws.CreateShortcut($lnk)\n\
                  $s.TargetPath = $exe\n\
@@ -1009,9 +1031,11 @@ pub fn build_windows_swap_script(
         staging_parent = ps_quote(&staging_parent.to_string_lossy()),
         exe = ps_quote(&relaunch_exe.to_string_lossy()),
         proj = ps_quote(proj),
-        ico_name = ps_quote(&ico_name),
-        lnk_name = ps_quote(&lnk_name),
-        fallback_exe_name = ps_quote(&fallback_exe_name),
+        staged_exe_name = ps_quote(&staged_exe_name),
+        installed_exe_name = ps_quote(&installed_exe_name),
+        staged_ico_name = ps_quote(&staged_ico_name),
+        installed_ico_name = ps_quote(&installed_ico_name),
+        lnk_names_ps = lnk_names_ps,
     )
 }
 
@@ -1321,6 +1345,14 @@ mod tests {
             ReleaseChannel::Dev
         );
         assert_eq!(
+            detect_channel_from_path(Path::new(r"C:\QuPath-Rust-Dev\dist\QuPath-Rust\QuPath-Rust.exe")),
+            ReleaseChannel::Stable
+        );
+        assert_eq!(
+            detect_channel_from_path(Path::new("/tmp/QuPath-Rust/nested/QuPath-Rust-Dev.app/Contents/MacOS/QuPath-Rust-Dev")),
+            ReleaseChannel::Dev
+        );
+        assert_eq!(
             ReleaseChannel::Stable.update_base(),
             "https://qupath-rust.pkheisig.workers.dev/downloads"
         );
@@ -1351,6 +1383,21 @@ mod tests {
         );
         assert!(win_dev.contains("'QuPath-Rust-Dev.ico'"));
         assert!(win_dev.contains("'QuPath-Rust-Dev.lnk'"));
+
+        // Cross-channel override (Dev install receiving Stable package): must fall back to staged
+        // `QuPath-Rust.exe` / `QuPath-Rust.ico` while repointing existing `QuPath-Rust-Dev.lnk`.
+        let win_dev_to_stable = build_windows_swap_script(
+            103,
+            Path::new(r"C:\Users\me\AppData\Local\QuPath-Rust-Dev"),
+            Path::new(r"C:\Users\me\AppData\Local\.stage\QuPath-Rust"),
+            Path::new(r"C:\Users\me\AppData\Local\.stage"),
+            Path::new(r"C:\Users\me\AppData\Local\QuPath-Rust-Dev\QuPath-Rust-Dev.exe"),
+            None,
+        );
+        assert!(win_dev_to_stable.contains("(Join-Path $target 'QuPath-Rust.exe')"));
+        assert!(win_dev_to_stable.contains("(Join-Path $target 'QuPath-Rust.ico')"));
+        assert!(win_dev_to_stable.contains("'QuPath-Rust-Dev.lnk'"));
+        assert!(win_dev_to_stable.contains("'QuPath-Rust.lnk'"));
     }
 
     #[test]
