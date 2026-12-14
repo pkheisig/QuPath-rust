@@ -250,6 +250,7 @@ public class PathIO {
 				logger.warn("Attempting to extract server from legacy data file - this may result in errors");
 			return DefaultImageServerBuilder.createInstance(null, uri);
 		} else {
+			qupath.lib.rust.RustTiffPortability.ensureGsonRegistered();
 			String json = serverString;
 			var wrapper = GsonTools.getInstance().fromJson(json, ServerBuilderWrapper.class);
 			if (warnIfInvalid && !Objects.equals(wrapper.dataVersion, DATA_FILE_VERSION)) {
@@ -283,6 +284,20 @@ public class PathIO {
 			return wrapper;
 		}
 		
+	}
+
+	private static String serializeServerBuilderWrapper(ServerBuilder<?> builder, String serverPath) {
+		qupath.lib.rust.RustTiffPortability.ensureGsonRegistered();
+		var wrapper = ServerBuilderWrapper.create(builder, serverPath);
+		var gson = GsonTools.getInstance();
+		var tree = gson.toJsonTree(wrapper);
+		if (tree != null && tree.isJsonObject()) {
+			var obj = tree.getAsJsonObject();
+			if (obj.has("server")) {
+				qupath.lib.rust.RustTiffPortability.convertServerBuilderJsonInPlace(obj.get("server"));
+			}
+		}
+		return gson.toJson(tree);
 	}
 
 
@@ -646,8 +661,7 @@ public class PathIO {
 			} else {
 				serverPath = imageData.getLastSavedPath();
 			}
-			var wrapper = ServerBuilderWrapper.create(builder, serverPath);
-			String json = GsonTools.getInstance().toJson(wrapper);
+			String json = serializeServerBuilderWrapper(builder, serverPath);
 			Map<String, Object> propMap = new HashMap<>();
 			List<Entry<String, Object>> nonSerializable = null;
 			for (Entry<String, Object> entry : imageData.getProperties().entrySet()) {
@@ -729,8 +743,7 @@ public class PathIO {
 			} else {
 				serverPath = imageData.getLastSavedPath();
 			}
-			var wrapper = ServerBuilderWrapper.create(builder, serverPath);
-			String json = GsonTools.getInstance().toJson(wrapper);
+			String json = serializeServerBuilderWrapper(builder, serverPath);
 			outStream.writeObject(json);
 			
 			// Write the current locale

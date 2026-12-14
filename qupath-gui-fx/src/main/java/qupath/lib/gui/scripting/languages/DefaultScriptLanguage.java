@@ -158,6 +158,9 @@ public class DefaultScriptLanguage extends ScriptLanguage implements ExecutableL
 		
 		// We'll actually use script2... which may or may not be the same
 		String script = params.getScript();
+		// A UTF-8 byte order mark from a Windows editor is invalid after the injected imports.
+		if (script.startsWith("\uFEFF"))
+			script = script.substring(1);
 		String script2 = script;
 		
 		// Prepare to return a result

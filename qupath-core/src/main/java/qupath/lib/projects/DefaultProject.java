@@ -46,12 +46,12 @@ import qupath.lib.objects.classes.PathClass;
 import qupath.lib.objects.hierarchy.PathObjectHierarchy;
 import qupath.lib.projects.ResourceManager.ImageResourceManager;
 import qupath.lib.projects.ResourceManager.Manager;
+import qupath.lib.rust.RustTiffPortability;
 
 import javax.imageio.ImageIO;
 import javax.swing.SwingUtilities;
 import java.awt.Desktop;
 import java.awt.image.BufferedImage;
-import java.io.BufferedReader;
 import java.io.File;
 import java.io.IOException;
 import java.io.Reader;
@@ -129,6 +129,12 @@ class DefaultProject implements Project<BufferedImage> {
 	
 	private long creationTimestamp;
 	private long modificationTimestamp;
+
+	/**
+	 * SHA-256 hex digest of the loaded {@code .qpproj} bytes when it contains eligible legacy
+	 * {@code RustTiffServerBuilder} entries pending one-time portable migration on explicit save.
+	 */
+	private transient String legacyTiffProjectHash = null;
 	
 	DefaultProject(final File file) {
 		this.file = file;
@@ -419,7 +425,14 @@ class DefaultProject implements Project<BufferedImage> {
 		/**
 		 * ServerBuilder. This should be lightweight & capable of being JSON-ified.
 		 */
-		private ServerBuilder<BufferedImage> serverBuilder;
+		private volatile ServerBuilder<BufferedImage> serverBuilder;
+
+		/**
+		 * True when this entry was loaded from a project file with an ineligible legacy
+		 * {@code RustTiffServerBuilder} (for example, metadata omitting {@code isRGB}) that must
+		 * not be automatically converted on save.
+		 */
+		private transient boolean preserveLegacyRustBuilder = false;
 		
 		/**
 		 * Unique name that will be used to identify associated data files.
@@ -470,7 +483,11 @@ class DefaultProject implements Project<BufferedImage> {
 		}
 		
 		DefaultProjectImageEntry(final ServerBuilder<BufferedImage> builder, final Long entryID, final String imageName, final String description, final Map<String, String> metadataMap) throws IOException {
-			this.serverBuilder = builder;
+			if (RustTiffPortability.isBioFormatsInstalled() && RustTiffPortability.isEligibleLegacyServerBuilder(builder)) {
+				this.serverBuilder = RustTiffPortability.toPortableServerBuilder(builder);
+			} else {
+				this.serverBuilder = builder;
+			}
 			if (entryID == null)
 				this.entryID = counter.incrementAndGet();
 			else
@@ -492,6 +509,7 @@ class DefaultProject implements Project<BufferedImage> {
 		
 		DefaultProjectImageEntry(final DefaultProjectImageEntry entry) {
 			this.serverBuilder = entry.serverBuilder;
+			this.preserveLegacyRustBuilder = entry.preserveLegacyRustBuilder;
 			this.entryID = entry.entryID;
 			this.imageName = entry.imageName;
 			this.description = entry.description;
@@ -728,6 +746,7 @@ class DefaultProject implements Project<BufferedImage> {
 
 				if (imageData == null)
 					imageData = new ImageData<>(getServerBuilder(), new PathObjectHierarchy(), ImageType.UNSET);
+				LegacyTmaGrid.restore(getEntryPath(), imageData);
 				imageData.setProperty(IMAGE_ID, getFullProjectEntryID()); // Required to be able to test for the ID later
 				imageData.setChanged(false);
 				// I don't like it either - but we want to ensure that the server name matches with the image entry name.
@@ -744,6 +763,10 @@ class DefaultProject implements Project<BufferedImage> {
 		@Override
 		public void saveImageData(ImageData<BufferedImage> imageData) throws IOException {
 			synchronized (dataLock) {
+				// Migrate a legacy QuPath-Rust project file before touching data.qpdata so stale/read-only
+				// projects or conflicting backups fail cleanly without mutating slide data.
+				boolean migratedLegacyProject = migrateLegacyProjectFileIfNeeded(this);
+
 				// Get entry path, creating if needed
 				getEntryPath(true);
 				var pathData = getImageDataPath();
@@ -789,11 +812,23 @@ class DefaultProject implements Project<BufferedImage> {
 
 				// If successful, write the server (including metadata)
 				var currentServerBuilder = imageData.getServerBuilder();
-				if (currentServerBuilder != null && !currentServerBuilder.equals(this.serverBuilder)) {
-					this.serverBuilder = currentServerBuilder;
-					writeServerBuilder();
-					// This ensures that the metadata is updated in the project file
-//				syncChanges();
+				if (currentServerBuilder != null) {
+					currentServerBuilder = RustTiffPortability.preserveOriginalProviderIfRustReplaced(
+							this.serverBuilder, currentServerBuilder);
+					if (!this.preserveLegacyRustBuilder && RustTiffPortability.isBioFormatsInstalled()) {
+						currentServerBuilder = RustTiffPortability.toPortableServerBuilder(currentServerBuilder);
+					}
+					if (!currentServerBuilder.equals(this.serverBuilder)) {
+						this.serverBuilder = currentServerBuilder;
+						if (imageData.isLoaded()) {
+							this.preserveLegacyRustBuilder = false;
+						}
+						writeServerBuilder();
+					} else if (migratedLegacyProject
+							|| (!this.preserveLegacyRustBuilder
+								&& RustTiffPortability.isEligibleLegacyServerBuilder(this.serverBuilder))) {
+						writeServerBuilder();
+					}
 				}
 
 				var pathSummary = getDataSummaryPath();
@@ -812,7 +847,10 @@ class DefaultProject implements Project<BufferedImage> {
 			var pathServer = getServerPath();
 			try (var out = Files.newBufferedWriter(pathServer, StandardCharsets.UTF_8)) {
 				// Important to specify the class as ServerBuilder, so that the type adapter writes the type!
-				GsonTools.getInstance(true).toJson(this.serverBuilder, ServerBuilder.class, out);
+				Gson gson = GsonTools.getInstance(true);
+				JsonElement builderJson = RustTiffPortability.toPortableServerBuilderJson(
+						gson, this.serverBuilder, this.preserveLegacyRustBuilder);
+				gson.toJson(builderJson, out);
 			} catch (Exception e) {
 				logger.warn("Unable to write server to {}", pathServer);
 				Files.deleteIfExists(pathServer);
@@ -1043,6 +1081,26 @@ class DefaultProject implements Project<BufferedImage> {
 	}
 	
 	
+	private synchronized boolean migrateLegacyProjectFileIfNeeded(DefaultProjectImageEntry entry) throws IOException {
+		if (legacyTiffProjectHash == null || file == null || !images.contains(entry)) {
+			return false;
+		}
+		boolean migrated = RustTiffPortability.migrateProjectFile(file.toPath(), legacyTiffProjectHash);
+		legacyTiffProjectHash = null;
+		if (RustTiffPortability.isBioFormatsInstalled()) {
+			upgradeInMemoryEntriesToPortable();
+		}
+		return migrated;
+	}
+
+	private synchronized void upgradeInMemoryEntriesToPortable() {
+		for (DefaultProjectImageEntry entry : images) {
+			if (!entry.preserveLegacyRustBuilder && entry.serverBuilder != null) {
+				entry.serverBuilder = RustTiffPortability.toPortableServerBuilder(entry.serverBuilder);
+			}
+		}
+	}
+
 	/**
 	 * Write project, setting the name of the project file.
 	 * @param <T> 
@@ -1055,6 +1113,13 @@ class DefaultProject implements Project<BufferedImage> {
 			throw new IOException("No file found, cannot write project: " + this);
 		}
 
+		RustTiffPortability.ensureGsonRegistered();
+		var pathProject = fileProject.toPath();
+		RustTiffPortability.LegacyProjectSnapshot legacySnapshot = null;
+		if (legacyTiffProjectHash != null && file != null && pathProject.equals(file.toPath())) {
+			legacySnapshot = RustTiffPortability.prepareLegacyProjectBackup(pathProject, legacyTiffProjectHash);
+		}
+
 		Gson gson = GsonTools.getInstance(true);
 		
 		JsonObject builder = new JsonObject();
@@ -1064,34 +1129,73 @@ class DefaultProject implements Project<BufferedImage> {
 		builder.addProperty("uri", fileProject.toURI().toString());
 		builder.addProperty("lastID", counter.get());
 
-		builder.add("images", gson.toJsonTree(images));
+		JsonElement imagesTree = gson.toJsonTree(images);
+		if (imagesTree != null && imagesTree.isJsonArray()) {
+			JsonArray imagesArray = imagesTree.getAsJsonArray();
+			for (int i = 0; i < imagesArray.size() && i < images.size(); i++) {
+				if (images.get(i).preserveLegacyRustBuilder)
+					continue;
+				JsonElement item = imagesArray.get(i);
+				if (item != null && item.isJsonObject()) {
+					RustTiffPortability.convertServerBuilderJsonInPlace(
+							item.getAsJsonObject().get("serverBuilder"));
+				}
+			}
+		}
+		builder.add("images", imagesTree);
 		
-		// Write project to a new file
-		var pathProject = fileProject.toPath();
-		var pathTempNew = new File(fileProject.getAbsolutePath() + ".tmp").toPath();
+		byte[] outputBytes = gson.toJson(builder).getBytes(StandardCharsets.UTF_8);
+		Path parent = pathProject.getParent();
+		if (parent != null && !Files.exists(parent)) {
+			Files.createDirectories(parent);
+		}
+		var posixPerms = legacySnapshot != null
+				? legacySnapshot.posixPermissions()
+				: RustTiffPortability.readPosixPermissionsIfExists(pathProject);
+		var pathTempNew = RustTiffPortability.createTempSiblingPath(pathProject);
 		logger.debug("Writing project to {}", pathTempNew);
-		try (var writer = Files.newBufferedWriter(pathTempNew, StandardCharsets.UTF_8)) {
-			gson.toJson(builder, writer);
+		RustTiffPortability.writeNewFile(pathTempNew, outputBytes, posixPerms);
+
+		boolean replaced = false;
+		try {
+			if (legacySnapshot != null) {
+				RustTiffPortability.verifyUnchangedOnDisk(pathProject, legacySnapshot.originalBytes());
+			}
+			// If we already have a project, back it up non-destructively before replacing
+			if (Files.exists(pathProject)) {
+				var pathBackup = pathProject.resolveSibling(pathProject.getFileName().toString() + ".backup");
+				logger.debug("Backing up existing project to {}", pathBackup);
+				Files.copy(pathProject, pathBackup, StandardCopyOption.REPLACE_EXISTING);
+			}
+			logger.debug("Renaming project to {}", pathProject);
+			RustTiffPortability.replaceFile(pathTempNew, pathProject);
+			replaced = true;
+		} finally {
+			if (!replaced) {
+				try {
+					Files.deleteIfExists(pathTempNew);
+				} catch (IOException ignored) {
+				}
+			}
 		}
-		
-		// If we already have a project, back it up
-		if (fileProject.exists()) {
-			var pathBackup = new File(fileProject.getAbsolutePath() + ".backup").toPath();
-			logger.debug("Backing up existing project to {}", pathBackup);
-			Files.move(pathProject, pathBackup, StandardCopyOption.REPLACE_EXISTING);
+
+		if (legacySnapshot != null) {
+			legacyTiffProjectHash = null;
 		}
-		
-		// If this succeeded, rename files
-		logger.debug("Renaming project to {}", pathProject);
-		Files.move(pathTempNew, pathProject, StandardCopyOption.REPLACE_EXISTING);
+		if (RustTiffPortability.isBioFormatsInstalled()) {
+			upgradeInMemoryEntriesToPortable();
+		}
 	}
 	
 	
 	void loadProject() throws IOException {
 		File fileProject = getFile();
-		try (BufferedReader fileReader = Files.newBufferedReader(fileProject.toPath(), StandardCharsets.UTF_8)) {
+		try {
+			RustTiffPortability.ensureGsonRegistered();
+			byte[] rawBytes = Files.readAllBytes(fileProject.toPath());
+			String rawJson = new String(rawBytes, StandardCharsets.UTF_8);
 			Gson gson = GsonTools.getInstance();
-			JsonObject element = gson.fromJson(fileReader, JsonObject.class);
+			JsonObject element = gson.fromJson(rawJson, JsonObject.class);
 			
 			creationTimestamp = element.get("createTimestamp").getAsLong();
 			modificationTimestamp = element.get("modifyTimestamp").getAsLong();
@@ -1115,12 +1219,34 @@ class DefaultProject implements Project<BufferedImage> {
 			}
 						
 			long lastID = 0;
-			List<DefaultProjectImageEntry> images = element.has("images") ? gson.fromJson(element.get("images"), new TypeToken<ArrayList<DefaultProjectImageEntry>>() {}.getType()) : Collections.emptyList();
-			for (DefaultProjectImageEntry entry: images) {
-				addImage(new DefaultProjectImageEntry(entry)); // Need to construct a new one to ensure project is set
+			JsonArray rawImagesArray = element.has("images") && element.get("images").isJsonArray()
+					? element.getAsJsonArray("images")
+					: null;
+			// The subtype adapter removes builderType during deserialization. Inspect the
+			// original tokens first so a legacy save cannot skip its backup or hash check.
+			var preserveBuilder = new java.util.BitSet();
+			boolean migrate = false;
+			if (rawImagesArray != null) {
+				for (int i = 0; i < rawImagesArray.size(); i++) {
+					var rawBuilder = rawImagesArray.get(i).getAsJsonObject().get("serverBuilder");
+					if (RustTiffPortability.isEligibleLegacyBuilderJson(rawBuilder))
+						migrate = true;
+					else if (RustTiffPortability.isRustTiffBuilderJson(rawBuilder))
+						preserveBuilder.set(i);
+				}
+			}
+			legacyTiffProjectHash = migrate ? RustTiffPortability.sha256Hex(rawBytes) : null;
+			List<DefaultProjectImageEntry> loadedImages = rawImagesArray != null
+					? gson.fromJson(rawImagesArray, new TypeToken<ArrayList<DefaultProjectImageEntry>>() {}.getType())
+					: Collections.emptyList();
+			for (int i = 0; i < loadedImages.size(); i++) {
+				DefaultProjectImageEntry entry = loadedImages.get(i);
+				DefaultProjectImageEntry copy = new DefaultProjectImageEntry(entry); // Need to construct a new one to ensure project is set
+				copy.preserveLegacyRustBuilder = preserveBuilder.get(i);
+				addImage(copy);
 				lastID = Math.max(lastID, entry.entryID);
 			}
-			
+
 			if (element.has("lastID")) {
 				lastID = Math.max(lastID, element.get("lastID").getAsLong());
 			}

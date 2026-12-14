@@ -487,12 +487,6 @@ public final class RustAppUpdater {
         if (!Files.isDirectory(appRoot.resolve("Contents").resolve("MacOS"))) {
             throw new IOException("Extracted archive missing QuPath-Rust.app/Contents/MacOS.");
         }
-        try {
-            new ProcessBuilder("/usr/bin/xattr", "-dr", "com.apple.quarantine", appRoot.toString())
-                    .redirectErrorStream(true)
-                    .start()
-                    .waitFor();
-        } catch (Exception ignored) {}
         return appRoot;
     }
 
@@ -593,11 +587,6 @@ public final class RustAppUpdater {
                 + "if mv \"$TARGET\" \"$BACKUP\"; then\n"
                 + "  if mv \"$STAGED\" \"$TARGET\"; then\n"
                 + "    rm -rf \"$BACKUP\"\n"
-                + "    /usr/bin/xattr -dr com.apple.quarantine \"$TARGET\" 2>/dev/null || true\n"
-                + "    ICNS=\"$TARGET/Contents/Resources/QuPath-0.7.0-arm64.icns\"\n"
-                + "    if [ -f \"$ICNS\" ]; then\n"
-                + "      /usr/bin/osascript -l JavaScript -e 'ObjC.import(\"AppKit\"); function run(argv) { var img = $.NSImage.alloc.initWithContentsOfFile(argv[1]); if (img) $.NSWorkspace.sharedWorkspace.setIconForFileOptions(img, argv[0], 0); }' \"$TARGET\" \"$ICNS\" >/dev/null 2>&1 || true\n"
-                + "    fi\n"
                 + "  else\n"
                 + "    mv \"$BACKUP\" \"$TARGET\" 2>/dev/null || true\n"
                 + "  fi\n"

@@ -54,7 +54,7 @@ public class BioFormatsServerBuilder implements ImageServerBuilder<BufferedImage
     @Override
     public ImageServer<BufferedImage> buildServer(URI uri, String...args) {
         try {
-            var rustServer = qupath.lib.rust.RustTiffImageServer.tryOpen(uri, args);
+            var rustServer = qupath.lib.rust.RustTiffImageServer.tryOpenForBioFormats(uri, args);
             if (rustServer != null) {
                 return rustServer;
             }
