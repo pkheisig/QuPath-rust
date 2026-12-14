@@ -42,6 +42,11 @@ export async function addAnnotation(params: AddAnnotationParams): Promise<Annota
   return response?.annotation ?? null;
 }
 
+export async function addInverse(target: Annotation): Promise<Annotation | null> {
+  const response = await mutate({ action: 'inverse', id: String(target.id) });
+  return response?.annotation ?? null;
+}
+
 export interface UpdateAnnotationPatch {
   name?: string | null;
   class_name?: string | null;

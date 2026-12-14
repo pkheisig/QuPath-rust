@@ -5,7 +5,7 @@ import { areaUm2, formatInt, formatNumber } from '../components/ui';
 import { viewerCmd } from '../state/actions';
 import { EMPTY, annKey, setState, toast, useStore } from '../state/store';
 import { polylineLengthUm, ringArea } from '../viewer/geometry';
-import { isAreaRoi, isOpenRoi, isPointRoi, resolveRoiType, roiTypeLabel } from '../viewer/roiTypes';
+import { canSimplifyRoi, isAreaRoi, isOpenRoi, isPointRoi, resolveRoiType, roiTypeLabel } from '../viewer/roiTypes';
 import { setToolSettings, useToolSettings } from '../viewer/toolSettings';
 import { addAnnotation, updateAnnotation, updateRingsPreservingHoles } from './apiHelpers';
 import {
@@ -218,7 +218,6 @@ function AnnotationPropertiesInner({ ann }: { ann: Annotation }) {
       class_name: trimmedCls || null,
       color: colorEdited ? color : matchedClassColor ?? (ann.color ?? undefined),
       locked,
-      roi_type: kind,
     });
     setBusy(false);
     closeObjectWindow('properties');
@@ -616,7 +615,6 @@ function SetClassificationWindow() {
       await updateAnnotation(a.id, {
         class_name: trimmed || null,
         color: matchColor,
-        roi_type: resolveRoiType(a),
       });
     }
     setBusy(false);
@@ -788,7 +786,7 @@ function SimplifyShapeWindow() {
   const selected = useSelectedAnnotationList();
   const editable = selected.filter((a) => {
     const k = resolveRoiType(a);
-    return !a.locked && (isAreaRoi(k) || k === 'polyline');
+    return !a.locked && canSimplifyRoi(k);
   });
   const calibrated = !!(info?.pixel_width_um && info?.pixel_height_um);
   const [tol, setTol] = useState(calibrated ? '2' : '4');

@@ -1786,72 +1786,108 @@ fn handle_slide_annotations_post(slide: &OpenedSlide, body: &[u8]) -> ApiRespons
     let store_guard = slide.store.read();
     let mut live = slide.live.write();
     match action {
-        "add" => {
-            let requested_kind = match val.get("roi_type") {
-                None | Some(Value::Null) => ROI_POLYGON,
-                Some(Value::String(s)) => match parse_roi_type_str(s) {
-                    Some(k) => k,
-                    None => {
+        "add" | "inverse" => {
+            // Compute before appending so a failed inverse never leaves an
+            // intermediate full-slide object or a spurious undo entry.
+            let (hi, lo, id) = generate_uuid();
+            let mut ann = if action == "inverse" {
+                use i_overlay::{
+                    core::{fill_rule::FillRule, overlay_rule::OverlayRule},
+                    float::single::SingleFloatOverlay,
+                };
+                let Some(target_id) = val.get("id").and_then(Value::as_str) else {
+                    return ApiResponse::err_json("400 Bad Request", "Missing inverse target");
+                };
+                let Some(target) = live.annotations.iter().find(|a| a.id == target_id) else {
+                    return ApiResponse::err_json("404 Not Found", "Inverse target not found");
+                };
+                if !is_area_roi_kind(target.roi_kind) {
+                    return ApiResponse::err_json("400 Bad Request", "Inverse requires an area");
+                }
+                let meta = slide.meta();
+                let full = rect_ring_from_bounds(0., 0., meta.width as f32, meta.height as f32);
+                let shapes = vec![full].overlay(&target.rings, OverlayRule::Difference, FillRule::EvenOdd);
+                if shapes.is_empty() {
+                    return ApiResponse::err_json("400 Bad Request", "Inverse is empty");
+                }
+                let mut rings = Vec::new();
+                let mut holes = Vec::new();
+                for shape in shapes {
+                    for (i, ring) in shape.into_iter().enumerate() {
+                        rings.push(ring);
+                        holes.push(i != 0);
+                    }
+                }
+                LiveAnnotation {
+                    id, uuid_hi: hi, uuid_lo: lo,
+                    name: Some(match &target.name {
+                        Some(name) if !name.is_empty() => format!("{name} (inverse)"),
+                        _ => "Inverse".to_owned(),
+                    }),
+                    class_name: target.class_name.clone(),
+                    color: target.color,
+                    has_custom_color: target.has_custom_color,
+                    z: target.z, t: target.t,
+                    roi_kind: ROI_WKB_GEOMETRY,
+                    rings, hole_flags: holes,
+                    ..LiveAnnotation::default()
+                }
+            } else {
+                let requested_kind = match val.get("roi_type") {
+                    None | Some(Value::Null) => ROI_POLYGON,
+                    Some(Value::String(s)) => match parse_roi_type_str(s) {
+                        Some(k) => k,
+                        None => {
+                            return ApiResponse::err_json(
+                                "400 Bad Request",
+                                format!("Unsupported `roi_type` '{s}'"),
+                            );
+                        }
+                    },
+                    Some(_) => {
+                        return ApiResponse::err_json("400 Bad Request", "`roi_type` must be a string");
+                    }
+                };
+                let raw_rings = match parse_raw_rings_from_json(&val) {
+                    Ok(Some(r)) => r,
+                    Ok(None) => {
                         return ApiResponse::err_json(
                             "400 Bad Request",
-                            format!("Unsupported `roi_type` '{s}'"),
+                            "Annotation `add` requires non-empty `rings`, `polygon`, or `points`",
                         );
                     }
-                },
-                Some(_) => {
-                    return ApiResponse::err_json("400 Bad Request", "`roi_type` must be a string");
-                }
-            };
-            let raw_rings = match parse_raw_rings_from_json(&val) {
-                Ok(Some(r)) => r,
-                Ok(None) => {
-                    return ApiResponse::err_json(
-                        "400 Bad Request",
-                        "Annotation `add` requires non-empty `rings`, `polygon`, or `points`",
-                    );
-                }
-                Err(e) => return ApiResponse::err_json("400 Bad Request", e),
-            };
-            let (roi_kind, rings, hole_flags, roi_bounds) =
-                match build_roi_geometry(requested_kind, raw_rings, parse_hole_flags_from_json(&val)) {
-                    Ok(g) => g,
                     Err(e) => return ApiResponse::err_json("400 Bad Request", e),
                 };
-            let name = val.get("name").and_then(|v| v.as_str()).map(ToString::to_string);
-            let class_name = val
-                .get("class_name")
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string);
-            let color = val
-                .get("color")
-                .and_then(|v| v.as_i64())
-                .map(|c| c as i32)
-                .unwrap_or_else(|| {
-                    class_name
-                        .as_deref()
-                        .map(deterministic_class_color)
-                        .unwrap_or(0xFFFF_D700u32 as i32)
-                });
-            let locked = val.get("locked").and_then(|v| v.as_bool()).unwrap_or(false);
-            let z = val.get("z").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
-            let t = val.get("t").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
-            let (hi, lo, id) = generate_uuid();
-            let mut ann = LiveAnnotation {
-                id,
-                uuid_hi: hi,
-                uuid_lo: lo,
-                name,
-                class_name,
-                color,
-                locked,
-                z,
-                t,
-                roi_kind,
-                rings,
-                hole_flags,
-                roi_bounds,
-                ..LiveAnnotation::default()
+                let (roi_kind, rings, hole_flags, roi_bounds) =
+                    match build_roi_geometry(requested_kind, raw_rings, parse_hole_flags_from_json(&val)) {
+                        Ok(g) => g,
+                        Err(e) => return ApiResponse::err_json("400 Bad Request", e),
+                    };
+                let name = val.get("name").and_then(|v| v.as_str()).map(ToString::to_string);
+                let class_name = val
+                    .get("class_name")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                let color = val
+                    .get("color")
+                    .and_then(|v| v.as_i64())
+                    .map(|c| c as i32)
+                    .unwrap_or_else(|| {
+                        class_name
+                            .as_deref()
+                            .map(deterministic_class_color)
+                            .unwrap_or(0xFFFF_D700u32 as i32)
+                    });
+                let locked = val.get("locked").and_then(|v| v.as_bool()).unwrap_or(false);
+                let z = val.get("z").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+                let t = val.get("t").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+                LiveAnnotation {
+                    id, uuid_hi: hi, uuid_lo: lo,
+                    name, class_name, color, locked, z, t,
+                    roi_kind, rings, hole_flags, roi_bounds,
+                    ..LiveAnnotation::default()
+                }
             };
             ann.recompute_metrics();
             live.append_annotation(ann);
@@ -1915,7 +1951,13 @@ fn handle_slide_annotations_post(slide: &OpenedSlide, body: &[u8]) -> ApiRespons
                     Ok(g) => Some(g),
                     Err(e) => return ApiResponse::err_json("400 Bad Request", e),
                 }
-            } else if let Some(target_kind) = new_roi_type {
+            } else if let Some(target_kind) = new_roi_type.filter(|&kind| {
+                // Older clients echo the display type with metadata-only edits.
+                // WKB areas are exposed as polygons, often at lower precision.
+                let current = live.annotations[pos].roi_kind;
+                explicit_holes.is_some()
+                    || (kind != current && !(kind == ROI_POLYGON && current == ROI_WKB_GEOMETRY))
+            }) {
                 let cur_rings = live.annotations[pos].rings.clone();
                 let cur_holes = explicit_holes.or_else(|| Some(live.annotations[pos].hole_flags.clone()));
                 match build_roi_geometry(target_kind, cur_rings, cur_holes) {
@@ -3161,6 +3203,58 @@ mod roi_api_tests {
     fn parse_resp_json(resp: ApiResponse) -> (&'static str, Value) {
         let v: Value = serde_json::from_slice(&resp.body).unwrap();
         (resp.status, v)
+    }
+
+    #[test]
+    fn inverse_keeps_islands_and_empty_result_does_not_mutate_history() {
+        let slide = OpenedSlide::new_for_test("unused.qpdata".into());
+        let post = |body: Value| parse_resp_json(handle_slide_annotations_post(&slide, &serde_json::to_vec(&body).unwrap()));
+        let (_, donut) = post(json!({"action":"add", "rings":[
+            [[100,100],[900,100],[900,900],[100,900]],
+            [[400,400],[600,400],[600,600],[400,600]]
+        ]}));
+        let (status, inv) = post(json!({"action":"inverse","id":donut["annotation"]["id"]}));
+        assert_eq!(status, "200 OK");
+        assert_eq!(inv["annotation"]["area_px"], 400000.0);
+        assert_eq!(inv["annotation"]["rings"].as_array().unwrap().len(), 3);
+        assert!(slide.live.write().restore_annotation_edit(false));
+        assert_eq!(slide.live.read().annotations.len(), 1);
+        let (_, full) = post(json!({"action":"add","roi_type":"rectangle","rings":[[[0,0],[1000,1000]]]}));
+        let (status, _) = post(json!({"action":"inverse","id":full["annotation"]["id"]}));
+        assert_eq!(status, "400 Bad Request");
+        assert_eq!(slide.live.read().annotations.len(), 2);
+        assert!(slide.live.write().restore_annotation_edit(false));
+        assert_eq!(slide.live.read().annotations.len(), 1);
+    }
+
+    #[test]
+    fn echoed_display_types_preserve_native_geometry_on_metadata_edits() {
+        let slide = OpenedSlide::new_for_test("unused.qpdata".into());
+        let post = |body: Value| parse_resp_json(handle_slide_annotations_post(&slide, &serde_json::to_vec(&body).unwrap()));
+        for (kind, display) in [(ROI_WKB_GEOMETRY, "polygon"), (ROI_ELLIPSE, "ellipse"), (ROI_RECTANGLE, "rectangle")] {
+            let (_, result) = post(json!({"action":"add","roi_type":display,"rings":[[[10,10],[20,10],[20,20],[10,20]]]}));
+            let original = {
+                let mut live = slide.live.write();
+                let ann = live.annotations.last_mut().unwrap();
+                ann.roi_kind = kind;
+                if kind == ROI_WKB_GEOMETRY {
+                    ann.raw_wkb = Some(crate::geometry::encode_wkb_rings(&ann.rings, &ann.hole_flags));
+                } else {
+                    ann.roi_bounds = Some([10., 10., 10.000001, 10.]);
+                }
+                ann.clone()
+            };
+            let (status, _) = post(json!({"action":"update", "id":result["annotation"]["id"],
+                "roi_type":display, "name":"New", "class_name":"Tumor", "locked":true}));
+            assert_eq!(status, "200 OK");
+            let live = slide.live.read();
+            let ann = live.annotations.last().unwrap();
+            assert!(ann.locked);
+            assert_eq!(ann.roi_kind, kind);
+            assert_eq!(ann.raw_wkb, original.raw_wkb);
+            assert_eq!(ann.roi_bounds, original.roi_bounds);
+            assert_eq!(ann.rings, original.rings);
+        }
     }
 
     #[test]

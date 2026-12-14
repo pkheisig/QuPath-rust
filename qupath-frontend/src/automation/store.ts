@@ -1,5 +1,6 @@
 import { useSyncExternalStore } from 'react';
 import { openClassic, reportError } from '../state/actions';
+import { documentName } from './documentName';
 import { api } from '../api/client';
 import { getState, setState, toast } from '../state/store';
 import {
@@ -306,7 +307,7 @@ export function updateTabContent(id: string, content: string): void {
 export function renameTab(id: string, name: string): void {
   const clean = name.trim();
   if (!clean) return;
-  const finalName = clean.includes('.') ? clean : `${clean}.groovy`;
+  const finalName = documentName(clean, 'script');
   const tabs = autoState.tabs.map((t) => (t.id === id ? { ...t, name: finalName } : t));
   persistTabs(tabs, autoState.activeTabId);
   setAutoState({ tabs });
@@ -541,11 +542,12 @@ export async function openScriptFromDisk(): Promise<void> {
 export async function saveActiveScriptToDisk(saveAs = false): Promise<boolean> {
   const tab = autoState.tabs.find((t) => t.id === autoState.activeTabId);
   if (!tab) return false;
+  const filename = documentName(tab.name, 'script');
   const win = window as WindowWithFs;
 
   if (nativeApp()) {
     try {
-      const result = await api.saveDocument(tab.name, tab.content);
+      const result = await api.saveDocument(filename, tab.content);
       if (!result.name) return false;
       const tabs = autoState.tabs.map((t) => t.id === tab.id
         ? { ...t, name: result.name!, savedContent: tab.content } : t);
@@ -562,7 +564,7 @@ export async function saveActiveScriptToDisk(saveAs = false): Promise<boolean> {
   if (!handle && typeof win.showSaveFilePicker === 'function') {
     try {
       handle = await win.showSaveFilePicker({
-        suggestedName: tab.name,
+        suggestedName: filename,
         types: [
           {
             description: 'QuPath Groovy script',
@@ -581,7 +583,7 @@ export async function saveActiveScriptToDisk(saveAs = false): Promise<boolean> {
       const writable = await handle.createWritable();
       await writable.write(tab.content);
       await writable.close();
-      const nextName = handle.name || tab.name;
+      const nextName = handle.name || filename;
       const tabs = autoState.tabs.map((t) =>
         t.id === tab.id ? { ...t, name: nextName, savedContent: tab.content } : t,
       );
@@ -595,13 +597,13 @@ export async function saveActiveScriptToDisk(saveAs = false): Promise<boolean> {
     }
   }
 
-  triggerTextDownload(tab.name, tab.content);
+  triggerTextDownload(filename, tab.content);
   const tabs = autoState.tabs.map((t) =>
     t.id === tab.id ? { ...t, savedContent: tab.content } : t,
   );
   persistTabs(tabs, autoState.activeTabId);
   setAutoState({ tabs });
-  toast(`Downloaded ${tab.name}`);
+  toast(`Downloaded ${filename}`);
   return true;
 }
 
@@ -620,22 +622,23 @@ export async function loadWorkflowFromDisk(): Promise<void> {
 export async function saveWorkflowToDisk(): Promise<void> {
   const { workflowName, workflowSteps } = autoState;
   if (workflowSteps.length === 0) return;
-  const safeBase = workflowName.replace(/[^A-Za-z0-9._-]+/g, '_') || 'workflow';
+  const filename = documentName(workflowName, 'workflow');
   const json = serializeWorkflow(workflowName, workflowSteps);
   if (nativeApp()) {
     try {
-      const result = await api.saveDocument(`${safeBase}.qpworkflow.json`, json);
+      const result = await api.saveDocument(filename, json);
       if (result.name) toast(`Saved ${result.name}`);
     } catch (e) { reportError(e); }
     return;
   }
-  triggerTextDownload(`${safeBase}.qpworkflow.json`, json, 'application/json;charset=utf-8');
-  toast(`Saved ${safeBase}.qpworkflow.json`);
+  triggerTextDownload(filename, json, 'application/json;charset=utf-8');
+  toast(`Saved ${filename}`);
 }
 
 // ------------------------------------------------------------------ explicit Classic QuPath handoff
 
 async function executeClassicHandoff(tab: ScriptTab): Promise<void> {
+  const filename = documentName(tab.name, 'script');
   let copied = false;
   try {
     if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
@@ -648,17 +651,17 @@ async function executeClassicHandoff(tab: ScriptTab): Promise<void> {
   if (!copied) {
     if (nativeApp()) {
       try {
-        const result = await api.saveDocument(tab.name, tab.content);
+        const result = await api.saveDocument(filename, tab.content);
         if (!result.name) return;
       } catch (e) { reportError(e); return; }
-    } else triggerTextDownload(tab.name, tab.content);
+    } else triggerTextDownload(filename, tab.content);
   }
   const launched = await openClassic();
   if (!launched) {
     appendConsole('error', 'Could not launch Classic QuPath.');
     return;
   }
-  const delivery = copied ? 'Copied script to clipboard' : `Downloaded ${tab.name}`;
+  const delivery = copied ? 'Copied script to clipboard' : `Downloaded ${filename}`;
   const msg = `${delivery} and launched Classic QuPath. Paste or open the script in Classic Script Editor to run full Groovy.`;
   appendConsole('info', msg);
   toast(copied ? 'Copied script & launched Classic QuPath' : 'Downloaded script & launched Classic QuPath');

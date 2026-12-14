@@ -615,3 +615,16 @@ test('classification updates every selected annotation', async () => {
   assert.equal(result.ok, true);
   assert.deepEqual(adapter.state.annotations.map(a => a.class_name), ['Region', 'Region']);
 });
+
+test('native script and workflow suggestions retain valid extensions and fit the picker', async () => {
+  const { documentName } = await import('./documentName.ts');
+  assert.equal(documentName('analysis v1.2', 'script'), 'analysis v1.2.groovy');
+  assert.equal(documentName('.test.groovy', 'script'), 'test.groovy');
+  assert.equal(documentName('test.QP', 'script'), 'test.QP');
+  assert.equal(documentName('...a/b:c\\d\ne.txt', 'script'), 'a_b_c_d_e.txt');
+  assert.equal(documentName('..chain.qpworkflow.json', 'workflow'), 'chain.qpworkflow.json');
+  assert.equal(documentName('...', 'workflow'), 'workflow.qpworkflow.json');
+  assert.equal(documentName('NUL', 'script'), '_NUL.groovy');
+  const long = documentName('🧪'.repeat(260), 'script');
+  assert.ok(Buffer.byteLength(long) <= 255 && !long.includes('�') && long.endsWith('.groovy'));
+});

@@ -170,3 +170,9 @@ test('bufferPolygonRings expands and erodes polygons accurately within image bou
   const vanished = bufferPolygonRings(sq, -80, 500, 500);
   assert.equal(vanished.exteriors.length, 0);
 });
+
+test('simplification is only available for vertex-based paths and areas', async () => {
+  const { canSimplifyRoi } = await import('../viewer/roiTypes.ts');
+  for (const type of ['rectangle', 'ellipse', 'points', 'line']) assert.equal(canSimplifyRoi(type), false);
+  for (const type of ['polygon', 'polyline', 'brush']) assert.equal(canSimplifyRoi(type), true);
+});

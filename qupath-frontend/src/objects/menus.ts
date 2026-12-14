@@ -5,8 +5,8 @@ import type { MenuEntry } from '../components/Toolbar';
 import { setTool, toggleSelectionMode, viewerCmd } from '../state/actions';
 import { type Tool, annKey, getState, setState, toast, useStore } from '../state/store';
 import { classifyRings } from '../viewer/geometry';
-import { isAreaRoi, resolveRoiType } from '../viewer/roiTypes';
-import { addAnnotation, deleteAnnotations, subtractArtefact, updateAnnotation } from './apiHelpers';
+import { canSimplifyRoi, isAreaRoi, resolveRoiType } from '../viewer/roiTypes';
+import { addAnnotation, addInverse, deleteAnnotations, subtractArtefact, updateAnnotation } from './apiHelpers';
 import { annotationsToGeoJson, parseGeoJsonAnnotations } from './geojson';
 import {
   buildFullImageRect,
@@ -262,23 +262,8 @@ async function runSubtractSelected(targets: Annotation[]): Promise<void> {
 }
 
 async function runMakeInverse(target: Annotation): Promise<void> {
-  const s = getState();
-  if (!s.info) return;
-  const { exteriors } = classifyRings(target.rings);
-  if (exteriors.length === 0) return;
-  const full = buildFullImageRect(s.info.width, s.info.height);
-  const created = await addAnnotation({
-    roi_type: 'polygon',
-    rings: full,
-    class_name: target.class_name,
-    name: target.name ? `${target.name} (inverse)` : 'Inverse',
-    color: target.color,
-    z: s.z,
-    t: s.t,
-  });
-  if (!created) return;
-  await subtractArtefact(exteriors, { targetId: String(created.id) });
-  setSelectedIds([annKey(created.id)]);
+  const created = await addInverse(target);
+  if (created) setSelectedIds([annKey(created.id)]);
 }
 
 function runImportGeoJson(): void {
@@ -344,10 +329,7 @@ export function useObjectsMenu(): MenuEntry[] {
     const unlockedSelected = selected.filter((a) => !a.locked);
     const selectedArea = selected.filter((a) => isAreaRoi(resolveRoiType(a)));
     const unlockedArea = unlockedSelected.filter((a) => isAreaRoi(resolveRoiType(a)));
-    const simplifiable = unlockedSelected.filter((a) => {
-      const k = resolveRoiType(a);
-      return isAreaRoi(k) || k === 'polyline';
-    });
+    const simplifiable = unlockedSelected.filter((a) => canSimplifyRoi(resolveRoiType(a)));
     const anyHasHoles = unlockedArea.some((a) => a.rings.length > 1 && classifyRings(a.rings).holes.length > 0);
     const anyMultipart = unlockedArea.some((a) => a.rings.length > 1 && classifyRings(a.rings).exteriors.length > 1);
     const allSelectedLocked = selected.length > 0 && selected.every((a) => a.locked);
@@ -415,7 +397,7 @@ export function useObjectsMenu(): MenuEntry[] {
           const nextLocked = !allSelectedLocked;
           void (async () => {
             for (const a of selected) {
-              await updateAnnotation(a.id, { locked: nextLocked, roi_type: resolveRoiType(a) });
+              await updateAnnotation(a.id, { locked: nextLocked });
             }
           })();
         },
@@ -512,21 +494,21 @@ export function useObjectsMenu(): MenuEntry[] {
       {
         label: 'Export annotations (GeoJSON)...',
         disabled: !hasSlide || annotations.length === 0,
-        onClick: () => {
+        onClick: async () => {
           if (!info) return;
           const fc = annotationsToGeoJson(annotations, { z, t });
-          void saveText(`${safeFileStem(info.name)}_annotations.geojson`, JSON.stringify(fc, null, 2), 'application/geo+json');
-          toast(`Exported ${fc.features.length} ${fc.features.length === 1 ? 'annotation' : 'annotations'}`);
+          const saved = await saveText(`${safeFileStem(info.name)}_annotations.geojson`, JSON.stringify(fc, null, 2), 'application/geo+json');
+          if (saved) toast(`Exported ${fc.features.length} ${fc.features.length === 1 ? 'annotation' : 'annotations'}`);
         },
       },
       {
         label: 'Export selected (GeoJSON)...',
         disabled: !hasSlide || selected.length === 0,
-        onClick: () => {
+        onClick: async () => {
           if (!info) return;
           const fc = annotationsToGeoJson(selected, { z, t });
-          void saveText(`${safeFileStem(info.name)}_selected.geojson`, JSON.stringify(fc, null, 2), 'application/geo+json');
-          toast(`Exported ${fc.features.length} ${fc.features.length === 1 ? 'annotation' : 'annotations'}`);
+          const saved = await saveText(`${safeFileStem(info.name)}_selected.geojson`, JSON.stringify(fc, null, 2), 'application/geo+json');
+          if (saved) toast(`Exported ${fc.features.length} ${fc.features.length === 1 ? 'annotation' : 'annotations'}`);
         },
       },
       {

@@ -264,6 +264,7 @@ export interface SaveResult {
 export type RoiType = 'polygon' | 'rectangle' | 'ellipse' | 'line' | 'polyline' | 'points' | 'brush';
 
 export type AnnotationAction =
+  | { action: 'inverse'; id: string }
   | {
       action: 'add';
       roi_type: RoiType;

@@ -43,6 +43,11 @@ export function resolveRoiType(a: Pick<Annotation, 'id' | 'rings' | 'roi_type'>)
   return 'polygon';
 }
 
+// Rectangles and ellipses store bounds, not editable vertex sequences.
+export function canSimplifyRoi(kind: RoiKind): boolean {
+  return kind === 'polygon' || kind === 'brush' || kind === 'polyline';
+}
+
 export function isPointRoi(kind: RoiKind | string | undefined): boolean {
   const k = normalizeRoiKind(kind);
   return k === 'points';
