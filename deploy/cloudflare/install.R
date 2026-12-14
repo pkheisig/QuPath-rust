@@ -7,7 +7,7 @@
 #
 # QuPath-Rust Desktop App — One-Line R Installer
 #
-# Usage (paste into R / RStudio or a Terminal; no admin rights, no compilers, no Gatekeeper/SmartScreen popups):
+# Usage (paste into R / RStudio or a Terminal; no admin rights, no compilers):
 #   Inside R:   source("https://qupath-rust.pkheisig.workers.dev/install.R")
 #   Terminal:   Rscript -e "source('https://qupath-rust.pkheisig.workers.dev/install.R')"
 #
@@ -159,9 +159,6 @@ local({
     dir.create(install_parent, recursive = TRUE, showWarnings = FALSE)
     dest_app <- file.path(install_parent, "QuPath-Rust.app")
 
-    # Strip quarantine before moving into ~/Applications so Gatekeeper does not block launch
-    suppressWarnings(system2("xattr", c("-dr", "com.apple.quarantine", src_app), stdout = FALSE, stderr = FALSE))
-
     backup_app <- paste0(dest_app, ".prev")
     unlink(backup_app, recursive = TRUE, force = TRUE)
     if (dir.exists(dest_app)) {
@@ -176,7 +173,6 @@ local({
       }
     }
     unlink(backup_app, recursive = TRUE, force = TRUE)
-    suppressWarnings(system2("xattr", c("-dr", "com.apple.quarantine", dest_app), stdout = FALSE, stderr = FALSE))
 
     # The signed app declares its icon in Info.plist. A Finder icon override breaks strict signature verification.
     # Smoke-test version

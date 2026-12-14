@@ -102,6 +102,8 @@ class TestRustAppUpdater {
         assertTrue(mac.contains("PID=4242"));
         assertTrue(mac.contains("open -n -a \"$TARGET\" --args -p \"$PROJECT\""));
         assertTrue(mac.contains("my project.qpproj"));
+        assertFalse(mac.contains("setIconForFileOptions"), "A Finder icon override invalidates the signed bundle");
+        assertFalse(mac.contains("xattr"), "Preserve macOS file attributes during the swap");
 
         String win = RustAppUpdater.buildWindowsSwapScript(
                 9999L,
