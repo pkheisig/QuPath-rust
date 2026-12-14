@@ -110,9 +110,19 @@ fn converted_project(src: &str) -> io::Result<String> {
 }
 
 fn write_new(path: &Path, contents: &str, perms: &fs::Permissions) -> io::Result<()> {
-    let mut f = fs::File::create_new(path)?;
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    // Never start with broader Unix permissions, even if a share rejects chmod.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        options.mode(perms.mode() & 0o777);
+    }
+    let mut f = options.open(path)?;
+    // Restore any bits masked by umask where supported. SMB may allow creating
+    // and replacing files without granting permission to change their mode.
+    let _ = f.set_permissions(perms.clone());
     let result = (|| {
-        f.set_permissions(perms.clone())?;
         f.write_all(contents.as_bytes())?;
         f.sync_all()
     })();
@@ -197,6 +207,20 @@ mod tests {
         let src = json!({"images":[{"serverBuilder":base}]}).to_string();
         let updated: Value = serde_json::from_str(&converted_project(&src).unwrap()).unwrap();
         assert_eq!(updated["images"][0]["serverBuilder"], actual);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn new_project_files_respect_private_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = std::env::temp_dir().join(crate::random_token_hex());
+        write_new(&path, "project", &fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), "project");
+        fs::remove_file(path).unwrap();
     }
 
     #[test]
