@@ -1,0 +1,397 @@
+/* QuPath Automate windows & Workflow tab — JavaFX Modena Light compact styling. */
+
+.qp-auto-root {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--fx-background);
+}
+
+.qp-auto-toolbar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 5px 6px;
+  background: linear-gradient(to bottom, #f5f5f5 0%, #e7e7e7 100%);
+  border-bottom: 1px solid var(--fx-outer-border);
+}
+
+.qp-auto-sep {
+  flex: none;
+  width: 2px;
+  height: 20px;
+  margin: 0 2px;
+  border-left: 1px solid #c6c6c6;
+  border-right: 1px solid #fbfbfb;
+}
+
+.qp-auto-spacer {
+  flex: 1;
+}
+
+.qp-auto-tabbar {
+  flex: none;
+  display: flex;
+  align-items: flex-end;
+  gap: 2px;
+  padding: 3px 6px 0;
+  background: linear-gradient(to bottom, #d4d4d4 0px, #dfdfdf 6px, #e2e2e2 100%);
+  border-bottom: 1px solid var(--fx-outer-border);
+  overflow-x: auto;
+}
+
+.qp-auto-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 23px;
+  max-width: 190px;
+  margin-bottom: -1px;
+  padding: 0 6px 0 8px;
+  border: 1px solid var(--fx-outer-border);
+  border-radius: 3px 3px 0 0;
+  background: linear-gradient(to bottom, #eeeeee 0%, #d9d9d9 100%);
+  color: var(--fx-text);
+  font-size: var(--fs-sm);
+  cursor: default;
+}
+
+.qp-auto-tab.is-selected {
+  background: var(--fx-inner);
+  border-bottom-color: var(--fx-inner);
+}
+
+.qp-auto-tab-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.qp-auto-tab-close {
+  border: 0;
+  background: transparent;
+  padding: 0 2px;
+  line-height: 1;
+  color: var(--fx-text-dim);
+  border-radius: 2px;
+}
+
+.qp-auto-tab-close:hover {
+  background: rgba(0, 0, 0, 0.1);
+  color: var(--fx-text);
+}
+
+.qp-auto-split {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.qp-auto-editor-wrap {
+  flex: 1.65;
+  min-height: 120px;
+  display: flex;
+  background: var(--fx-inner);
+  border-bottom: 1px solid var(--fx-outer-border);
+  overflow: hidden;
+}
+
+.qp-auto-gutter {
+  flex: none;
+  width: 40px;
+  padding: 6px 6px 6px 0;
+  background: var(--fx-inner-alt);
+  border-right: 1px solid #e1e1e1;
+  color: var(--fx-text-dim);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  line-height: 18px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  overflow: hidden;
+  user-select: none;
+}
+
+.qp-auto-gutter-line {
+  height: 18px;
+  padding-right: 2px;
+}
+
+.qp-auto-gutter-line.is-error {
+  background: #fde8e8;
+  color: #9b1c1c;
+  font-weight: 600;
+}
+
+.qp-auto-code {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  padding: 6px 8px;
+  border: 0;
+  outline: none;
+  resize: none;
+  background: var(--fx-inner);
+  color: var(--fx-text);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  line-height: 18px;
+  tab-size: 2;
+  white-space: pre;
+  overflow: auto;
+  user-select: text;
+}
+
+.qp-auto-console-wrap {
+  flex: 1;
+  min-height: 90px;
+  display: flex;
+  flex-direction: column;
+  background: var(--fx-inner);
+}
+
+.qp-auto-console-header {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 24px;
+  padding: 0 6px 0 8px;
+  background: linear-gradient(to bottom, #f4f4f4 0%, #e5e5e5 100%);
+  border-bottom: 1px solid var(--fx-box-border);
+  font-size: var(--fs-sm);
+}
+
+.qp-auto-console {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 4px 8px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  line-height: 17px;
+  user-select: text;
+  scrollbar-width: thin;
+  scrollbar-color: #c1c1c1 transparent;
+}
+
+.qp-auto-log-row {
+  display: flex;
+  gap: 8px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.qp-auto-log-time {
+  flex: none;
+  color: var(--fx-text-dim);
+  font-variant-numeric: tabular-nums;
+}
+
+.qp-auto-log-row.is-error {
+  color: #9b1c1c;
+}
+
+.qp-auto-log-row.is-warn {
+  color: #8a4b00;
+}
+
+.qp-auto-log-row.is-ok {
+  color: #1b6e3c;
+}
+
+.qp-auto-log-row.is-input {
+  color: #006699;
+  font-weight: 600;
+}
+
+.qp-auto-log-row.is-result {
+  color: #333333;
+}
+
+.qp-wf-buttons .qp-btn:disabled {
+  opacity: 0.45;
+}
+
+/* Interpreter input bar */
+.qp-auto-repl-input {
+  flex: none;
+  display: flex;
+  align-items: stretch;
+  gap: 5px;
+  padding: 6px;
+  background: var(--fx-background);
+  border-top: 1px solid var(--fx-outer-border);
+}
+
+.qp-auto-repl-prompt {
+  flex: none;
+  align-self: center;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--fx-accent);
+}
+
+.qp-auto-repl-field {
+  flex: 1;
+  min-width: 0;
+  height: 25px;
+  padding: 0 7px;
+  border: 1px solid var(--fx-text-box-border);
+  border-radius: 3px;
+  background: var(--fx-inner);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  color: var(--fx-text);
+  user-select: text;
+}
+
+.qp-auto-repl-field:focus {
+  outline: none;
+  border-color: var(--fx-focus);
+  box-shadow: 0 0 0 1px var(--fx-focus), 0 0 0 3px var(--fx-faint-focus);
+}
+
+/* Workflow tab & window */
+.qp-wf-list {
+  flex: 1.4;
+  min-height: 0;
+}
+
+.qp-wf-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  height: 24px;
+  padding: 0 7px;
+  border: 0;
+  background: transparent;
+  color: var(--fx-text);
+  font-size: var(--qp-fs);
+  text-align: left;
+  cursor: default;
+}
+
+.qp-wf-row.is-odd {
+  background: var(--fx-inner-alt);
+}
+
+.qp-wf-row:hover {
+  background: #eef6fb;
+}
+
+.qp-wf-row.is-selected {
+  background: var(--fx-accent);
+  color: #ffffff;
+}
+
+.qp-wf-index {
+  flex: none;
+  width: 20px;
+  color: var(--fx-text-dim);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
+.qp-wf-row.is-selected .qp-wf-index,
+.qp-wf-row.is-selected .qp-wf-summary {
+  color: rgba(255, 255, 255, 0.85);
+}
+
+.qp-wf-name {
+  flex: none;
+  max-width: 55%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.qp-wf-summary {
+  flex: 1;
+  min-width: 0;
+  color: var(--fx-text-dim);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.qp-wf-status {
+  flex: none;
+  width: 12px;
+  text-align: center;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.qp-wf-status.is-ok {
+  color: #1b6e3c;
+}
+
+.qp-wf-status.is-error {
+  color: #9b1c1c;
+}
+
+.qp-wf-status.is-running {
+  color: var(--fx-accent);
+}
+
+.qp-wf-row.is-selected .qp-wf-status {
+  color: #ffffff;
+}
+
+.qp-wf-detail {
+  flex: 0.75;
+  min-height: 76px;
+  max-height: 160px;
+  display: flex;
+  flex-direction: column;
+  margin-top: 4px;
+}
+
+.qp-wf-command {
+  flex: none;
+  padding: 4px 7px;
+  background: var(--fx-inner-alt);
+  border: 1px solid var(--fx-box-border);
+  border-top: 0;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11px;
+  color: var(--fx-text);
+  white-space: nowrap;
+  overflow: auto;
+  user-select: text;
+}
+
+.qp-wf-window-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px;
+}
+
+.qp-wf-error {
+  flex: none;
+  padding: 5px 8px;
+  border: 1px solid #e0b4b4;
+  background: #fde8e8;
+  color: #9b1c1c;
+  font-size: var(--fs-sm);
+  user-select: text;
+}
+
+.qp-auto-menu-anchor {
+  position: relative;
+}
+
+.qp-auto-menu-anchor > .qp-popup {
+  top: calc(100% + 2px);
+  max-height: 280px;
+  overflow-y: auto;
+}

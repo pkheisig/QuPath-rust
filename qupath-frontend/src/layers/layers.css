@@ -1,0 +1,120 @@
+/* Derived layer windows (Pixel thresholder & Object connections) — JavaFX Modena Light. */
+
+.qp-layer-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+}
+
+.qp-layer-rules {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.qp-layer-rule {
+  display: grid;
+  grid-template-columns: 1fr 48px 72px 22px;
+  align-items: center;
+  gap: 4px;
+  padding: 2px;
+  border-radius: 3px;
+}
+
+.qp-layer-rule.is-active {
+  background: rgba(0, 150, 201, 0.1);
+}
+
+.qp-layer-rule-rm {
+  width: 22px;
+  height: 24px;
+  padding: 0;
+}
+
+.qp-layer-rule-bar {
+  display: flex;
+  justify-content: flex-end;
+}
+
+.qp-layer-target {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.qp-layer-target > .fx-combo {
+  flex: 1;
+  min-width: 0;
+}
+
+.qp-layer-line-ctrl {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.qp-layer-line-ctrl > .fx-combo {
+  flex: 1;
+}
+
+/* Prevent .fx-grid-form descendant label rule from turning inline color swatches into 2-col grids. */
+.fx-grid-form label.fx-color {
+  display: block;
+  grid-template-columns: none;
+  gap: 0;
+  width: 13px;
+  height: 13px;
+}
+
+.qp-layer-readout {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: var(--fs-sm);
+  font-variant-numeric: tabular-nums;
+}
+
+.qp-layer-warn {
+  color: #a65400;
+  font-size: var(--fs-sm);
+}
+
+.qp-layer-threshold-line {
+  stroke-width: 1.75;
+  vector-effect: non-scaling-stroke;
+}
+
+.qp-layer-slider-row {
+  display: grid;
+  grid-template-columns: 130px 1fr 68px;
+  align-items: center;
+  gap: 10px;
+}
+
+.qp-layer-unit-field {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.qp-layer-unit-field > .fx-text {
+  flex: 1;
+  min-width: 0;
+}
+
+.qp-layer-unit {
+  flex: none;
+  color: var(--fx-text-dim);
+  font-size: var(--fs-sm);
+}
+
+.qp-layer-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-top: 2px;
+}

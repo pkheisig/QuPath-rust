@@ -1,8 +1,18 @@
 import { type ReactNode, useEffect, useRef, useState } from 'react';
 
 let zTop = 100;
+const windows = new Map<number, { close: () => void; move: (x: number, y: number) => void }>();
 
-const IS_MAC = document.documentElement.classList.contains('is-mac');
+export function closeFrontWindow() {
+  windows.get(Math.max(...windows.keys()))?.close();
+}
+
+export function arrangeWindows() {
+  [...windows.keys()].sort((a, b) => a - b).forEach((z, i) => {
+    const offset = (i % 8) * 28;
+    windows.get(z)?.move(48 + offset, 76 + offset);
+  });
+}
 
 /** A floating utility window drawn like a JavaFX stage with the platform's own title bar. */
 export function FxWindow({
@@ -30,15 +40,22 @@ export function FxWindow({
   const drag = useRef<{ dx: number; dy: number } | null>(null);
 
   useEffect(() => {
+    windows.set(z, { close: onClose, move: (x, y) => setPos({
+      x: Math.max(8, Math.min(x, innerWidth - width - 8)),
+      y: Math.min(y, innerHeight - 80),
+    }) });
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'w' && (e.metaKey || e.ctrlKey) && z === zTop) {
+      if (!e.defaultPrevented && e.key === 'w' && (e.metaKey || e.ctrlKey) && z === Math.max(...windows.keys())) {
         e.preventDefault();
         onClose();
       }
     };
     window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [onClose, z]);
+    return () => {
+      windows.delete(z);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [onClose, z, width]);
 
   return (
     <section
@@ -64,7 +81,7 @@ export function FxWindow({
         }}
         onPointerUp={() => (drag.current = null)}
       >
-        {IS_MAC ? (
+        {document.documentElement.classList.contains('is-mac') ? (
           <>
             <div className="traffic">
               <button type="button" className="tl tl-close" aria-label="Close" onClick={onClose} />

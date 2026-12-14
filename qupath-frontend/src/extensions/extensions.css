@@ -1,0 +1,87 @@
+/* Compact Modena-matched styles scoped to QuPath Extensions & ImageJ dialogs. */
+
+.ext-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ext-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.ext-section-title {
+  font-weight: 600;
+}
+
+.ext-path-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.ext-path-row .fx-text {
+  flex: 1;
+  min-width: 0;
+}
+
+.ext-field-label {
+  flex: none;
+  width: 52px;
+  color: var(--fx-text-dim);
+  font-size: var(--fs-sm);
+}
+
+.ext-setup-hint {
+  margin: 0;
+  color: var(--fx-text-dim);
+  font-size: var(--fs-sm);
+  line-height: 1.35;
+}
+
+.ext-setup-hint code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11px;
+  color: var(--fx-text);
+  user-select: text;
+}
+
+.ext-divider {
+  margin: 4px 0;
+  border: 0;
+  border-top: 1px solid var(--fx-box-border);
+}
+
+.ext-summary {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  font-variant-numeric: tabular-nums;
+}
+
+.ext-macro-preview {
+  width: 100%;
+  height: 120px;
+  padding: 6px 8px;
+  border: 1px solid var(--fx-text-box-border);
+  border-radius: 3px;
+  background: var(--fx-inner);
+  color: var(--fx-text);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11.5px;
+  line-height: 1.35;
+  resize: vertical;
+  overflow: auto;
+  user-select: text;
+  white-space: pre;
+}
+
+.ext-macro-preview:focus {
+  outline: none;
+  border-color: var(--fx-focus);
+  box-shadow: 0 0 0 1px var(--fx-focus), 0 0 0 3px var(--fx-faint-focus);
+}

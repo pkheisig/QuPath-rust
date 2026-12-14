@@ -1,7 +1,12 @@
 // Main toolbar, item for item as built by qupath.lib.gui.ToolBarComponent (+ the ImageJ
 // extension button and the QuPath-Rust update button).
 
-import { type ReactNode, useEffect, useRef, useState } from 'react';
+import { type ReactNode, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { openScriptEditor } from '../automation';
+import { handleLayerOverlayToggle, useLayerToolbarState } from '../layers';
+import { showTmaMeasurements } from '../tma';
+import { useImageJMenu } from '../extensions';
+import { utility } from '../state/desktop';
 import microscope from '../assets/microscope.gif';
 import { handleUpdateButtonClick, setTool, toggleOverlay, toggleSelectionMode, toggleViewerOption, toggleWindow, viewerCmd } from '../state/actions';
 import { type OverlayToggles, type Tool, setState, useStore, useView } from '../state/store';
@@ -42,7 +47,7 @@ function Btn({
   label: string;
   selected?: boolean;
   disabled?: boolean;
-  onClick?: () => void;
+  onClick: () => void;
   children: ReactNode;
   extended?: boolean;
   badge?: boolean;
@@ -76,8 +81,22 @@ export interface MenuEntry {
 }
 
 export function Popup({ items, onClose }: { items: MenuEntry[]; onClose: () => void }) {
+  const ref = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const popup = ref.current!;
+    const extra = popup.getBoundingClientRect().right - innerWidth + 4;
+    if (extra > 0) popup.style.left = `${-extra}px`;
+  }, []);
   return (
-    <div className="qp-popup" role="menu">
+    <div className="qp-popup" role="menu" ref={ref} onKeyDown={(e) => {
+      if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(e.key)) return;
+      e.preventDefault();
+      const enabled = Array.from(e.currentTarget.querySelectorAll<HTMLButtonElement>('button:enabled'));
+      const i = enabled.indexOf(e.target as HTMLButtonElement);
+      const next = e.key === 'Home' ? 0 : e.key === 'End' ? enabled.length - 1
+        : (i + (e.key === 'ArrowDown' ? 1 : -1) + enabled.length) % enabled.length;
+      enabled[next]?.focus();
+    }}>
       {items.map((it, i) =>
         it.label === undefined ? (
           <div key={i} className="qp-popup-sep" role="separator" />
@@ -165,9 +184,10 @@ function MagnificationLabel() {
 }
 
 export function Toolbar() {
+  const imageJ = useImageJMenu();
   const tool = useStore((s) => s.tool);
   const leftOpen = useStore((s) => s.leftOpen);
-  const overlays = useStore((s) => s.overlays);
+  const overlays = { ...useStore((s) => s.overlays), ...useLayerToolbarState() };
   const opacity = useStore((s) => s.overlayOpacity);
   const selectionMode = useStore((s) => s.selectionMode);
   const viewerOptions = useStore((s) => s.viewerOptions);
@@ -210,7 +230,8 @@ export function Toolbar() {
       </Btn>
       <Sep />
       {OVERLAYS.map(({ key, label, icon: I }) => (
-        <Btn key={key} label={label} selected={overlays[key]} onClick={() => toggleOverlay(key)}>
+        <Btn key={key} label={label} selected={overlays[key]} disabled={!hasSlide && (key === 'connections' || key === 'pixelClassification')}
+          onClick={() => key === 'connections' || key === 'pixelClassification' ? handleLayerOverlayToggle(key) : toggleOverlay(key)}>
           <I />
         </Btn>
       ))}
@@ -232,10 +253,10 @@ export function Toolbar() {
         items={[
           { label: 'Show annotation measurements', onClick: () => hasSlide && toggleWindow('measurements', 'annotations') },
           { label: 'Show detection measurements', onClick: () => hasSlide && toggleWindow('measurements', 'cells') },
-          { label: 'Show TMA measurements', disabled: true },
+          { label: 'Show TMA measurements', disabled: !hasSlide, onClick: showTmaMeasurements },
         ]}
       />
-      <Btn label="Script editor">
+      <Btn label="Script editor" onClick={() => openScriptEditor()}>
         <Icons.scriptEditor />
       </Btn>
       <Sep />
@@ -249,28 +270,20 @@ export function Toolbar() {
         ]}
       />
       <Sep />
-      <Btn label="Show help viewer" badge>
+      <Btn label="Show help viewer" onClick={() => utility('help')} badge>
         <Icons.help />
       </Btn>
-      <Btn label="Show log">
+      <Btn label="Show log" onClick={() => utility('log')}>
         <Icons.log />
       </Btn>
-      <Btn label="Preferences...">
+      <Btn label="Preferences..." onClick={() => utility('preferences')}>
         <Icons.preferences />
       </Btn>
       <Sep />
       <MenuBtn
         label="ImageJ commands"
         icon={<img src={microscope} alt="" width={16} height={16} />}
-        items={[
-          { label: 'Show ImageJ', disabled: true },
-          { label: 'Send region to ImageJ', disabled: true },
-          { label: 'Send snapshot to ImageJ', disabled: true },
-          {},
-          { label: 'Set plugins directory', disabled: true },
-          {},
-          { label: 'ImageJ macro runner', disabled: true },
-        ]}
+        items={imageJ}
       />
       <span className="qp-spacer" />
       <Btn

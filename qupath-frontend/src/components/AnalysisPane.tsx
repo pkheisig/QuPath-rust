@@ -2,6 +2,7 @@ import { Lock } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../api/client';
 import type { Annotation, Measurement, ProjectEntry } from '../api/types';
+import { addImages, createProject, isEditableProject } from '../projects';
 import { mutateAnnotations, pickProject, selectSlide, toggleHiddenClass, viewerCmd } from '../state/actions';
 import { EMPTY, type LeftTab, annKey, getState, setState, useStore } from '../state/store';
 import { Check } from './FxWindow';
@@ -290,13 +291,18 @@ function ProjectTab() {
   return (
     <div className="qp-project">
       <div className="qp-project-buttons">
-        <button type="button" className="qp-btn" disabled>
+        <button type="button" className="qp-btn" onClick={() => void createProject()} disabled={loading}>
           Create project...
         </button>
         <button type="button" className="qp-btn" onClick={() => void pickProject()} disabled={loading}>
           Open project...
         </button>
-        <button type="button" className="qp-btn" disabled>
+        <button
+          type="button"
+          className="qp-btn"
+          onClick={() => addImages()}
+          disabled={loading || !isEditableProject(project)}
+        >
           Add images...
         </button>
       </div>
@@ -606,21 +612,5 @@ function HierarchyTab() {
 
 // ------------------------------------------------------------------ workflow
 
-function WorkflowTab() {
-  return (
-    <div className="qp-project">
-      <div className="qp-titled">
-        <div className="qp-titled-title">Command history</div>
-        <div className="qp-tree" role="list" aria-label="Command history" />
-      </div>
-      <div className="qp-project-buttons">
-        <button type="button" className="qp-btn" disabled>
-          Create workflow
-        </button>
-        <button type="button" className="qp-btn" disabled>
-          Create script
-        </button>
-      </div>
-    </div>
-  );
-}
+import { WorkflowTab } from '../automation/WorkflowTab';
+export { WorkflowTab };

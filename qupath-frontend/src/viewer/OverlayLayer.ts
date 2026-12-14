@@ -1,15 +1,42 @@
 import { api, fetchBinary } from '../api/client';
 import type { Annotation, CellsVector, Hit, Point } from '../api/types';
 import { type Camera, type ImageRect, type Viewport, imageToScreen, rectsIntersect, visibleRect } from './camera';
-import { ellipsePolygon, lengthUm, rectPolygon } from './geometry';
+import { ellipsePolygon, lengthUm, polylineLengthUm, rectPolygon, ringArea } from './geometry';
+import { type RoiKind, isOpenRoi, isPointRoi, resolveRoiType } from './roiTypes';
 
 export type Draft =
-  | { kind: 'polygon'; points: Point[]; cursor: Point | null }
-  | { kind: 'rectangle'; a: Point; b: Point }
-  | { kind: 'ellipse'; a: Point; b: Point }
-  | { kind: 'line'; a: Point; b: Point }
-  | { kind: 'brush'; path: Point[]; radius: number; subtract: boolean }
-  | { kind: 'points'; points: Point[] };
+  | { kind: 'polygon'; points: Point[]; cursor: Point | null; snapClose?: boolean; selection?: boolean }
+  | { kind: 'polyline'; points: Point[]; cursor: Point | null; selection?: boolean }
+  | { kind: 'rectangle'; a: Point; b: Point; selection?: boolean }
+  | { kind: 'ellipse'; a: Point; b: Point; selection?: boolean }
+  | { kind: 'line'; a: Point; b: Point; selection?: boolean }
+  | { kind: 'brush'; path: Point[]; radius: number; subtract: boolean; selection?: boolean }
+  | { kind: 'wand'; ring: Point[]; subtract: boolean; selection?: boolean; seed?: Point; loading?: boolean }
+  | { kind: 'points'; points: Point[]; selection?: boolean };
+
+export interface CursorPreview {
+  kind: 'brush' | 'wand';
+  pos: Point;
+  radiusImg: number;
+  subtract: boolean;
+  selection: boolean;
+}
+
+export interface EditHandle {
+  kind: 'vertex' | 'move';
+  ringIdx: number;
+  vertexIdx: number;
+  pos: Point;
+}
+
+export interface EditOverlay {
+  annotationId: string;
+  roiKind: RoiKind;
+  rings: Point[][];
+  handles: EditHandle[];
+  hoverHandle: number;
+  dragging: boolean;
+}
 
 export interface OverlayOptions {
   projectKey?: string;
@@ -50,6 +77,8 @@ const RASTER_CACHE = 48;
 const RASTER_INFLIGHT = 4;
 // QuPath defaults: objects red, selection yellow, no halo.
 const SELECT = '#ffff00';
+const SELECTION_MODE = '#38d9ff';
+const SUBTRACT = '#ff4040';
 const HALO = 'rgba(0, 0, 0, 0)';
 const DEFAULT_ANN = '#ff0000';
 
@@ -73,9 +102,12 @@ export class OverlayLayer {
   private annPaths = new Map<string, Path2D>();
   private hiddenAnnotations = new Set<string>();
   private selectedAnnotation: string | null = null;
+  private selectedIds = new Set<string>();
   private hoverAnnotation: string | null = null;
   private hit: Hit | null = null;
   private draft: Draft | null = null;
+  private cursorPreview: CursorPreview | null = null;
+  private editOverlay: EditOverlay | null = null;
 
   private rasters = new Map<string, RasterTile>();
   private rasterInflight = new Map<string, AbortController>();
@@ -151,6 +183,8 @@ export class OverlayLayer {
       this.vecPathsDirty = true;
       this.hit = null;
       this.draft = null;
+      this.cursorPreview = null;
+      this.editOverlay = null;
     }
     this.schedule(true);
   }
@@ -166,6 +200,7 @@ export class OverlayLayer {
     this.annotations = [];
     this.annPaths.clear();
     this.selectedAnnotation = null;
+    this.selectedIds.clear();
     this.hoverAnnotation = null;
     this.vector = null;
     this.vectorRect = null;
@@ -234,22 +269,24 @@ export class OverlayLayer {
     this.schedule(!this.interacting);
   }
 
-  setAnnotations(list: Annotation[], hidden: string[], selected: string | null): void {
+  setAnnotations(list: Annotation[], hidden: string[], selected: string | null, selectedIds?: string[]): void {
     if (list !== this.annotations) {
       this.annotations = list;
       this.rebuildAnnotationPaths();
     }
     this.hiddenAnnotations = new Set(hidden);
     this.selectedAnnotation = selected;
+    this.selectedIds = new Set(selectedIds && selectedIds.length > 0 ? selectedIds : selected ? [selected] : []);
     this.schedule(false);
   }
 
   private rebuildAnnotationPaths(): void {
     this.annPaths.clear();
     for (const a of this.annotations) {
-      if (a.roi_type === 'points') continue;
+      const kind = resolveRoiType(a);
+      if (isPointRoi(kind)) continue;
       const p = new Path2D();
-      const closed = a.roi_type !== 'line';
+      const closed = !isOpenRoi(kind);
       for (const ring of a.rings) {
         if (ring.length === 0) continue;
         p.moveTo(ring[0][0], ring[0][1]);
@@ -273,6 +310,16 @@ export class OverlayLayer {
 
   setDraft(draft: Draft | null): void {
     this.draft = draft;
+    this.schedule(false);
+  }
+
+  setCursorPreview(preview: CursorPreview | null): void {
+    this.cursorPreview = preview;
+    this.schedule(false);
+  }
+
+  setEditOverlay(edit: EditOverlay | null): void {
+    this.editOverlay = edit;
     this.schedule(false);
   }
 
@@ -531,7 +578,9 @@ export class OverlayLayer {
     }
     this.drawHit();
     if (o.annotations) this.drawAnnotations(view);
+    this.drawEditOverlay();
     this.drawDraft();
+    this.drawCursorPreview();
   }
 
   private setImageTransform(): void {
@@ -701,30 +750,32 @@ export class OverlayLayer {
     const ds = this.camera.ds;
     ctx.lineJoin = 'round';
     ctx.lineCap = 'round';
-    let selected: Annotation | null = null;
+    const selectedList: Annotation[] = [];
     const pointAnns: { a: Annotation; color: string }[] = [];
+    const draggingId = this.editOverlay?.dragging ? this.editOverlay.annotationId : null;
 
     // Draw all polygon/line annotations using cached image-space Path2D + GPU canvas transform
     // (eliminates rebuilding 38,000+ vertices twice per frame during zoom/pan -> 50-90x faster!).
     this.setImageTransform();
     for (const a of this.annotations) {
       const key = String(a.id);
-      if (this.hiddenAnnotations.has(key)) continue;
+      if (this.hiddenAnnotations.has(key) || key === draggingId) continue;
       const [x0, y0, x1, y1] = a.bbox;
       if (!rectsIntersect({ minX: x0, minY: y0, maxX: x1, maxY: y1 }, view)) continue;
-      if (key === this.selectedAnnotation) {
-        selected = a;
+      if (this.selectedIds.has(key) || key === this.selectedAnnotation) {
+        selectedList.push(a);
         continue;
       }
       const color = a.color ?? DEFAULT_ANN;
-      if (a.roi_type === 'points') {
+      const kind = resolveRoiType(a);
+      if (isPointRoi(kind)) {
         pointAnns.push({ a, color });
         continue;
       }
       const path = this.annPaths.get(key);
       if (!path) continue;
       const hover = key === this.hoverAnnotation;
-      if (this.opts?.fillAnnotations && a.roi_type !== 'line') {
+      if (this.opts?.fillAnnotations && !isOpenRoi(kind)) {
         ctx.globalAlpha = 0.25;
         ctx.fillStyle = color;
         ctx.fill(path, 'evenodd');
@@ -734,14 +785,21 @@ export class OverlayLayer {
       ctx.lineWidth = (hover ? 2.5 : 2) * ds;
       ctx.stroke(path);
     }
-    if (selected) {
-      if (selected.roi_type === 'points') {
+    for (const selected of selectedList) {
+      const kind = resolveRoiType(selected);
+      if (isPointRoi(kind)) {
         pointAnns.push({ a: selected, color: SELECT });
       } else {
         const path = this.annPaths.get(String(selected.id));
         if (path) {
+          if (this.opts?.fillAnnotations && !isOpenRoi(kind)) {
+            ctx.globalAlpha = 0.16;
+            ctx.fillStyle = selected.color ?? SELECT;
+            ctx.fill(path, 'evenodd');
+            ctx.globalAlpha = 1;
+          }
           ctx.strokeStyle = SELECT;
-          ctx.lineWidth = 2 * ds;
+          ctx.lineWidth = 2.25 * ds;
           ctx.stroke(path);
         }
       }
@@ -787,33 +845,169 @@ export class OverlayLayer {
     }
   }
 
+  private drawEditOverlay(): void {
+    const edit = this.editOverlay;
+    if (!edit || !this.opts?.annotations) return;
+    const ctx = this.ctx;
+    ctx.save();
+    ctx.lineJoin = 'round';
+    ctx.lineCap = 'round';
+
+    if (edit.dragging) {
+      if (isPointRoi(edit.roiKind)) {
+        this.drawPoints(edit.rings.flat(), SELECT);
+      } else {
+        const p = new Path2D();
+        const closed = !isOpenRoi(edit.roiKind);
+        for (const ring of edit.rings) this.ringPath(p, ring, closed);
+        if (closed && this.opts.fillAnnotations) {
+          ctx.globalAlpha = 0.16;
+          ctx.fillStyle = SELECT;
+          ctx.fill(p, 'evenodd');
+          ctx.globalAlpha = 1;
+        }
+        ctx.strokeStyle = SELECT;
+        ctx.lineWidth = 2;
+        ctx.stroke(p);
+      }
+    }
+
+    for (let i = 0; i < edit.handles.length; i++) {
+      const h = edit.handles[i];
+      const [sx, sy] = this.toScreen(h.pos[0], h.pos[1]);
+      const hot = i === edit.hoverHandle;
+      if (h.kind === 'move') {
+        const r = hot ? 6 : 4.5;
+        ctx.beginPath();
+        ctx.moveTo(sx, sy - r);
+        ctx.lineTo(sx + r, sy);
+        ctx.lineTo(sx, sy + r);
+        ctx.lineTo(sx - r, sy);
+        ctx.closePath();
+        ctx.fillStyle = hot ? '#ffffff' : SELECT;
+        ctx.fill();
+        ctx.strokeStyle = 'rgba(0, 0, 0, 0.85)';
+        ctx.lineWidth = 1.25;
+        ctx.stroke();
+      } else {
+        const s = hot ? 7 : 5.5;
+        ctx.fillStyle = hot ? '#ffffff' : SELECT;
+        ctx.fillRect(sx - s / 2, sy - s / 2, s, s);
+        ctx.strokeStyle = 'rgba(0, 0, 0, 0.85)';
+        ctx.lineWidth = 1.1;
+        ctx.strokeRect(sx - s / 2, sy - s / 2, s, s);
+      }
+    }
+    ctx.restore();
+  }
+
+  private drawCursorPreview(): void {
+    const c = this.cursorPreview;
+    if (!c || this.draft) return;
+    const ctx = this.ctx;
+    const [sx, sy] = this.toScreen(c.pos[0], c.pos[1]);
+    const r = Math.max(2, c.radiusImg / this.camera.ds);
+    ctx.save();
+    ctx.beginPath();
+    ctx.arc(sx, sy, r, 0, Math.PI * 2);
+    if (c.selection) {
+      ctx.setLineDash([5, 4]);
+      ctx.strokeStyle = SELECTION_MODE;
+    } else if (c.subtract) {
+      ctx.setLineDash([5, 3]);
+      ctx.strokeStyle = SUBTRACT;
+    } else if (c.kind === 'wand') {
+      ctx.setLineDash([3, 3]);
+      ctx.strokeStyle = SELECT;
+    } else {
+      ctx.strokeStyle = SELECT;
+    }
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+    ctx.setLineDash([]);
+    // Center dot for wand / precision brush placement
+    ctx.beginPath();
+    ctx.arc(sx, sy, 1.75, 0, Math.PI * 2);
+    ctx.fillStyle = ctx.strokeStyle;
+    ctx.fill();
+    ctx.restore();
+  }
+
   private drawDraft(): void {
     const d = this.draft;
     if (!d) return;
     const ctx = this.ctx;
     const o = this.opts!;
+    const isSel = !!d.selection;
+    const accent = isSel ? SELECTION_MODE : SELECT;
+
+    ctx.save();
     ctx.lineJoin = 'round';
     ctx.lineCap = 'round';
-    const strokeDraft = (path: Path2D) => {
+    const strokeDraft = (path: Path2D, fillArea = false) => {
+      if (isSel && fillArea) {
+        ctx.fillStyle = 'rgba(56, 217, 255, 0.12)';
+        ctx.fill(path, 'evenodd');
+      }
       ctx.strokeStyle = HALO;
       ctx.lineWidth = 3.5;
       ctx.stroke(path);
-      ctx.strokeStyle = SELECT;
-      ctx.lineWidth = 1.5;
+      if (isSel) ctx.setLineDash([6, 4]);
+      ctx.strokeStyle = accent;
+      ctx.lineWidth = 1.75;
       ctx.stroke(path);
+      ctx.setLineDash([]);
     };
+
     switch (d.kind) {
       case 'polygon': {
         const pts = d.cursor ? [...d.points, d.cursor] : d.points;
         const p = new Path2D();
         this.ringPath(p, pts, false);
         strokeDraft(p);
+        if (d.points.length >= 2 && d.cursor) {
+          const closePath = new Path2D();
+          this.ringPath(closePath, [d.cursor, d.points[0]], false);
+          ctx.setLineDash([4, 4]);
+          ctx.strokeStyle = accent;
+          ctx.globalAlpha = 0.6;
+          ctx.lineWidth = 1.25;
+          ctx.stroke(closePath);
+          ctx.globalAlpha = 1;
+          ctx.setLineDash([]);
+        }
         for (const [i, pt] of d.points.entries()) {
           const [sx, sy] = this.toScreen(pt[0], pt[1]);
           ctx.beginPath();
-          ctx.arc(sx, sy, i === 0 ? 4.5 : 2.5, 0, Math.PI * 2);
-          ctx.fillStyle = SELECT;
+          const rad = i === 0 ? (d.snapClose ? 6.5 : 4.5) : 2.5;
+          ctx.arc(sx, sy, rad, 0, Math.PI * 2);
+          ctx.fillStyle = i === 0 && d.snapClose ? '#ffffff' : accent;
           ctx.fill();
+          if (i === 0 && d.snapClose) {
+            ctx.strokeStyle = accent;
+            ctx.lineWidth = 2;
+            ctx.stroke();
+          }
+        }
+        break;
+      }
+      case 'polyline': {
+        const pts = d.cursor ? [...d.points, d.cursor] : d.points;
+        const p = new Path2D();
+        this.ringPath(p, pts, false);
+        strokeDraft(p);
+        for (const pt of d.points) {
+          const [sx, sy] = this.toScreen(pt[0], pt[1]);
+          ctx.beginPath();
+          ctx.arc(sx, sy, 2.75, 0, Math.PI * 2);
+          ctx.fillStyle = accent;
+          ctx.fill();
+        }
+        if (pts.length >= 2) {
+          const len = polylineLengthUm(pts, o.pixelWidthUm, o.pixelHeightUm);
+          const tip = pts[pts.length - 1];
+          const [bx, by] = this.toScreen(tip[0], tip[1]);
+          this.label(`${formatLength(len.value)} ${len.unit}`, bx + 12, by + 14);
         }
         break;
       }
@@ -822,7 +1016,17 @@ export class OverlayLayer {
         const ring = d.kind === 'rectangle' ? rectPolygon(d.a, d.b) : ellipsePolygon(d.a, d.b);
         const p = new Path2D();
         this.ringPath(p, ring, true);
-        strokeDraft(p);
+        strokeDraft(p, true);
+        const wImg = Math.abs(d.b[0] - d.a[0]);
+        const hImg = Math.abs(d.b[1] - d.a[1]);
+        if (wImg > 0 || hImg > 0) {
+          const um = !!(o.pixelWidthUm && o.pixelHeightUm);
+          const wVal = um ? wImg * o.pixelWidthUm! : wImg;
+          const hVal = um ? hImg * o.pixelHeightUm! : hImg;
+          const unit = um ? 'µm' : 'px';
+          const [bx, by] = this.toScreen(d.b[0], d.b[1]);
+          this.label(`${formatLength(wVal)} × ${formatLength(hVal)} ${unit}`, bx + 12, by + 14);
+        }
         break;
       }
       case 'line': {
@@ -840,7 +1044,7 @@ export class OverlayLayer {
         this.ringPath(p, d.path, false);
         const r = (d.radius / this.camera.ds) * 2;
         ctx.globalAlpha = 0.35;
-        ctx.strokeStyle = d.subtract ? '#ff4040' : SELECT;
+        ctx.strokeStyle = isSel ? SELECTION_MODE : d.subtract ? SUBTRACT : SELECT;
         ctx.lineWidth = Math.max(1, r);
         if (d.path.length === 1) {
           const [sx, sy] = this.toScreen(d.path[0][0], d.path[0][1]);
@@ -854,10 +1058,49 @@ export class OverlayLayer {
         ctx.globalAlpha = 1;
         break;
       }
-      case 'points':
-        this.drawPoints(d.points, SELECT);
+      case 'wand': {
+        if (d.ring.length >= 3) {
+          const p = new Path2D();
+          this.ringPath(p, d.ring, true);
+          ctx.globalAlpha = 0.22;
+          ctx.fillStyle = isSel ? SELECTION_MODE : d.subtract ? SUBTRACT : SELECT;
+          ctx.fill(p);
+          ctx.globalAlpha = 1;
+          if (isSel || d.subtract) ctx.setLineDash([5, 4]);
+          ctx.strokeStyle = isSel ? SELECTION_MODE : d.subtract ? SUBTRACT : SELECT;
+          ctx.lineWidth = 1.75;
+          ctx.stroke(p);
+          ctx.setLineDash([]);
+          if (d.seed) {
+            const areaPx = ringArea(d.ring);
+            const um = !!(o.pixelWidthUm && o.pixelHeightUm);
+            const areaVal = um ? areaPx * o.pixelWidthUm! * o.pixelHeightUm! : areaPx;
+            const [sx, sy] = this.toScreen(d.seed[0], d.seed[1]);
+            this.label(`${formatLength(areaVal)} ${um ? 'µm²' : 'px²'}`, sx + 12, sy + 14);
+          }
+        } else if (d.loading && d.seed) {
+          const [sx, sy] = this.toScreen(d.seed[0], d.seed[1]);
+          ctx.setLineDash([3, 3]);
+          ctx.strokeStyle = accent;
+          ctx.lineWidth = 1.5;
+          ctx.beginPath();
+          ctx.arc(sx, sy, 12, 0, Math.PI * 2);
+          ctx.stroke();
+          ctx.setLineDash([]);
+        }
         break;
+      }
+      case 'points': {
+        this.drawPoints(d.points, accent);
+        if (d.points.length > 0) {
+          const last = d.points[d.points.length - 1];
+          const [bx, by] = this.toScreen(last[0], last[1]);
+          this.label(`${d.points.length} ${d.points.length === 1 ? 'pt' : 'pts'}`, bx + 12, by + 14);
+        }
+        break;
+      }
     }
+    ctx.restore();
   }
 
   private label(text: string, x: number, y: number): void {

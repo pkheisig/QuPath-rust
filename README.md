@@ -8,9 +8,15 @@
 
 ## What is QuPath-Rust?
 
-QuPath-Rust keeps the exact QuPath v0.7.0 desktop interface, menus, Groovy scripting API, extensions, and `.qpdata` / `.qpproj` / GeoJSON file formats unchanged while replacing key I/O, rendering, spatial indexing, and export bottlenecks underneath with a native Rust core (`qupath-rust-core`) bridged via Java 25's Panama Foreign Function & Memory (FFM) API.
+The standalone desktop application runs a Rust image server and a WebGL viewer. It opens supported TIFF-based images and QuPath projects. This repository also contains the Java QuPath fork, which can use the native Rust library through Java 25. The Java build accepts `-Dqupath.rust=false` to turn off the Rust engine.
 
-Turn the Rust engine off at any time with `-Dqupath.rust=false` to fall back to stock QuPath behavior.
+### Standalone desktop
+
+- **File** creates projects and adds supported TIFF, OME-TIFF and TIFF-backed slides. **Save all** writes all modified slides. Keep the project and its data directory together.
+- **Tools** and **Objects** draw, edit, classify, import and export annotations. Selection mode selects objects without drawing new ones. **Edit** undoes and redoes annotation edits within the open slide. Cell detection replaces the object store and clears annotation undo history.
+- **Automate** opens a script editor, interpreter and workflow history. The built-in interpreter validates a subset of QuPath commands before running them. For example, try `println(getCurrentImageName())` and `println(getAnnotationCount())`. A script writes image data only when it calls a save command. Validation errors stop execution before the first command. A runtime error can leave earlier edits in memory. Full Groovy and Java plug-ins require a separate Classic QuPath installation.
+- **TMA** creates and edits manual grids. The app saves the grid in `data/<entry>/tma-grid.json` or in local application data for a standalone image. Use `.qptma` to exchange grid data with Classic. Grid edits are separate from binary `.qpdata` and the annotation undo history.
+- **Analyze** computes object connections. **Classify** previews channel thresholds on the current viewport. Both overlays are temporary. **Extensions** configures Classic QuPath and ImageJ or Fiji. ImageJ transfers use files. Edits in ImageJ do not automatically return to the viewer.
 
 ### Summary of modifications vs. upstream QuPath v0.7.0
 - **Native Rust computational core (`qupath-rust-core`):** Parallel OME-TIFF / BigTIFF decoding (LZW, Deflate/zlib, JPEG), SIMD/Rayon multi-channel compositing, off-heap channel histograms, off-heap R*-tree spatial indexing, and direct overlay rasterization.
@@ -46,7 +52,23 @@ The stable Windows ZIP must contain the same native binary as both
 `QuPath-Rust/QuPath-Rust.exe` and `QuPath-Rust/QuPath-0.7.0.exe`.
 The original Java updater checks the second name before installing and relaunching.
 
-## Building from source
+## Building the standalone desktop app
+
+Build the frontend first so the executable embeds the current interface. The frontend tests use Node 24. The menu smoke test requires Python Playwright and Chromium.
+
+```bash
+cd qupath-frontend
+npm ci
+npm test
+npm run build
+cd ../qupath-desktop
+cargo test --locked
+cargo build --release --locked
+cd ..
+python3 qupath-frontend/tests/menu-smoke.py qupath-desktop/target/release/qupath-desktop
+```
+
+## Building the Java fork from source
 
 Requirements: **JDK 25**, **Rust toolchain (2024 edition / cargo)**, and Gradle (via `./gradlew`).
 

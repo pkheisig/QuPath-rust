@@ -79,7 +79,7 @@ mod imp {
     }
 
     #[cfg(target_os = "macos")]
-    fn block_on<F: std::future::Future>(future: F) -> F::Output {
+    pub(crate) fn block_on<F: std::future::Future>(future: F) -> F::Output {
         use std::task::{Context, Poll, Wake, Waker};
         struct ThreadWaker(std::thread::Thread);
         impl Wake for ThreadWaker {
@@ -241,6 +241,17 @@ mod imp {
         }
     }
 
+    fn confirm_discard() -> bool {
+        use rfd::{MessageButtons, MessageDialog, MessageDialogResult, MessageLevel};
+        let answer = MessageDialog::new()
+            .set_title("QuPath-Rust")
+            .set_description("Discard unsaved changes and close?")
+            .set_level(MessageLevel::Warning)
+            .set_buttons(MessageButtons::OkCancelCustom("Discard".into(), "Cancel".into()))
+            .show();
+        answer == MessageDialogResult::Custom("Discard".into()) || answer == MessageDialogResult::Ok
+    }
+
     fn is_local_url(url: &str) -> bool {
         url.starts_with("http://127.0.0.1:")
             || url.starts_with("http://localhost:")
@@ -292,7 +303,7 @@ mod imp {
             let quit = NSMenuItem::initWithTitle_action_keyEquivalent(
                 NSMenuItem::alloc(mtm),
                 &NSString::from_str("Quit QuPath-Rust"),
-                Some(sel!(terminate:)),
+                Some(sel!(performClose:)),
                 &NSString::from_str("q"),
             );
             app_menu.addItem(&quit);
@@ -353,6 +364,7 @@ mod imp {
         data_dir: &Path,
         handle: WindowHandle,
         shutdown_flag: Arc<AtomicBool>,
+        slides: Arc<crate::slides::SlideManager>,
         on_exit: Box<dyn FnOnce() + Send>,
     ) -> Result<(), String> {
         let event_loop = EventLoopBuilder::<WindowEventCmd>::with_user_event().build();
@@ -475,6 +487,8 @@ mod imp {
                             }
                         }
                     }
+                    Event::WindowEvent { event: WindowEvent::CloseRequested, .. }
+                        if slides.has_dirty_slides() && !confirm_discard() => {}
                     Event::UserEvent(WindowEventCmd::Shutdown)
                     | Event::WindowEvent {
                         event: WindowEvent::CloseRequested,
@@ -532,6 +546,8 @@ mod imp {
                             }
                         }
                     }
+                    Event::WindowEvent { event: WindowEvent::CloseRequested, .. }
+                        if slides.has_dirty_slides() && !confirm_discard() => {}
                     Event::UserEvent(WindowEventCmd::Shutdown)
                     | Event::WindowEvent {
                         event: WindowEvent::CloseRequested,
@@ -579,6 +595,7 @@ mod imp {
         _data_dir: &Path,
         _handle: WindowHandle,
         _shutdown_flag: Arc<AtomicBool>,
+        _slides: Arc<crate::slides::SlideManager>,
         on_exit: Box<dyn FnOnce() + Send>,
     ) -> Result<(), String> {
         on_exit();
@@ -586,4 +603,6 @@ mod imp {
     }
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) use imp::block_on;
 pub use imp::{run_native_window, WindowHandle};

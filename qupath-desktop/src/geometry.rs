@@ -8,12 +8,129 @@
 //! - Fast tissue threshold contour tracer from `OVERVIEW_RAM` (Marching Squares)
 
 use qupath_rust_core::cache::OverviewData;
+use qupath_rust_core::qpdata::{
+    ROI_ELLIPSE, ROI_LINE, ROI_NONE, ROI_POINTS, ROI_POLYGON, ROI_POLYLINE, ROI_RECTANGLE,
+    ROI_WKB_GEOMETRY,
+};
 use qupath_rust_core::tiff::{
     f16_bits_to_f32, PIXEL_FLOAT16, PIXEL_FLOAT32, PIXEL_FLOAT64, PIXEL_INT16, PIXEL_INT32,
     PIXEL_INT8, PIXEL_UINT16, PIXEL_UINT32, PIXEL_UINT8,
 };
 
 pub type Ring = Vec<[f32; 2]>;
+
+/// Default vertex count for displaying `ROI_ELLIPSE` rings on the wire (matches frontend 72-gon).
+pub const ELLIPSE_RING_SEGMENTS: usize = 72;
+
+pub fn roi_kind_to_wire_str(roi_kind: u8) -> &'static str {
+    match roi_kind {
+        ROI_NONE => "none",
+        ROI_RECTANGLE => "rectangle",
+        ROI_ELLIPSE => "ellipse",
+        ROI_LINE => "line",
+        ROI_POINTS => "points",
+        ROI_POLYLINE => "polyline",
+        ROI_POLYGON | ROI_WKB_GEOMETRY => "polygon",
+        _ => "polygon",
+    }
+}
+
+pub fn parse_roi_type_str(s: &str) -> Option<u8> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "polygon" | "brush" | "wand" | "area" | "geometry" => Some(ROI_POLYGON),
+        "rectangle" | "rect" => Some(ROI_RECTANGLE),
+        "ellipse" | "oval" => Some(ROI_ELLIPSE),
+        "line" => Some(ROI_LINE),
+        "polyline" | "linestring" => Some(ROI_POLYLINE),
+        "points" | "point" | "multipoint" => Some(ROI_POINTS),
+        _ => None,
+    }
+}
+
+#[inline]
+pub fn is_area_roi_kind(roi_kind: u8) -> bool {
+    matches!(
+        roi_kind,
+        ROI_POLYGON | ROI_RECTANGLE | ROI_ELLIPSE | ROI_WKB_GEOMETRY
+    )
+}
+
+pub fn rect_ring_from_bounds(min_x: f32, min_y: f32, max_x: f32, max_y: f32) -> Ring {
+    vec![
+        [min_x, min_y],
+        [max_x, min_y],
+        [max_x, max_y],
+        [min_x, max_y],
+    ]
+}
+
+pub fn ellipse_ring_from_bounds(
+    min_x: f32,
+    min_y: f32,
+    max_x: f32,
+    max_y: f32,
+    segments: usize,
+) -> Ring {
+    let n = segments.max(12);
+    let cx = 0.5 * (min_x as f64 + max_x as f64);
+    let cy = 0.5 * (min_y as f64 + max_y as f64);
+    let rx = 0.5 * (max_x as f64 - min_x as f64).abs();
+    let ry = 0.5 * (max_y as f64 - min_y as f64).abs();
+    let mut ring = Vec::with_capacity(n);
+    for k in 0..n {
+        let ang = (k as f64) * (std::f64::consts::TAU / (n as f64));
+        ring.push([(cx + rx * ang.cos()) as f32, (cy + ry * ang.sin()) as f32]);
+    }
+    ring
+}
+
+/// Ramanujan II ellipse perimeter approximation (matches `qupath-rust-core` `qpdata_transcode`).
+pub fn ellipse_perimeter(a: f64, b: f64) -> f64 {
+    let a = a.abs();
+    let b = b.abs();
+    if a == 0.0 && b == 0.0 {
+        return 0.0;
+    }
+    if (a - b).abs() < 0.5e-5 {
+        std::f64::consts::PI * 2.0 * a
+    } else {
+        let sum = a + b;
+        let hh = (a - b) * (a - b) / (sum * sum);
+        std::f64::consts::PI * sum * (1.0 + 3.0 * hh / (10.0 + (4.0 - 3.0 * hh).sqrt()))
+    }
+}
+
+pub fn ring_perimeter_scaled(ring: &[[f32; 2]], sx: f64, sy: f64) -> f64 {
+    if ring.len() < 2 {
+        return 0.0;
+    }
+    let mut p = 0.0f64;
+    let mut j = ring.len() - 1;
+    for i in 0..ring.len() {
+        let dx = (ring[i][0] as f64 - ring[j][0] as f64) * sx;
+        let dy = (ring[i][1] as f64 - ring[j][1] as f64) * sy;
+        p += dx.hypot(dy);
+        j = i;
+    }
+    p
+}
+
+pub fn polyline_length_scaled(pts: &[[f32; 2]], sx: f64, sy: f64) -> f64 {
+    if pts.len() < 2 {
+        return 0.0;
+    }
+    let mut len = 0.0f64;
+    for w in pts.windows(2) {
+        let dx = (w[1][0] as f64 - w[0][0] as f64) * sx;
+        let dy = (w[1][1] as f64 - w[0][1] as f64) * sy;
+        len += dx.hypot(dy);
+    }
+    len
+}
+
+pub fn polyline_length(pts: &[[f32; 2]]) -> f64 {
+    polyline_length_scaled(pts, 1.0, 1.0)
+}
 
 // ============================================================================
 // Basic polygon metrics & point-in-polygon
@@ -139,6 +256,545 @@ pub fn point_in_rings(px: f32, py: f32, rings: &[Ring]) -> bool {
     (count & 1) == 1
 }
 
+/// Infer interior hole flags for a set of polygon rings via containment depth
+/// (even depth = exterior / island, odd depth = interior hole).
+pub fn infer_hole_flags(rings: &[Ring]) -> Vec<bool> {
+    if rings.len() <= 1 {
+        return vec![false; rings.len()];
+    }
+    let stats: Vec<(f64, [f32; 4])> = rings
+        .iter()
+        .map(|r| {
+            let mut b = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
+            for &[x, y] in r {
+                if x < b[0] { b[0] = x; }
+                if y < b[1] { b[1] = y; }
+                if x > b[2] { b[2] = x; }
+                if y > b[3] { b[3] = y; }
+            }
+            (ring_area(r), b)
+        })
+        .collect();
+
+    let mut flags = vec![false; rings.len()];
+    for i in 0..rings.len() {
+        let r = &rings[i];
+        if r.len() < 3 {
+            continue;
+        }
+        let sample = r[0];
+        let mut depth = 0usize;
+        for j in 0..rings.len() {
+            if i == j || rings[j].len() < 3 || stats[j].0 <= stats[i].0 {
+                continue;
+            }
+            let bj = stats[j].1;
+            if sample[0] < bj[0] || sample[0] > bj[2] || sample[1] < bj[1] || sample[1] > bj[3] {
+                continue;
+            }
+            let probe = r
+                .iter()
+                .copied()
+                .find(|v| !rings[j].contains(v))
+                .unwrap_or_else(|| [0.5 * (r[0][0] + r[1][0]), 0.5 * (r[0][1] + r[1][1])]);
+            if point_in_ring(probe[0], probe[1], &rings[j]) {
+                depth += 1;
+            }
+        }
+        flags[i] = (depth & 1) == 1;
+    }
+    flags
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct RoiMetrics {
+    pub area_px: f64,
+    pub perimeter_px: f64,
+    pub bbox: [f32; 4],
+    pub centroid: [f32; 2],
+}
+
+fn rings_bounds_f64(rings: &[Ring]) -> Option<(f64, f64, f64, f64)> {
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for ring in rings {
+        for &[x, y] in ring {
+            let xf = x as f64;
+            let yf = y as f64;
+            if xf < min_x { min_x = xf; }
+            if yf < min_y { min_y = yf; }
+            if xf > max_x { max_x = xf; }
+            if yf > max_y { max_y = yf; }
+        }
+    }
+    min_x.is_finite().then_some((min_x, min_y, max_x, max_y))
+}
+
+fn resolve_bounded_roi_extents(
+    rings: &[Ring],
+    roi_bounds: Option<[f32; 4]>,
+) -> Option<(f64, f64, f64, f64)> {
+    if let Some([x, y, w, h]) = roi_bounds {
+        if x.is_finite() && y.is_finite() && w.is_finite() && h.is_finite() {
+            let x0 = x as f64;
+            let y0 = y as f64;
+            let x1 = x0 + (w as f64).max(0.0);
+            let y1 = y0 + (h as f64).max(0.0);
+            return Some((x0, y0, x1, y1));
+        }
+    }
+    rings_bounds_f64(rings)
+}
+
+/// Compute exact ROI-kind-aware `(area_px, perimeter_px, bbox, centroid)` matching `qupath-rust-core`.
+pub fn compute_roi_metrics(
+    roi_kind: u8,
+    rings: &[Ring],
+    hole_flags: Option<&[bool]>,
+    roi_bounds: Option<[f32; 4]>,
+) -> RoiMetrics {
+    match roi_kind {
+        ROI_NONE => RoiMetrics {
+            area_px: 0.0,
+            perimeter_px: 0.0,
+            bbox: [0.0; 4],
+            centroid: [0.0; 2],
+        },
+        ROI_RECTANGLE => {
+            let Some((min_x, min_y, max_x, max_y)) = resolve_bounded_roi_extents(rings, roi_bounds)
+            else {
+                return RoiMetrics {
+                    area_px: 0.0,
+                    perimeter_px: 0.0,
+                    bbox: [0.0; 4],
+                    centroid: [0.0; 2],
+                };
+            };
+            let w = (max_x - min_x).max(0.0);
+            let h = (max_y - min_y).max(0.0);
+            RoiMetrics {
+                area_px: w * h,
+                perimeter_px: 2.0 * (w + h),
+                bbox: [min_x as f32, min_y as f32, max_x as f32, max_y as f32],
+                centroid: [(0.5 * (min_x + max_x)) as f32, (0.5 * (min_y + max_y)) as f32],
+            }
+        }
+        ROI_ELLIPSE => {
+            let Some((min_x, min_y, max_x, max_y)) = resolve_bounded_roi_extents(rings, roi_bounds)
+            else {
+                return RoiMetrics {
+                    area_px: 0.0,
+                    perimeter_px: 0.0,
+                    bbox: [0.0; 4],
+                    centroid: [0.0; 2],
+                };
+            };
+            let w = (max_x - min_x).max(0.0);
+            let h = (max_y - min_y).max(0.0);
+            let a = 0.5 * w;
+            let b = 0.5 * h;
+            RoiMetrics {
+                area_px: std::f64::consts::PI * a * b,
+                perimeter_px: ellipse_perimeter(a, b),
+                bbox: [min_x as f32, min_y as f32, max_x as f32, max_y as f32],
+                centroid: [(0.5 * (min_x + max_x)) as f32, (0.5 * (min_y + max_y)) as f32],
+            }
+        }
+        ROI_LINE => {
+            if let Some(r) = rings.first().filter(|r| r.len() >= 2) {
+                let p0 = r[0];
+                let p1 = r[1];
+                let dx = p1[0] as f64 - p0[0] as f64;
+                let dy = p1[1] as f64 - p0[1] as f64;
+                let len = dx.hypot(dy);
+                RoiMetrics {
+                    area_px: 0.0,
+                    perimeter_px: len,
+                    bbox: [
+                        p0[0].min(p1[0]),
+                        p0[1].min(p1[1]),
+                        p0[0].max(p1[0]),
+                        p0[1].max(p1[1]),
+                    ],
+                    centroid: [
+                        (0.5 * (p0[0] as f64 + p1[0] as f64)) as f32,
+                        (0.5 * (p0[1] as f64 + p1[1] as f64)) as f32,
+                    ],
+                }
+            } else {
+                RoiMetrics {
+                    area_px: 0.0,
+                    perimeter_px: 0.0,
+                    bbox: [0.0; 4],
+                    centroid: [0.0; 2],
+                }
+            }
+        }
+        ROI_POLYLINE => {
+            let mut min_x = f64::INFINITY;
+            let mut min_y = f64::INFINITY;
+            let mut max_x = f64::NEG_INFINITY;
+            let mut max_y = f64::NEG_INFINITY;
+            let mut length = 0.0f64;
+            let mut sum_cx = 0.0f64;
+            let mut sum_cy = 0.0f64;
+            let mut first_pt: Option<[f32; 2]> = None;
+            for ring in rings {
+                for &[x, y] in ring {
+                    if first_pt.is_none() {
+                        first_pt = Some([x, y]);
+                    }
+                    let xf = x as f64;
+                    let yf = y as f64;
+                    if xf < min_x { min_x = xf; }
+                    if xf > max_x { max_x = xf; }
+                    if yf < min_y { min_y = yf; }
+                    if yf > max_y { max_y = yf; }
+                }
+                for w in ring.windows(2) {
+                    let x0 = w[0][0] as f64;
+                    let y0 = w[0][1] as f64;
+                    let x1 = w[1][0] as f64;
+                    let y1 = w[1][1] as f64;
+                    let seg = (x1 - x0).hypot(y1 - y0);
+                    length += seg;
+                    sum_cx += 0.5 * (x0 + x1) * seg;
+                    sum_cy += 0.5 * (y0 + y1) * seg;
+                }
+            }
+            if !min_x.is_finite() {
+                return RoiMetrics {
+                    area_px: 0.0,
+                    perimeter_px: 0.0,
+                    bbox: [0.0; 4],
+                    centroid: [0.0; 2],
+                };
+            }
+            let centroid = if length > 0.0 {
+                [(sum_cx / length) as f32, (sum_cy / length) as f32]
+            } else {
+                first_pt.unwrap_or([0.0, 0.0])
+            };
+            RoiMetrics {
+                area_px: 0.0,
+                perimeter_px: length,
+                bbox: [min_x as f32, min_y as f32, max_x as f32, max_y as f32],
+                centroid,
+            }
+        }
+        ROI_POINTS => {
+            let mut min_x = f64::INFINITY;
+            let mut min_y = f64::INFINITY;
+            let mut max_x = f64::NEG_INFINITY;
+            let mut max_y = f64::NEG_INFINITY;
+            let mut sum_x = 0.0f64;
+            let mut sum_y = 0.0f64;
+            let mut count = 0usize;
+            for ring in rings {
+                for &[x, y] in ring {
+                    let xf = x as f64;
+                    let yf = y as f64;
+                    if xf < min_x { min_x = xf; }
+                    if xf > max_x { max_x = xf; }
+                    if yf < min_y { min_y = yf; }
+                    if yf > max_y { max_y = yf; }
+                    sum_x += xf;
+                    sum_y += yf;
+                    count += 1;
+                }
+            }
+            if count == 0 || !min_x.is_finite() {
+                return RoiMetrics {
+                    area_px: 0.0,
+                    perimeter_px: 0.0,
+                    bbox: [0.0; 4],
+                    centroid: [0.0; 2],
+                };
+            }
+            let n = count as f64;
+            RoiMetrics {
+                area_px: 0.0,
+                perimeter_px: 0.0,
+                bbox: [min_x as f32, min_y as f32, max_x as f32, max_y as f32],
+                centroid: [(sum_x / n) as f32, (sum_y / n) as f32],
+            }
+        }
+        _ => {
+            let (area_px, bbox, centroid) = rings_area_and_bbox(rings, hole_flags);
+            let perimeter_px: f64 = rings.iter().map(|r| ring_perimeter(r)).sum();
+            RoiMetrics {
+                area_px,
+                perimeter_px,
+                bbox,
+                centroid,
+            }
+        }
+    }
+}
+
+/// Derived geometric measurements for an annotation ROI (excluding fixed `Area px` column).
+pub fn compute_roi_derived_measurements(
+    roi_kind: u8,
+    rings: &[Ring],
+    roi_bounds: Option<[f32; 4]>,
+    area_px: f64,
+    perimeter_px: f64,
+    pixel_width_um: Option<f64>,
+    pixel_height_um: Option<f64>,
+) -> Vec<(&'static str, f64)> {
+    let cal = match (pixel_width_um, pixel_height_um) {
+        (Some(pw), Some(ph)) if pw.is_finite() && ph.is_finite() && pw > 0.0 && ph > 0.0 => {
+            Some((pw, ph))
+        }
+        _ => None,
+    };
+    match roi_kind {
+        ROI_NONE => Vec::new(),
+        ROI_POINTS => {
+            let count: usize = rings.iter().map(|r| r.len()).sum();
+            vec![("Num points", count as f64)]
+        }
+        ROI_LINE => {
+            let mut out = vec![("Length px", perimeter_px)];
+            if let Some((pw, ph)) = cal {
+                let len_um = rings
+                    .first()
+                    .filter(|r| r.len() >= 2)
+                    .map(|r| {
+                        let dx = (r[1][0] as f64 - r[0][0] as f64) * pw;
+                        let dy = (r[1][1] as f64 - r[0][1] as f64) * ph;
+                        dx.hypot(dy)
+                    })
+                    .unwrap_or(perimeter_px * pw);
+                out.push(("Length µm", len_um));
+            }
+            out
+        }
+        ROI_POLYLINE => {
+            let mut out = vec![("Length px", perimeter_px)];
+            if let Some((pw, ph)) = cal {
+                let len_um: f64 = rings
+                    .iter()
+                    .map(|r| polyline_length_scaled(r, pw, ph))
+                    .sum();
+                out.push(("Length µm", len_um));
+            }
+            out
+        }
+        ROI_RECTANGLE => {
+            let mut out = vec![("Perimeter px", perimeter_px)];
+            if let Some((pw, ph)) = cal {
+                out.push(("Area µm^2", area_px * pw * ph));
+                let perim_um = resolve_bounded_roi_extents(rings, roi_bounds)
+                    .map(|(x0, y0, x1, y1)| 2.0 * ((x1 - x0).max(0.0) * pw + (y1 - y0).max(0.0) * ph))
+                    .unwrap_or(perimeter_px * pw);
+                out.push(("Perimeter µm", perim_um));
+            }
+            out
+        }
+        ROI_ELLIPSE => {
+            let mut out = vec![("Perimeter px", perimeter_px)];
+            if let Some((pw, ph)) = cal {
+                out.push(("Area µm^2", area_px * pw * ph));
+                let perim_um = resolve_bounded_roi_extents(rings, roi_bounds)
+                    .map(|(x0, y0, x1, y1)| {
+                        ellipse_perimeter(0.5 * (x1 - x0).max(0.0) * pw, 0.5 * (y1 - y0).max(0.0) * ph)
+                    })
+                    .unwrap_or(perimeter_px * pw);
+                out.push(("Perimeter µm", perim_um));
+            }
+            out
+        }
+        _ => {
+            let mut out = vec![("Perimeter px", perimeter_px)];
+            if let Some((pw, ph)) = cal {
+                out.push(("Area µm^2", area_px * pw * ph));
+                let perim_um: f64 = rings
+                    .iter()
+                    .map(|r| ring_perimeter_scaled(r, pw, ph))
+                    .sum();
+                out.push(("Perimeter µm", perim_um));
+            }
+            out
+        }
+    }
+}
+
+/// Squared Euclidean distance from `(px, py)` to line segment `a--b` in `f64` precision.
+pub fn dist_sq_point_to_segment(px: f32, py: f32, a: [f32; 2], b: [f32; 2]) -> f64 {
+    let ax = a[0] as f64;
+    let ay = a[1] as f64;
+    let bx = b[0] as f64;
+    let by = b[1] as f64;
+    let x = px as f64;
+    let y = py as f64;
+    let dx = bx - ax;
+    let dy = by - ay;
+    let len_sq = dx * dx + dy * dy;
+    if len_sq <= 1e-24 {
+        let ex = x - ax;
+        let ey = y - ay;
+        return ex * ex + ey * ey;
+    }
+    let t = (((x - ax) * dx + (y - ay) * dy) / len_sq).clamp(0.0, 1.0);
+    let cx = ax + t * dx;
+    let cy = ay + t * dy;
+    let ex = x - cx;
+    let ey = y - cy;
+    ex * ex + ey * ey
+}
+
+/// Minimum Euclidean distance from `(px, py)` to an open polyline (never closes `last -> first`).
+pub fn dist_to_polyline(px: f32, py: f32, pts: &[[f32; 2]]) -> f64 {
+    match pts.len() {
+        0 => f64::INFINITY,
+        1 => (px as f64 - pts[0][0] as f64).hypot(py as f64 - pts[0][1] as f64),
+        _ => {
+            let mut min_sq = f64::INFINITY;
+            for w in pts.windows(2) {
+                let d2 = dist_sq_point_to_segment(px, py, w[0], w[1]);
+                if d2 < min_sq {
+                    min_sq = d2;
+                }
+            }
+            min_sq.sqrt()
+        }
+    }
+}
+
+/// Minimum Euclidean distance from `(px, py)` to a discrete point set.
+pub fn dist_to_points(px: f32, py: f32, pts: &[[f32; 2]]) -> f64 {
+    let x = px as f64;
+    let y = py as f64;
+    let mut min_sq = f64::INFINITY;
+    for &[vx, vy] in pts {
+        let dx = x - vx as f64;
+        let dy = y - vy as f64;
+        let d2 = dx * dx + dy * dy;
+        if d2 < min_sq {
+            min_sq = d2;
+        }
+    }
+    min_sq.sqrt()
+}
+
+#[inline]
+pub fn point_in_rect(px: f32, py: f32, bbox: [f32; 4]) -> bool {
+    px >= bbox[0] && px <= bbox[2] && py >= bbox[1] && py <= bbox[3]
+}
+
+/// Exact analytical point-in-ellipse test for an axis-aligned ellipse bounded by `bbox`.
+pub fn point_in_ellipse(px: f32, py: f32, bbox: [f32; 4]) -> bool {
+    let min_x = bbox[0] as f64;
+    let min_y = bbox[1] as f64;
+    let max_x = bbox[2] as f64;
+    let max_y = bbox[3] as f64;
+    let rx = 0.5 * (max_x - min_x);
+    let ry = 0.5 * (max_y - min_y);
+    if rx <= 0.0 || ry <= 0.0 {
+        return false;
+    }
+    let cx = 0.5 * (min_x + max_x);
+    let cy = 0.5 * (min_y + max_y);
+    let nx = (px as f64 - cx) / rx;
+    let ny = (py as f64 - cy) / ry;
+    nx * nx + ny * ny <= 1.0 + 1e-12
+}
+
+/// Exact ROI-kind-aware hit test. Returns `Some(distance)` on hit (`0.0` for interior area hits,
+/// actual Euclidean distance `<= tol` for points/lines/polylines or degenerate shapes) or `None`.
+pub fn hit_test_roi(
+    roi_kind: u8,
+    px: f32,
+    py: f32,
+    bbox: [f32; 4],
+    rings: &[Ring],
+    tol: f64,
+) -> Option<f64> {
+    let tol = tol.max(0.0);
+    let tol_f = tol as f32;
+    match roi_kind {
+        ROI_NONE => None,
+        ROI_POINTS => {
+            if px < bbox[0] - tol_f
+                || px > bbox[2] + tol_f
+                || py < bbox[1] - tol_f
+                || py > bbox[3] + tol_f
+            {
+                return None;
+            }
+            let mut min_d = f64::INFINITY;
+            for r in rings {
+                let d = dist_to_points(px, py, r);
+                if d < min_d {
+                    min_d = d;
+                }
+            }
+            (min_d <= tol).then_some(min_d)
+        }
+        ROI_LINE => {
+            if px < bbox[0] - tol_f
+                || px > bbox[2] + tol_f
+                || py < bbox[1] - tol_f
+                || py > bbox[3] + tol_f
+            {
+                return None;
+            }
+            let r = rings.first()?;
+            if r.len() < 2 {
+                return None;
+            }
+            let d = dist_sq_point_to_segment(px, py, r[0], r[1]).sqrt();
+            (d <= tol).then_some(d)
+        }
+        ROI_POLYLINE => {
+            if px < bbox[0] - tol_f
+                || px > bbox[2] + tol_f
+                || py < bbox[1] - tol_f
+                || py > bbox[3] + tol_f
+            {
+                return None;
+            }
+            let mut min_d = f64::INFINITY;
+            for r in rings {
+                let d = dist_to_polyline(px, py, r);
+                if d < min_d {
+                    min_d = d;
+                }
+            }
+            (min_d <= tol).then_some(min_d)
+        }
+        ROI_RECTANGLE => {
+            if point_in_rect(px, py, bbox) {
+                return Some(0.0);
+            }
+            if bbox[2] <= bbox[0] || bbox[3] <= bbox[1] {
+                let d = dist_sq_point_to_segment(px, py, [bbox[0], bbox[1]], [bbox[2], bbox[3]]).sqrt();
+                return (d <= tol).then_some(d);
+            }
+            None
+        }
+        ROI_ELLIPSE => {
+            if bbox[2] > bbox[0] && bbox[3] > bbox[1] {
+                if !point_in_rect(px, py, bbox) {
+                    return None;
+                }
+                return point_in_ellipse(px, py, bbox).then_some(0.0);
+            }
+            let d = dist_sq_point_to_segment(px, py, [bbox[0], bbox[1]], [bbox[2], bbox[3]]).sqrt();
+            (d <= tol).then_some(d)
+        }
+        _ => {
+            if !point_in_rect(px, py, bbox) {
+                return None;
+            }
+            point_in_rings(px, py, rings).then_some(0.0)
+        }
+    }
+}
+
 /// Convert flat `[x0, y0, x1, y1, ...]` vertices into `Ring`.
 pub fn flat_verts_to_ring(verts: &[f32]) -> Ring {
     verts
@@ -218,6 +874,67 @@ pub fn simplify_ring_rdp(ring: &[[f32; 2]], epsilon: f32) -> Ring {
     out
 }
 
+/// Iterative Ramer-Douglas-Peucker simplification for open polylines (preserves exact endpoints
+/// and allows 2-point straight segments without synthesizing a 3rd vertex).
+pub fn simplify_open_polyline_rdp(pts: &[[f32; 2]], epsilon: f32) -> Ring {
+    let n = pts.len();
+    if n <= 2 || epsilon <= 0.0 || !epsilon.is_finite() {
+        return pts.to_vec();
+    }
+    let eps_sq = epsilon * epsilon;
+    let mut keep = vec![false; n];
+    keep[0] = true;
+    keep[n - 1] = true;
+
+    let mut stack: Vec<(usize, usize)> = Vec::with_capacity(64);
+    stack.push((0, n - 1));
+
+    while let Some((start, end)) = stack.pop() {
+        if end <= start + 1 {
+            continue;
+        }
+        let a = pts[start];
+        let b = pts[end];
+        let dx = b[0] - a[0];
+        let dy = b[1] - a[1];
+        let len_sq = dx * dx + dy * dy;
+        let mut max_d = -1.0f32;
+        let mut max_i = start;
+        if len_sq <= 1e-12 {
+            for (i, &p) in pts.iter().enumerate().take(end).skip(start + 1) {
+                let ex = p[0] - a[0];
+                let ey = p[1] - a[1];
+                let d = ex * ex + ey * ey;
+                if d > max_d {
+                    max_d = d;
+                    max_i = i;
+                }
+            }
+        } else {
+            for (i, &p) in pts.iter().enumerate().take(end).skip(start + 1) {
+                let t = (((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / len_sq).clamp(0.0, 1.0);
+                let ex = p[0] - (a[0] + t * dx);
+                let ey = p[1] - (a[1] + t * dy);
+                let d = ex * ex + ey * ey;
+                if d > max_d {
+                    max_d = d;
+                    max_i = i;
+                }
+            }
+        }
+        if max_d > eps_sq && max_i > start && max_i < end {
+            keep[max_i] = true;
+            stack.push((start, max_i));
+            stack.push((max_i, end));
+        }
+    }
+
+    pts.iter()
+        .enumerate()
+        .filter_map(|(i, &p)| keep[i].then_some(p))
+        .collect()
+}
+
 // ============================================================================
 // OGC WKB Polygon / MultiPolygon parser (all rings + hole flags) & encoder
 // ============================================================================
@@ -278,6 +995,52 @@ pub fn parse_wkb_all_rings(wkb: &[u8]) -> (Vec<Ring>, Vec<bool>) {
         let extra = (if has_z { 1usize } else { 0 }) + (if has_m { 1usize } else { 0 });
         let bytes_per_pt = (2 + extra) * 8;
         match gtype {
+            1 => {
+                // Point
+                if bytes_per_pt > b.len().saturating_sub(*pos) {
+                    return false;
+                }
+                let (Some(x), Some(y)) = (read_f64(b, pos, le), read_f64(b, pos, le)) else {
+                    return false;
+                };
+                for _ in 0..extra {
+                    if read_f64(b, pos, le).is_none() {
+                        return false;
+                    }
+                }
+                rings.push(vec![[x as f32, y as f32]]);
+                holes.push(false);
+                true
+            }
+            2 => {
+                // LineString
+                let Some(n_pts) = read_u32(b, pos, le) else {
+                    return false;
+                };
+                let Some(needed) = (n_pts as usize).checked_mul(bytes_per_pt) else {
+                    return false;
+                };
+                if needed > b.len().saturating_sub(*pos) {
+                    return false;
+                }
+                let mut line = Vec::with_capacity(n_pts as usize);
+                for _ in 0..n_pts {
+                    let (Some(x), Some(y)) = (read_f64(b, pos, le), read_f64(b, pos, le)) else {
+                        return false;
+                    };
+                    for _ in 0..extra {
+                        if read_f64(b, pos, le).is_none() {
+                            return false;
+                        }
+                    }
+                    line.push([x as f32, y as f32]);
+                }
+                if !line.is_empty() {
+                    rings.push(line);
+                    holes.push(false);
+                }
+                true
+            }
             3 => {
                 // Polygon
                 let Some(n_rings) = read_u32(b, pos, le) else {
@@ -319,8 +1082,8 @@ pub fn parse_wkb_all_rings(wkb: &[u8]) -> (Vec<Ring>, Vec<bool>) {
                 }
                 true
             }
-            6 | 7 => {
-                // MultiPolygon / GeometryCollection
+            4 | 5 | 6 | 7 => {
+                // MultiPoint / MultiLineString / MultiPolygon / GeometryCollection
                 let Some(n_geoms) = read_u32(b, pos, le) else {
                     return false;
                 };
@@ -347,22 +1110,38 @@ pub fn parse_wkb_all_rings(wkb: &[u8]) -> (Vec<Ring>, Vec<bool>) {
 
 /// Encode polygon rings (with optional hole flags) into little-endian OGC WKB (Polygon or MultiPolygon).
 pub fn encode_wkb_rings(rings: &[Ring], hole_flags: &[bool]) -> Vec<u8> {
-    // Group exterior rings with any subsequent hole rings
-    let mut polygons: Vec<Vec<&Ring>> = Vec::new();
+    // Collect exterior polygons first, then attach each interior hole to the smallest
+    // exterior polygon that contains it (falling back to the preceding exterior).
+    let mut polygons: Vec<(f64, Vec<&Ring>)> = Vec::new();
+    let mut pending_holes: Vec<(usize, &Ring)> = Vec::new();
     for (i, ring) in rings.iter().enumerate() {
         if ring.len() < 3 {
             continue;
         }
         let is_hole = hole_flags.get(i).copied().unwrap_or(false);
         if is_hole {
-            if let Some(last) = polygons.last_mut() {
-                last.push(ring);
-            } else {
-                polygons.push(vec![ring]);
-            }
+            let fallback_idx = polygons.len().saturating_sub(1);
+            pending_holes.push((fallback_idx, ring));
         } else {
-            polygons.push(vec![ring]);
+            polygons.push((ring_area(ring), vec![ring]));
         }
+    }
+    for (fallback_idx, hole) in pending_holes {
+        if polygons.is_empty() {
+            polygons.push((ring_area(hole), vec![hole]));
+            continue;
+        }
+        let sample = hole[0];
+        let mut best_idx: Option<(usize, f64)> = None;
+        for (pi, (ext_area, ext_rings)) in polygons.iter().enumerate() {
+            if point_in_ring(sample[0], sample[1], ext_rings[0])
+                && best_idx.is_none_or(|(_, ba)| *ext_area < ba)
+            {
+                best_idx = Some((pi, *ext_area));
+            }
+        }
+        let target = best_idx.map(|(pi, _)| pi).unwrap_or(fallback_idx.min(polygons.len() - 1));
+        polygons[target].1.push(hole);
     }
 
     fn write_polygon(out: &mut Vec<u8>, poly: &[&Ring]) {
@@ -387,12 +1166,12 @@ pub fn encode_wkb_rings(rings: &[Ring], hole_flags: &[bool]) -> Vec<u8> {
 
     let mut out = Vec::new();
     if polygons.len() == 1 {
-        write_polygon(&mut out, &polygons[0]);
+        write_polygon(&mut out, &polygons[0].1);
     } else {
         out.push(1u8); // Little-endian
         out.extend_from_slice(&6u32.to_le_bytes()); // MultiPolygon
         out.extend_from_slice(&(polygons.len() as u32).to_le_bytes());
-        for poly in &polygons {
+        for (_, poly) in &polygons {
             write_polygon(&mut out, poly);
         }
     }
@@ -981,5 +1760,118 @@ mod tests {
                 assert_eq!(g, e, "ring {ri} vertex mismatch on {w}x{h}");
             }
         }
+    }
+
+    #[test]
+    fn roi_metrics_and_measurements_exact_for_all_types() {
+        // Points (single + multi)
+        let pts = vec![vec![[10.0, 20.0], [30.0, 40.0], [50.0, 60.0]]];
+        let pm = compute_roi_metrics(ROI_POINTS, &pts, None, None);
+        assert_eq!(pm.area_px, 0.0);
+        assert_eq!(pm.perimeter_px, 0.0);
+        assert_eq!(pm.bbox, [10.0, 20.0, 50.0, 60.0]);
+        assert_eq!(pm.centroid, [30.0, 40.0]);
+        let p_meas = compute_roi_derived_measurements(
+            ROI_POINTS, &pts, None, pm.area_px, pm.perimeter_px, Some(0.5), Some(0.5),
+        );
+        assert_eq!(p_meas, vec![("Num points", 3.0)]);
+
+        // Line (3-4-5 triangle -> length 50 px, 25 um at 0.5 um/px)
+        let line = vec![vec![[10.0, 10.0], [40.0, 50.0]]];
+        let lm = compute_roi_metrics(ROI_LINE, &line, None, None);
+        assert_eq!(lm.area_px, 0.0);
+        assert!((lm.perimeter_px - 50.0).abs() < 1e-6);
+        assert_eq!(lm.centroid, [25.0, 30.0]);
+        let l_meas = compute_roi_derived_measurements(
+            ROI_LINE, &line, None, lm.area_px, lm.perimeter_px, Some(0.5), Some(0.5),
+        );
+        assert_eq!(l_meas[0].0, "Length px");
+        assert!((l_meas[0].1 - 50.0).abs() < 1e-6);
+        assert_eq!(l_meas[1].0, "Length µm");
+        assert!((l_meas[1].1 - 25.0).abs() < 1e-6);
+
+        // Polyline (open L-shape: 30 + 40 = 70 px, NOT closed 120 px)
+        let pline = vec![vec![[0.0, 0.0], [30.0, 0.0], [30.0, 40.0]]];
+        let plm = compute_roi_metrics(ROI_POLYLINE, &pline, None, None);
+        assert_eq!(plm.area_px, 0.0);
+        assert!((plm.perimeter_px - 70.0).abs() < 1e-6);
+        assert!((plm.centroid[0] - (1650.0 / 70.0) as f32).abs() < 1e-4);
+        assert!((plm.centroid[1] - (800.0 / 70.0) as f32).abs() < 1e-4);
+
+        // Rectangle (exact bounds w=40, h=60 -> area 2400, perim 200)
+        let rect_bounds = Some([10.0f32, 20.0, 40.0, 60.0]);
+        let rect = vec![rect_ring_from_bounds(10.0, 20.0, 50.0, 80.0)];
+        let rm = compute_roi_metrics(ROI_RECTANGLE, &rect, None, rect_bounds);
+        assert!((rm.area_px - 2400.0).abs() < 1e-6);
+        assert!((rm.perimeter_px - 200.0).abs() < 1e-6);
+        assert_eq!(rm.centroid, [30.0, 50.0]);
+
+        // Ellipse (exact analytical area = pi * 20 * 30, NOT polygon chord area)
+        let ell_bounds = Some([10.0f32, 20.0, 40.0, 60.0]);
+        let ell = vec![ellipse_ring_from_bounds(10.0, 20.0, 50.0, 80.0, ELLIPSE_RING_SEGMENTS)];
+        let em = compute_roi_metrics(ROI_ELLIPSE, &ell, None, ell_bounds);
+        let expected_ell_area = std::f64::consts::PI * 20.0 * 30.0;
+        assert!((em.area_px - expected_ell_area).abs() < 1e-6);
+        assert!((em.perimeter_px - ellipse_perimeter(20.0, 30.0)).abs() < 1e-6);
+        assert_eq!(em.centroid, [30.0, 50.0]);
+    }
+
+    #[test]
+    fn hit_test_roi_exact_for_all_types() {
+        // Point
+        let pt = vec![vec![[50.0, 50.0]]];
+        assert!(hit_test_roi(ROI_POINTS, 50.0, 50.0, [50.0, 50.0, 50.0, 50.0], &pt, 5.0).is_some());
+        assert!(hit_test_roi(ROI_POINTS, 53.0, 54.0, [50.0, 50.0, 50.0, 50.0], &pt, 5.0).is_some());
+        assert!(hit_test_roi(ROI_POINTS, 56.0, 50.0, [50.0, 50.0, 50.0, 50.0], &pt, 5.0).is_none());
+
+        // Line
+        let line = vec![vec![[0.0, 0.0], [100.0, 0.0]]];
+        assert!(hit_test_roi(ROI_LINE, 50.0, 2.0, [0.0, 0.0, 100.0, 0.0], &line, 5.0).is_some());
+        assert!(hit_test_roi(ROI_LINE, 50.0, 10.0, [0.0, 0.0, 100.0, 0.0], &line, 5.0).is_none());
+
+        // Open U-shaped polyline: hit on segments, miss on closing gap & hollow interior
+        let pline = vec![vec![[0.0, 0.0], [0.0, 100.0], [100.0, 100.0], [100.0, 0.0]]];
+        let pbox = [0.0, 0.0, 100.0, 100.0];
+        assert!(hit_test_roi(ROI_POLYLINE, 50.0, 99.0, pbox, &pline, 5.0).is_some());
+        assert!(hit_test_roi(ROI_POLYLINE, 50.0, 0.0, pbox, &pline, 5.0).is_none());
+        assert!(hit_test_roi(ROI_POLYLINE, 50.0, 50.0, pbox, &pline, 5.0).is_none());
+
+        // Rectangle (exact inclusive boundary)
+        let rect = vec![rect_ring_from_bounds(10.0, 20.0, 50.0, 80.0)];
+        let rbox = [10.0, 20.0, 50.0, 80.0];
+        assert_eq!(hit_test_roi(ROI_RECTANGLE, 50.0, 80.0, rbox, &rect, 0.0), Some(0.0));
+        assert!(hit_test_roi(ROI_RECTANGLE, 50.1, 50.0, rbox, &rect, 0.0).is_none());
+
+        // Ellipse (center hits, bbox corner misses!)
+        let ell = vec![ellipse_ring_from_bounds(0.0, 0.0, 100.0, 100.0, ELLIPSE_RING_SEGMENTS)];
+        let ebox = [0.0, 0.0, 100.0, 100.0];
+        assert_eq!(hit_test_roi(ROI_ELLIPSE, 50.0, 50.0, ebox, &ell, 0.0), Some(0.0));
+        assert!(hit_test_roi(ROI_ELLIPSE, 5.0, 5.0, ebox, &ell, 0.0).is_none());
+    }
+
+    #[test]
+    fn infer_hole_flags_and_multipolygon_wkb_hole_assignment() {
+        let ext_a = rect_ring_from_bounds(0.0, 0.0, 100.0, 100.0);
+        let ext_b = rect_ring_from_bounds(200.0, 0.0, 300.0, 100.0);
+        let hole_in_a = rect_ring_from_bounds(20.0, 20.0, 40.0, 40.0);
+        let rings = vec![ext_a, ext_b, hole_in_a];
+        let flags = infer_hole_flags(&rings);
+        assert_eq!(flags, vec![false, false, true]);
+
+        // Even though hole_in_a comes after ext_b, WKB encoding must attach it to ext_a
+        let wkb = encode_wkb_rings(&rings, &flags);
+        let (parsed_rings, parsed_holes) = parse_wkb_all_rings(&wkb);
+        assert_eq!(parsed_rings.len(), 3);
+        assert_eq!(parsed_holes, vec![false, true, false]);
+        assert!(!point_in_rings(30.0, 30.0, &parsed_rings));
+        assert!(point_in_rings(10.0, 10.0, &parsed_rings));
+        assert!(point_in_rings(250.0, 50.0, &parsed_rings));
+    }
+
+    #[test]
+    fn simplify_open_polyline_rdp_keeps_two_point_endpoints() {
+        let straight = vec![[0.0, 0.0], [25.0, 0.0], [50.0, 0.0], [100.0, 0.0]];
+        let simp = simplify_open_polyline_rdp(&straight, 1.0);
+        assert_eq!(simp, vec![[0.0, 0.0], [100.0, 0.0]]);
     }
 }

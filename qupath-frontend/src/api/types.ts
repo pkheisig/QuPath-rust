@@ -142,6 +142,8 @@ export interface Annotation {
   rings: Point[][];
   bbox: BBox;
   roi_type?: string;
+  z?: number;
+  t?: number;
 }
 
 export interface AnnotationsResponse {
@@ -175,6 +177,7 @@ export interface UpdateApplyResult {
 
 /** Annotation mutations answer with whatever changed: one annotation, a deleted id, or the full list. */
 export interface AnnotationChange {
+  updated_ids?: string[];
   annotation?: Annotation;
   deleted_id?: AnnotationId;
   annotations?: Annotation[];
@@ -215,6 +218,8 @@ export interface ClassifyResult {
 }
 
 export interface CellDetectParams {
+  z?: number;
+  t?: number;
   channel: number;
   requested_pixel_size_um: number;
   background_radius_um: number;
@@ -251,19 +256,24 @@ export interface CellDetectResult {
 
 export interface SaveResult {
   ok: boolean;
+  dirty?: boolean;
   saved_path: string;
   elapsed_ms: number;
 }
 
-export type RoiType = 'polygon' | 'rectangle' | 'ellipse' | 'line' | 'points' | 'brush';
+export type RoiType = 'polygon' | 'rectangle' | 'ellipse' | 'line' | 'polyline' | 'points' | 'brush';
 
 export type AnnotationAction =
+  | { action: 'inverse'; id: string }
   | {
       action: 'add';
       roi_type: RoiType;
       rings: Point[][];
       class_name: string | null;
       name?: string | null;
+      color?: number;
+      locked?: boolean;
+      hole_flags?: boolean[];
       z: number;
       t: number;
       brush_path?: Point[];
@@ -271,6 +281,7 @@ export type AnnotationAction =
     }
   | {
       action: 'subtract_artefact';
+      target_id?: string;
       roi_type: 'brush' | 'polygon';
       rings: Point[][];
       z: number;
@@ -281,6 +292,10 @@ export type AnnotationAction =
   | {
       action: 'update';
       id: AnnotationId;
+      rings?: Point[][];
+      roi_type?: RoiType;
+      hole_flags?: boolean[];
+      color?: number;
       locked?: boolean;
       class_name?: string | null;
       name?: string | null;

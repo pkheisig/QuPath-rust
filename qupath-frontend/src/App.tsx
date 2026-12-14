@@ -1,3 +1,10 @@
+import { Utilities } from './components/Utilities';
+import { AutomationWindows } from './automation';
+import { ProjectWindows } from './projects';
+import { LayerOverlay, LayerWindows } from './layers';
+import { TmaOverlay, TmaWindows } from './tma';
+import { ExtensionWindows } from './extensions';
+import { ObjectWindows } from './objects';
 import { useEffect } from 'react';
 import { AnalysisPane } from './components/AnalysisPane';
 import { MenuBar } from './components/MenuBar';
@@ -104,13 +111,20 @@ export function App() {
       <Toolbar />
       <div className="workspace">
         <AnalysisPane />
-        <SlideViewer />
+        <SlideViewer renderOverlay={(props) => <><LayerOverlay {...props} /><TmaOverlay {...props} /></>} />
       </div>
       {hasSlide && windows.bc && <BrightnessContrastWindow />}
       {hasSlide && windows.classify && <ClassifierWindow />}
       {hasSlide && windows.measurements && <MeasurementsWindow key={windows.measurements} kind={windows.measurements} />}
       {hasSlide && windows.tissue && <TissueWindow />}
       {hasSlide && windows.cells && <CellDetectionWindow />}
+      <ProjectWindows />
+      <ObjectWindows />
+      <AutomationWindows />
+      <ExtensionWindows />
+      <LayerWindows />
+      <TmaWindows />
+      <Utilities />
       <ConfirmDialog />
       <Toasts />
     </div>

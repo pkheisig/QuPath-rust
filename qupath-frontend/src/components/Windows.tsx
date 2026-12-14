@@ -1,3 +1,4 @@
+import { saveCsv } from '../api/saveText';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../api/client';
 import type { CellDetectParams, ChannelHistogram, Histograms, MeasurementTable } from '../api/types';
@@ -268,7 +269,7 @@ export function ClassifierWindow() {
         </div>
         {result && (
           <div className="fx-result">
-            <span>{formatInt(result.classified_count)} objects classified</span>
+            <span>{formatInt(result.classified_count)} {result.classified_count === 1 ? 'object' : 'objects'} classified</span>
           </div>
         )}
         {result && counts.length > 0 && (
@@ -546,9 +547,9 @@ export function MeasurementsWindow({ kind }: { kind: 'cells' | 'annotations' }) 
           <button type="button" className="fx-btn" disabled={end >= total} onClick={() => setOffset(offset + LIMIT)}>
             Next
           </button>
-          <a className={`fx-btn${slideIndex < 0 ? ' is-disabled' : ''}`} href={slideIndex >= 0 ? api.exportCsvUrl(slideIndex, kind) : undefined} download>
+          <button type="button" className="fx-btn" disabled={slideIndex < 0} onClick={() => void saveCsv(slideIndex, kind)}>
             Save
-          </a>
+          </button>
         </div>
       </div>
     </FxWindow>

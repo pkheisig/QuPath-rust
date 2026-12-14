@@ -139,7 +139,23 @@ export function applyAnnotationChange(list: Annotation[], r: AnnotationChange): 
   return out;
 }
 
+export interface Preferences {
+  overview: boolean;
+  location: boolean;
+  scalebar: boolean;
+  brushRadius: number;
+  fillAlpha: number;
+}
+
 export const api = {
+  saveDocument: (name: string, text: string) =>
+    postJson<{ name?: string; cancelled?: boolean }>('/api/documents/save', { name, text }),
+  saveAll: () => postJson<{ saved: number; dirty: boolean }>('/api/project/save-all'),
+  preferences: () => getJson<Preferences | null>('/api/preferences'),
+  savePreferences: (p: Preferences) => postJson<Preferences>('/api/preferences', p),
+  history: (idx: number) => getJson<{ undo: boolean; redo: boolean }>(`${slide(idx)}/annotation-history`),
+  restore: (idx: number, action: 'undo' | 'redo') => postJson(`${slide(idx)}/${action}`),
+  currentProject: () => getJson<Project | null>('/api/project/current').then(normProject),
   status: () => getJson<Status>('/api/status'),
   updateCheck: () => getJson<UpdateCheckResult>('/api/update/check'),
   updateApply: () => postJson<UpdateApplyResult>('/api/update/apply', {}),
@@ -303,6 +319,8 @@ export const api = {
       `${slide(idx)}/measurements?${qs({ kind: p.kind, offset: p.offset, limit: p.limit, class_filter: p.classFilter })}`,
       signal,
     ).then(flattenMeasurements),
+  saveCsv: (idx: number, kind: 'cells' | 'annotations') =>
+    postJson<{ name?: string; cancelled?: boolean }>(`${slide(idx)}/save-csv?${qs({ kind })}`, {}),
   exportCsvUrl: (idx: number, kind: 'cells' | 'annotations') => `${slide(idx)}/export-csv?${qs({ kind })}`,
 
   classify: (idx: number, classifierName: string) =>
@@ -310,7 +328,7 @@ export const api = {
       ...r,
       class_counts: (r.class_counts ?? []).map(withColor),
     })),
-  thresholdTissue: (idx: number, body: { channel: number; threshold: number; min_area_px: number; class_name: string; ds?: number }) =>
+  thresholdTissue: (idx: number, body: { channel: number; threshold: number; min_area_px: number; class_name: string; z: number; t: number; ds?: number }) =>
     postJson<AnnotationChange>(`${slide(idx)}/threshold-tissue`, body).then(normChange),
   detectCells: (idx: number, body: CellDetectParams) =>
     postJson<CellDetectResult>(`${slide(idx)}/detect-cells`, body).then((r) => ({

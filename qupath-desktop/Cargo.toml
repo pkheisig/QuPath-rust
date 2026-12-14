@@ -1,6 +1,6 @@
 [package]
 name = "qupath-desktop"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2024"
 publish = false
 license = "GPL-3.0-or-later"
@@ -25,6 +25,7 @@ rayon = "1.10"
 bytemuck = "1.21"
 miniz_oxide = { version = "0.9", default-features = false, features = ["with-alloc"] }
 rand = { version = "0.9", default-features = false, features = ["std", "os_rng"] }
+i_overlay = { version = "4", default-features = false }
 
 [target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
 tao = { version = "0.38", default-features = false, features = ["rwh_06"] }

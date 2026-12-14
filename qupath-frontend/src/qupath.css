@@ -684,3 +684,29 @@ html:not(.is-mac) .fx-window {
   background: #c42b1c;
   color: #fff;
 }
+
+.qp-pref {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.qp-pref input { width: 140px; }
+.qp-shortcuts { border-collapse: collapse; }
+.qp-shortcuts td { padding: 5px 12px; }
+.qp-shortcuts td:last-child { text-align: right; }
+.qp-shortcuts tr:nth-child(odd), .qp-log { background: var(--fx-inner); }
+.qp-copyable { user-select: text; }
+.qp-log {
+  padding: 8px;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  flex: 1;
+}
+.qp-log .error { color: #a42626; }
+.fx-window { max-width: calc(100vw - 16px); max-height: calc(100vh - 40px); }
+.fx-window-body:has(> .qp-shortcuts) { overflow: auto; }
+.qp-popup { max-height: calc(100vh - 68px); overflow-y: auto; width: max-content; }
+.qp-menubar:has(.qp-popup), .qp-toolbar:has(.qp-popup) { z-index: 10000; }
+/* Keep Chromium's opaque scroller optimization from occluding WebGL pixels
+   outside a floating table on high-DPI displays. */
+.fx-window .fx-table-wrap { background-color: rgb(255 255 255 / 99%); }
