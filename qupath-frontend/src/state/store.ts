@@ -117,6 +117,8 @@ export interface AppState {
   updateChecking: boolean;
   updateApplying: boolean;
   toasts: Toast[];
+  log: Toast[];
+  utility: 'help' | 'preferences' | 'log' | 'about' | null;
   confirm: ConfirmRequest | null;
 }
 
@@ -175,7 +177,7 @@ const initial: AppState = {
   tool: 'move',
   drawClass: null,
   brushRadius: 14,
-  brushMode: 'subtract_artefact',
+  brushMode: 'add',
   leftOpen: true,
   leftTab: 'project',
   leftWidth: readNumber('qpr.leftWidth', 396),
@@ -186,6 +188,8 @@ const initial: AppState = {
   updateChecking: false,
   updateApplying: false,
   toasts: [],
+  log: [],
+  utility: null,
   confirm: null,
 };
 
@@ -214,7 +218,7 @@ export function useStore<T>(selector: (s: AppState) => T): T {
 let toastId = 0;
 export function toast(text: string, tone: Toast['tone'] = 'info'): void {
   const id = ++toastId;
-  setState((s) => ({ toasts: [...s.toasts.slice(-2), { id, text, tone }] }));
+  setState((s) => ({ toasts: [...s.toasts.slice(-2), { id, text, tone }], log: [...s.log.slice(-499), { id, text, tone }] }));
   window.setTimeout(() => setState((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) })), tone === 'error' ? 6000 : 2400);
 }
 
@@ -259,7 +263,6 @@ export function useView<T>(selector: (v: ViewReadout) => T): T {
  */
 export function activeTool(s: Pick<AppState, 'tool' | 'selectionMode'>): Tool {
   if (s.selectionMode && s.tool !== 'move') return 'select';
-  if (s.tool === 'polyline' || s.tool === 'wand') return 'move';
   return s.tool;
 }
 

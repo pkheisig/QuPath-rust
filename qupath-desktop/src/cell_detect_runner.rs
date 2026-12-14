@@ -12,7 +12,7 @@
 //!    filtering + parallel Rayon base-slice preservation (eliminating 800 ms `.qprust` disk writes
 //!    and single-threaded `point_in_rings` loops!).
 
-use crate::geometry::{encode_wkb_rings, ring_perimeter, Ring};
+use crate::geometry::Ring;
 use crate::slides::{generate_uuid, LiveAnnotation, OpenedSlide, SlideManager, StoreClassEntry};
 use bytemuck::Zeroable;
 use qupath_rust_core::cell_detect::{
@@ -66,6 +66,8 @@ fn f16_lut() -> &'static [f32; 65536] {
 /// High-level request parameters for `SlideManager::detect_cells`.
 #[derive(Clone, Debug)]
 pub struct CellDetectRequest {
+    pub z: u32,
+    pub t: u32,
     pub channel: usize,
     pub requested_pixel_size_um: f64,
     pub background_radius_um: f64,
@@ -89,6 +91,8 @@ pub struct CellDetectRequest {
 impl Default for CellDetectRequest {
     fn default() -> Self {
         Self {
+            z: 0,
+            t: 0,
             channel: 0,
             requested_pixel_size_um: 0.5,
             background_radius_um: 8.0,
@@ -285,51 +289,25 @@ impl SlideManager {
 
         let _pin = slide.pin_store();
 
-        // 2. Resolve target scope
+        // A selection is a constraint. Never widen an invalid selection to the full slide.
+        let plane = (req.z as i32, req.t as i32);
         let scope = {
             let live = slide.live.read();
-            if let Some(ref ids) = req.annotation_ids {
-                if !ids.is_empty() {
-                    let wanted: HashSet<&str> = ids.iter().map(String::as_str).collect();
-                    let matched: Vec<LiveAnnotation> = live
-                        .annotations
-                        .iter()
-                        .filter(|a| wanted.contains(a.id.as_str()) && !a.rings.is_empty())
-                        .cloned()
-                        .collect();
-                    if matched.is_empty() {
-                        return Err("Selected annotation(s) not found or have empty geometry".into());
-                    }
-                    TargetScope::Annotations(matched)
-                } else if let Some(r) = req.region {
-                    TargetScope::Rect(r)
-                } else if !live.annotations.is_empty() {
-                    TargetScope::Annotations(
-                        live.annotations
-                            .iter()
-                            .filter(|a| !a.rings.is_empty())
-                            .cloned()
-                            .collect(),
-                    )
-                } else {
-                    TargetScope::WholeSlide
+            let areas = live.annotations.iter().filter(|a| {
+                (a.z, a.t) == plane && !a.rings.is_empty() && crate::geometry::is_area_roi_kind(a.roi_kind)
+            });
+            if let Some(ids) = req.annotation_ids.as_ref().filter(|ids| !ids.is_empty()) {
+                let wanted: HashSet<&str> = ids.iter().map(String::as_str).collect();
+                let matched: Vec<_> = areas.filter(|a| wanted.contains(a.id.as_str())).cloned().collect();
+                if matched.len() != wanted.len() {
+                    return Err("Select area annotations on the active plane".into());
                 }
+                TargetScope::Annotations(matched)
             } else if let Some(r) = req.region {
                 TargetScope::Rect(r)
-            } else if !live.annotations.is_empty() {
-                let anns: Vec<LiveAnnotation> = live
-                    .annotations
-                    .iter()
-                    .filter(|a| !a.rings.is_empty())
-                    .cloned()
-                    .collect();
-                if anns.is_empty() {
-                    TargetScope::WholeSlide
-                } else {
-                    TargetScope::Annotations(anns)
-                }
             } else {
-                TargetScope::WholeSlide
+                let anns: Vec<_> = areas.cloned().collect();
+                if anns.is_empty() { TargetScope::WholeSlide } else { TargetScope::Annotations(anns) }
             }
         };
 
@@ -633,8 +611,8 @@ impl SlideManager {
                         chosen_level,
                         tx_u,
                         ty_u,
-                        0,
-                        0,
+                        req.z,
+                        req.t,
                         &channels_to_read,
                     )?;
                     Ok(((tx_u, ty_u), arcs))
@@ -935,7 +913,7 @@ impl SlideManager {
         };
 
         // Snapshot existing store + live state under canonical lock order (`store -> store_meta -> live`)
-        let (old_store_opt, old_meta, live_classes, live_anns, live_overrides) = {
+        let (old_store_opt, old_meta, live_classes, live_anns, live_overrides, edit_gen) = {
             let s = slide.store.read().clone();
             let m = slide.store_meta.read().clone();
             let l = slide.live.read();
@@ -945,6 +923,7 @@ impl SlideManager {
                 l.classes.clone(),
                 l.annotations.clone(),
                 l.object_class_overrides.clone(),
+                l.edit_gen,
             )
         };
 
@@ -999,7 +978,7 @@ impl SlideManager {
         // Stream preserved base cells DIRECTLY into `objects` in one pass (eliminating the
         // duplicate 28 MB `preserved_objs` allocation, 28 MB copy, and `VirtualFree` TLB shootdown!).
         let keep_any_existing = old_store_opt.is_some()
-            && (!req.replace_existing || !matches!(scope, TargetScope::WholeSlide));
+            && (meta.size_z > 1 || meta.size_t > 1 || !req.replace_existing || !matches!(scope, TargetScope::WholeSlide));
         let mut overlay_base: Option<Arc<QpRustStore>> = if keep_any_existing {
             old_store_opt.as_ref().map(QpRustStore::flat_base_arc)
         } else {
@@ -1068,27 +1047,22 @@ impl SlideManager {
             } else {
                 -1
             };
-            let (roi_kind, roi_off, roi_len) = if ann.rings.is_empty() {
-                (ROI_NONE, 0, 0)
-            } else if ann.rings.len() == 1 && !ann.hole_flags.first().copied().unwrap_or(false) {
-                let off = u32::try_from(base_v_len + delta_verts.len())
-                    .map_err(|_| "vertex buffer overflow".to_string())?;
-                for &[x, y] in &ann.rings[0] {
-                    delta_verts.push(x);
-                    delta_verts.push(y);
-                }
-                (ROI_POLYGON, off, (ann.rings[0].len() * 2) as u32)
-            } else {
-                let encoded = encode_wkb_rings(&ann.rings, &ann.hole_flags);
-                let off = u32::try_from(base_w_len + delta_wkb.len())
-                    .map_err(|_| "WKB buffer overflow".to_string())?;
-                let len = u32::try_from(encoded.len())
-                    .map_err(|_| "WKB geometry exceeds 4 GiB limit".to_string())?;
-                delta_wkb.extend_from_slice(&encoded);
-                (ROI_WKB_GEOMETRY, off, len)
-            };
-            let perimeter = ann.rings.iter().map(|r| ring_perimeter(r)).sum::<f64>() as f32;
-            let mut obj_flags = 2u8;
+            let (roi_kind, roi_off, roi_len) = crate::slides::encode_live_annotation_roi(
+                ann, base_v_len, base_w_len, &mut delta_verts, &mut delta_wkb,
+            )?;
+            let perimeter = ann.perimeter_px as f32;
+            let mut obj_flags = if ann.has_custom_color { 2u8 } else { 0 };
+            // Store annotation measurements in the new delta even if the old
+            // cell store can be released after this detection pass.
+            let mut meas_off = 0;
+            if ann.meas_len > 0 {
+                let values = old_store_opt.as_ref()
+                    .and_then(|store| store.meas_seg().get_range(ann.meas_off as usize, ann.meas_len as usize))
+                    .ok_or("Missing annotation measurements")?;
+                meas_off = u32::try_from(base_m_len + delta_meas.len())
+                    .map_err(|_| "measurement buffer overflow")?;
+                delta_meas.extend_from_slice(values);
+            }
             if ann.locked {
                 obj_flags |= 1;
             }
@@ -1104,9 +1078,9 @@ impl SlideManager {
                 roi_len,
                 nuc_off: 0,
                 nuc_len: 0,
-                meas_schema_idx: -1,
-                meas_off: 0,
-                meas_len: 0,
+                meas_schema_idx: ann.meas_schema_idx,
+                meas_off,
+                meas_len: ann.meas_len,
                 min_x: ann.bbox[0],
                 min_y: ann.bbox[1],
                 max_x: ann.bbox[2],
@@ -1120,7 +1094,7 @@ impl SlideManager {
                 nuc_kind: ROI_NONE,
                 obj_flags,
                 name_idx,
-                metadata_idx: -1,
+                metadata_idx: ann.metadata_idx,
                 _pad: 0,
             });
         }
@@ -1173,23 +1147,18 @@ impl SlideManager {
                 };
 
                 for (i, o) in old_objs.iter().enumerate() {
-                    if let Some(ref km) = ann_keep_mask {
-                        if km[i] == 0 {
-                            continue;
-                        }
-                    } else {
-                        if o.kind == KIND_ROOT || o.kind == KIND_ANNOTATION {
-                            continue;
-                        }
-                        if let Some([x0, y0, x1, y1]) = rect_bounds {
-                            if o.centroid_x >= x0
-                                && o.centroid_x <= x1
-                                && o.centroid_y >= y0
-                                && o.centroid_y <= y1
-                            {
-                                continue;
-                            }
-                        }
+                    if o.kind == KIND_ROOT || o.kind == KIND_ANNOTATION {
+                        continue;
+                    }
+                    if req.replace_existing && (o.z, o.t) == plane {
+                        let replace = if let Some(ref km) = ann_keep_mask {
+                            km[i] == 0
+                        } else if let Some([x0, y0, x1, y1]) = rect_bounds {
+                            o.centroid_x >= x0 && o.centroid_x <= x1 && o.centroid_y >= y0 && o.centroid_y <= y1
+                        } else {
+                            true
+                        };
+                        if replace { continue; }
                     }
                     let mut copy = *o;
                     copy.parent_idx = 0;
@@ -1264,6 +1233,9 @@ impl SlideManager {
         let (eff_base_v, eff_base_w, eff_base_m) = if kept_preserved_count == 0 && overlay_base.is_some() {
             overlay_base = None;
             for o in &mut objects[..pre_preserved_len] {
+                if o.meas_len > 0 {
+                    o.meas_off -= base_m_len as u32;
+                }
                 if o.roi_kind == ROI_WKB_GEOMETRY && o.roi_len > 0 {
                     o.roi_off = o.roi_off.saturating_sub(base_w_len as u32);
                 } else if o.roi_kind != ROI_NONE && o.roi_len > 0 {
@@ -1323,8 +1295,8 @@ impl SlideManager {
                     parent_idx: 0,
                     class_idx: -1,
                     color: 0,
-                    z: 0,
-                    t: 0,
+                    z: plane.0,
+                    t: plane.1,
                     roi_off,
                     roi_len,
                     nuc_off,
@@ -1370,6 +1342,14 @@ impl SlideManager {
             let mut m_lock = slide.store_meta.write();
             let mut p_lock = slide.qprust_path.write();
             let mut live = slide.live.write();
+            if live.edit_gen != edit_gen {
+                return Err("The slide changed during cell detection. Run detection again.".into());
+            }
+            // Offsets from the previous store cannot be used after replacement.
+            for (ann, obj) in live.annotations.iter_mut().zip(new_store.objects().iter().skip(1)) {
+                ann.meas_off = obj.meas_off;
+            }
+            live.history = Default::default();
             *s_lock = Some(Arc::clone(&new_store));
             *m_lock = new_meta;
             *p_lock = None;

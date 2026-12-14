@@ -4,7 +4,8 @@
 //! Complete REST + Binary HTTP API handlers for `qupath-desktop`.
 
 use qupath_rust_core::qpdata::{
-    KIND_ANNOTATION, KIND_CELL, KIND_DETECTION, KIND_TILE,
+    KIND_ANNOTATION, KIND_CELL, KIND_DETECTION, KIND_TILE, ROI_ELLIPSE, ROI_LINE, ROI_POINTS,
+    ROI_POLYGON, ROI_POLYLINE, ROI_RECTANGLE, ROI_WKB_GEOMETRY,
 };
 use qupath_rust_core::tiff::{
     f16_bits_to_f32, f32_to_f16_bits, pack_f32_to_f16_slice, PIXEL_FLOAT16, PIXEL_FLOAT32,
@@ -17,9 +18,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::classifier::{deterministic_class_color, load_classifier_file_cached};
-use crate::geometry::{point_in_rings, simplify_ring_rdp, Ring};
+use crate::geometry::{
+    compute_roi_derived_measurements, ellipse_ring_from_bounds, hit_test_roi, infer_hole_flags,
+    is_area_roi_kind, parse_roi_type_str, rect_ring_from_bounds, simplify_open_polyline_rdp,
+    simplify_ring_rdp, Ring, ELLIPSE_RING_SEGMENTS,
+};
 use crate::project::{
-    find_classic_qupath, launch_classic_qupath, load_project_classes_public,
+    load_project_classes_public,
     load_project_classifiers, load_recent_projects, open_project_or_slide_fast, percent_decode,
     record_recent_project,
 };
@@ -28,6 +33,7 @@ use crate::slides::{
     generate_uuid, subtract_artefact_from_annotations, ChannelDisplay, LiveAnnotation, OpenedSlide,
 };
 use crate::AppState;
+use crate::history::Edit;
 
 pub const WIRE_UINT8: u32 = 0;
 pub const WIRE_UINT16: u32 = 1;
@@ -159,11 +165,44 @@ pub fn handle_api(
     let rest = path.strip_prefix("/api/").unwrap_or("");
     match (method, rest) {
         ("GET", "status") => handle_status(state),
+        _ if crate::extensions::ROUTE_NAMES.contains(&(method, path)) =>
+            crate::extensions::handle(state, path, body),
+        ("GET", "preferences") => crate::preferences::handle(&state.data_dir, None),
+        ("POST", "documents/save") => crate::documents::save(state, body),
+        ("POST", "preferences") => crate::preferences::handle(&state.data_dir, Some(body)),
         ("GET", "update/check") => handle_update_check(),
         ("POST", "update/apply") => handle_update_apply(state),
         ("GET", "project/classifiers") => handle_project_classifiers(state),
+        ("GET", "project/current") => {
+            // Reload the view without replacing unsaved in-memory slides, annotations or undo history.
+            let Some(proj) = state.slides.current_project() else {
+                return ApiResponse::ok_json(&Value::Null);
+            };
+            let mut payload = project_to_json(&proj, None);
+            if !proj.entries.is_empty() {
+                let idx = state.slides.foreground_index().filter(|&i| i < proj.entries.len()).unwrap_or(0);
+                if let Ok(slide) = state.slides.get_or_open_slide(idx) {
+                    payload["initial_slide_info"] = slide_info_json(&slide);
+                }
+            }
+            ApiResponse::ok_json(&payload)
+        }
+        ("POST", "project/pick" | "project/open") if state.slides.has_dirty_slides() =>
+            ApiResponse::err_json("412 Precondition Failed", "Save all changes before switching projects."),
         ("POST", "project/pick") => handle_project_pick(state, body),
         ("POST", "project/open") => handle_project_open(state, body),
+        ("POST", "project/pick-folder" | "project/create" | "project/pick-images" | "project/inspect-images" | "project/add-images") =>
+            crate::project_edit::handle(state, path, body),
+        ("POST", "project/save-all") => {
+            let mut saved = 0;
+            for slide in state.slides.dirty_slides() {
+                if let Err(e) = state.slides.save_slide(&slide) {
+                    return ApiResponse::err_json("500 Internal Server Error", format!("{}: {e}", slide.entry.name));
+                }
+                saved += 1;
+            }
+            ApiResponse::ok_json(&json!({ "saved": saved, "dirty": state.slides.has_dirty_slides() }))
+        }
         ("POST", "project/open-classic") => handle_project_open_classic(state, body),
         _ => {
             if let Some(slide_rest) = rest.strip_prefix("slide/") {
@@ -192,7 +231,7 @@ fn handle_status(state: &AppState) -> ApiResponse {
     ApiResponse::ok_json(&json!({
         "version": env!("CARGO_PKG_VERSION"),
         "commit": env!("QUPATH_DESKTOP_COMMIT"),
-        "classic_qupath_available": find_classic_qupath().is_some(),
+        "classic_qupath_available": crate::extensions::classic_available(state),
         "current_project_path": current_project_path,
         "recent_projects": recent_projects,
     }))
@@ -306,8 +345,13 @@ fn handle_project_pick(state: &AppState, body: &[u8]) -> ApiResponse {
             let path_for_recent = proj.path.clone();
             let has_entries = !proj.entries.is_empty();
             let mut payload = project_to_json(&proj, Some(false));
-            if !state.slides.commit_project_if_latest(open_gen, proj) {
-                return ApiResponse::err_json("409 Conflict", "Project open request superseded");
+            if let Err(reason) = state.slides.commit_project_if_latest_clean(open_gen, proj) {
+                return match reason {
+                    crate::slides::ProjectCommitError::DirtySlides =>
+                        ApiResponse::err_json("412 Precondition Failed", "Save all changes before switching projects."),
+                    crate::slides::ProjectCommitError::Superseded =>
+                        ApiResponse::err_json("409 Conflict", "Project open request superseded"),
+                };
             }
             if has_entries {
                 if let Ok(slide0) = state.slides.get_or_open_slide(0) {
@@ -345,8 +389,13 @@ fn handle_project_open(state: &AppState, body: &[u8]) -> ApiResponse {
             let path_for_recent = proj.path.clone();
             let has_entries = !proj.entries.is_empty();
             let mut payload = project_to_json(&proj, None);
-            if !state.slides.commit_project_if_latest(open_gen, proj) {
-                return ApiResponse::err_json("409 Conflict", "Project open request superseded");
+            if let Err(reason) = state.slides.commit_project_if_latest_clean(open_gen, proj) {
+                return match reason {
+                    crate::slides::ProjectCommitError::DirtySlides =>
+                        ApiResponse::err_json("412 Precondition Failed", "Save all changes before switching projects."),
+                    crate::slides::ProjectCommitError::Superseded =>
+                        ApiResponse::err_json("409 Conflict", "Project open request superseded"),
+                };
             }
             if has_entries {
                 if let Ok(slide0) = state.slides.get_or_open_slide(0) {
@@ -363,7 +412,7 @@ fn handle_project_open(state: &AppState, body: &[u8]) -> ApiResponse {
     }
 }
 
-fn project_to_json(proj: &crate::project::LoadedProject, cancelled: Option<bool>) -> Value {
+pub(crate) fn project_to_json(proj: &crate::project::LoadedProject, cancelled: Option<bool>) -> Value {
     let mut obj = json!({
         "name": proj.name,
         "path": proj.path,
@@ -380,19 +429,10 @@ fn project_to_json(proj: &crate::project::LoadedProject, cancelled: Option<bool>
     obj
 }
 
-fn handle_project_open_classic(state: &AppState, body: &[u8]) -> ApiResponse {
-    let req_path = serde_json::from_slice::<Value>(body)
-        .ok()
-        .and_then(|v| v.get("path").and_then(|p| p.as_str()).map(ToString::to_string))
-        .or_else(|| state.slides.current_project().map(|p| p.path));
-    match launch_classic_qupath(req_path.as_deref()) {
-        Ok(exe) => ApiResponse::ok_json(&json!({
-            "ok": true,
-            "executable": exe.to_string_lossy(),
-            "project_path": req_path,
-        })),
-        Err(e) => ApiResponse::err_json("404 Not Found", e),
-    }
+fn handle_project_open_classic(state: &AppState, _body: &[u8]) -> ApiResponse {
+    // Older clients also use the validated launcher. Only the active project can be handed off.
+    let mode = if state.slides.current_project().is_some() { "project" } else { "launch" };
+    crate::extensions::handle(state, "/api/extensions/open-classic", json!({ "mode": mode }).to_string().as_bytes())
 }
 
 // ============================================================================
@@ -431,6 +471,10 @@ fn handle_slide_route(
     };
 
     match (method, endpoint) {
+        _ if endpoint.starts_with("layers/") =>
+            crate::layers::handle_layers_route(state, &slide, method, endpoint, query, body),
+        _ if endpoint == "tma" || endpoint.starts_with("tma/") =>
+            crate::tma::handle_tma_route(state, &slide, method, endpoint, query, body),
         ("GET", "info") => handle_slide_info(&slide, query),
         ("GET", "histograms") => handle_slide_histograms(state, &slide, query),
         ("GET", "overview-raw") => handle_slide_overview_raw(state, &slide, query),
@@ -443,8 +487,31 @@ fn handle_slide_route(
             resp
         }
         ("POST", "annotations") => handle_slide_annotations_post(&slide, body),
+        ("GET", "annotation-history") => {
+            let (undo, redo) = slide.live.read().history.available();
+            ApiResponse::ok_json(&json!({ "undo": undo, "redo": redo }))
+        }
+        ("POST", "undo" | "redo") => {
+            let _pin = slide.pin_store();
+            if !slide.live.write().restore_annotation_edit(endpoint == "redo") {
+                return ApiResponse::err_json("409 Conflict", format!("No annotation edit to {endpoint}"));
+            }
+            ApiResponse::ok_json(&json!({"ok": true}))
+        }
         ("GET", "hit-test") => handle_slide_hit_test(&slide, query),
         ("GET", "measurements") => handle_slide_measurements(&slide, query),
+        ("POST", "save-csv") => {
+            if state.headless || !state.window.is_running() {
+                return ApiResponse::err_json("409 Conflict", "No desktop window available");
+            }
+            let csv = handle_slide_export_csv(&slide, query);
+            if csv.status != "200 OK" { return csv; }
+            let name = match query_param(query, "kind").as_deref() {
+                Some("annotations") => "annotations.csv",
+                _ => "detections.csv",
+            };
+            crate::documents::save_bytes(name, &csv.body)
+        }
         ("GET", "export-csv") => handle_slide_export_csv(&slide, query),
         ("POST", "classify") => handle_slide_classify(state, &slide, body),
         ("POST", "threshold-tissue") => handle_slide_threshold_tissue(state, &slide, body),
@@ -458,7 +525,7 @@ fn handle_slide_route(
     }
 }
 
-fn slide_info_json(slide: &OpenedSlide) -> Value {
+pub(crate) fn slide_info_json(slide: &OpenedSlide) -> Value {
     let meta = slide.meta();
     let levels: Vec<Value> = meta
         .levels
@@ -1379,6 +1446,9 @@ struct AnnotationWire<'a> {
     class_name: &'a Option<String>,
     color: i32,
     locked: bool,
+    roi_type: &'static str,
+    z: i32,
+    t: i32,
     area_px: f64,
     rings: std::borrow::Cow<'a, [Ring]>,
     bbox: [f32; 4],
@@ -1407,25 +1477,64 @@ fn decimate_ring_for_display(ring: &[[f32; 2]], ds: f32) -> Ring {
     simplify_ring_rdp(&pre, eps)
 }
 
+fn decimate_polyline_for_display(pts: &[[f32; 2]], ds: f32) -> Ring {
+    let eps = 0.75 * ds;
+    if pts.len() <= 64 {
+        return simplify_open_polyline_rdp(pts, eps);
+    }
+    let min_d_sq = (0.35 * ds) * (0.35 * ds);
+    let mut pre: Ring = Vec::with_capacity(pts.len() / 4);
+    let mut last = pts[0];
+    pre.push(last);
+    for &p in &pts[1..pts.len() - 1] {
+        let dx = p[0] - last[0];
+        let dy = p[1] - last[1];
+        if dx * dx + dy * dy >= min_d_sq {
+            pre.push(p);
+            last = p;
+        }
+    }
+    pre.push(pts[pts.len() - 1]);
+    simplify_open_polyline_rdp(&pre, eps)
+}
+
 fn annotation_wire(ann: &LiveAnnotation, ds: f32) -> AnnotationWire<'_> {
     let rings = if ds >= 2.0 {
-        let total_pts: usize = ann.rings.iter().map(|r| r.len()).sum();
-        if ann.rings.len() >= 4 && total_pts >= 4096 {
-            use rayon::prelude::*;
-            qupath_rust_core::init_rayon_once();
-            std::borrow::Cow::Owned(
-                ann.rings
-                    .par_iter()
-                    .map(|r| decimate_ring_for_display(r, ds))
-                    .collect(),
-            )
-        } else {
-            std::borrow::Cow::Owned(
-                ann.rings
-                    .iter()
-                    .map(|r| decimate_ring_for_display(r, ds))
-                    .collect(),
-            )
+        match ann.roi_kind {
+            ROI_POLYGON | ROI_WKB_GEOMETRY => {
+                let total_pts: usize = ann.rings.iter().map(|r| r.len()).sum();
+                if ann.rings.len() >= 4 && total_pts >= 4096 {
+                    use rayon::prelude::*;
+                    qupath_rust_core::init_rayon_once();
+                    std::borrow::Cow::Owned(
+                        ann.rings
+                            .par_iter()
+                            .map(|r| decimate_ring_for_display(r, ds))
+                            .collect(),
+                    )
+                } else {
+                    std::borrow::Cow::Owned(
+                        ann.rings
+                            .iter()
+                            .map(|r| decimate_ring_for_display(r, ds))
+                            .collect(),
+                    )
+                }
+            }
+            ROI_POLYLINE => {
+                if ann.rings.iter().any(|r| r.len() > 4) {
+                    std::borrow::Cow::Owned(
+                        ann.rings
+                            .iter()
+                            .map(|r| decimate_polyline_for_display(r, ds))
+                            .collect(),
+                    )
+                } else {
+                    std::borrow::Cow::Borrowed(ann.rings.as_slice())
+                }
+            }
+            // Never distort discrete points, 2-point lines, 4-corner rectangles, or ellipses
+            _ => std::borrow::Cow::Borrowed(ann.rings.as_slice()),
         }
     } else {
         std::borrow::Cow::Borrowed(ann.rings.as_slice())
@@ -1436,6 +1545,9 @@ fn annotation_wire(ann: &LiveAnnotation, ds: f32) -> AnnotationWire<'_> {
         class_name: &ann.class_name,
         color: ann.color,
         locked: ann.locked,
+        roi_type: ann.roi_type_str(),
+        z: ann.z,
+        t: ann.t,
         area_px: ann.area_px,
         rings,
         bbox: ann.bbox,
@@ -1486,44 +1598,177 @@ fn handle_slide_annotations_get(slide: &OpenedSlide, query: &str) -> ApiResponse
     }
 }
 
-fn parse_rings_from_json(val: &Value) -> Vec<Ring> {
-    if let Some(rings_arr) = val.get("rings").and_then(|v| v.as_array()) {
-        let mut rings = Vec::new();
-        for ring_v in rings_arr {
-            if let Some(pts) = ring_v.as_array() {
-                let mut ring = Vec::with_capacity(pts.len());
-                for pt in pts {
-                    if let Some(pair) = pt.as_array() {
-                        if pair.len() >= 2 {
-                            if let (Some(x), Some(y)) = (pair[0].as_f64(), pair[1].as_f64()) {
-                                ring.push([x as f32, y as f32]);
-                            }
-                        }
-                    }
-                }
-                if ring.len() >= 3 {
+fn parse_point_array(pts: &[Value]) -> Result<Ring, String> {
+    let mut ring = Vec::with_capacity(pts.len());
+    for pt in pts {
+        let Some(pair) = pt.as_array() else {
+            return Err("Each vertex must be a `[x, y]` array".to_string());
+        };
+        if pair.len() < 2 {
+            return Err("Each vertex must have at least 2 numeric coordinates".to_string());
+        }
+        let (Some(x), Some(y)) = (pair[0].as_f64(), pair[1].as_f64()) else {
+            return Err("Vertex coordinates must be finite numbers".to_string());
+        };
+        if !x.is_finite() || !y.is_finite() {
+            return Err("Vertex coordinates must be finite numbers".to_string());
+        }
+        ring.push([x as f32, y as f32]);
+    }
+    Ok(ring)
+}
+
+/// Parse raw vertex rings from JSON (`rings`, `polygon`, or `points`), keeping rings of length `>= 1`.
+/// Returns `Ok(None)` when none of those geometry fields are present in `val`.
+fn parse_raw_rings_from_json(val: &Value) -> Result<Option<Vec<Ring>>, String> {
+    if let Some(rings_v) = val.get("rings") {
+        if !rings_v.is_null() {
+            let Some(rings_arr) = rings_v.as_array() else {
+                return Err("`rings` must be an array of vertex arrays".to_string());
+            };
+            let mut rings = Vec::with_capacity(rings_arr.len());
+            for ring_v in rings_arr {
+                let Some(pts) = ring_v.as_array() else {
+                    return Err("Each entry in `rings` must be an array of `[x, y]` points".to_string());
+                };
+                let ring = parse_point_array(pts)?;
+                if !ring.is_empty() {
                     rings.push(ring);
                 }
             }
+            return Ok(Some(rings));
         }
-        return rings;
     }
-    if let Some(poly_arr) = val.get("polygon").and_then(|v| v.as_array()) {
-        let mut ring = Vec::with_capacity(poly_arr.len());
-        for pt in poly_arr {
-            if let Some(pair) = pt.as_array() {
-                if pair.len() >= 2 {
-                    if let (Some(x), Some(y)) = (pair[0].as_f64(), pair[1].as_f64()) {
-                        ring.push([x as f32, y as f32]);
+    for key in ["polygon", "points"] {
+        if let Some(arr_v) = val.get(key) {
+            if !arr_v.is_null() {
+                let Some(pts) = arr_v.as_array() else {
+                    return Err(format!("`{key}` must be an array of `[x, y]` points"));
+                };
+                let ring = parse_point_array(pts)?;
+                return Ok(Some(if ring.is_empty() { Vec::new() } else { vec![ring] }));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn parse_hole_flags_from_json(val: &Value) -> Option<Vec<bool>> {
+    val.get("hole_flags")
+        .and_then(|v| v.as_array())
+        .and_then(|arr| arr.iter().map(|b| b.as_bool()).collect())
+}
+
+fn parse_polygon_rings_from_json(val: &Value) -> Vec<Ring> {
+    parse_raw_rings_from_json(val)
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|r| r.len() >= 3)
+        .collect()
+}
+
+/// Validate and normalize raw vertices into exact native `(roi_kind, rings, hole_flags, roi_bounds)`.
+fn build_roi_geometry(
+    requested_kind: u8,
+    raw_rings: Vec<Ring>,
+    explicit_holes: Option<Vec<bool>>,
+) -> Result<(u8, Vec<Ring>, Vec<bool>, Option<[f32; 4]>), String> {
+    match requested_kind {
+        ROI_POINTS => {
+            let pts: Ring = raw_rings.into_iter().flatten().collect();
+            if pts.is_empty() {
+                return Err("Points annotation requires at least 1 point".to_string());
+            }
+            Ok((ROI_POINTS, vec![pts], vec![false], None))
+        }
+        ROI_LINE => {
+            let pts: Ring = raw_rings.into_iter().flatten().collect();
+            if pts.len() != 2 {
+                return Err(
+                    "Line annotation requires exactly 2 points (use roi_type 'polyline' for multi-segment paths)"
+                        .to_string(),
+                );
+            }
+            Ok((ROI_LINE, vec![pts], vec![false], None))
+        }
+        ROI_POLYLINE => {
+            let pts: Ring = if raw_rings.len() > 1 && raw_rings.iter().all(|r| r.len() == 1) {
+                raw_rings.into_iter().flatten().collect()
+            } else {
+                raw_rings.into_iter().next().unwrap_or_default()
+            };
+            if pts.len() < 2 {
+                return Err("Polyline annotation requires at least 2 points".to_string());
+            }
+            Ok((ROI_POLYLINE, vec![pts], vec![false], None))
+        }
+        ROI_RECTANGLE | ROI_ELLIPSE => {
+            let mut min_x = f32::INFINITY;
+            let mut min_y = f32::INFINITY;
+            let mut max_x = f32::NEG_INFINITY;
+            let mut max_y = f32::NEG_INFINITY;
+            let mut count = 0usize;
+            for ring in &raw_rings {
+                for &[x, y] in ring {
+                    if x < min_x { min_x = x; }
+                    if y < min_y { min_y = y; }
+                    if x > max_x { max_x = x; }
+                    if y > max_y { max_y = y; }
+                    count += 1;
+                }
+            }
+            if count < 2 || !min_x.is_finite() {
+                return Err(format!(
+                    "{} annotation requires at least 2 vertices defining its bounds",
+                    if requested_kind == ROI_RECTANGLE { "Rectangle" } else { "Ellipse" }
+                ));
+            }
+            let w = (max_x - min_x).max(0.0);
+            let h = (max_y - min_y).max(0.0);
+            let ring = if requested_kind == ROI_RECTANGLE {
+                rect_ring_from_bounds(min_x, min_y, max_x, max_y)
+            } else {
+                ellipse_ring_from_bounds(min_x, min_y, max_x, max_y, ELLIPSE_RING_SEGMENTS)
+            };
+            Ok((requested_kind, vec![ring], vec![false], Some([min_x, min_y, w, h])))
+        }
+        _ => {
+            let mut rings = Vec::new();
+            let mut kept_holes = Vec::new();
+            let has_explicit = explicit_holes
+                .as_ref()
+                .is_some_and(|h| h.len() == raw_rings.len());
+            for (i, r) in raw_rings.into_iter().enumerate() {
+                if r.len() >= 3 {
+                    rings.push(r);
+                    if has_explicit {
+                        kept_holes.push(explicit_holes.as_ref().unwrap()[i]);
                     }
                 }
             }
-        }
-        if ring.len() >= 3 {
-            return vec![ring];
+            if rings.is_empty() {
+                return Err(
+                    "Polygon annotation requires non-empty `rings` or `polygon` with >= 3 points"
+                        .to_string(),
+                );
+            }
+            let hole_flags = if has_explicit {
+                kept_holes
+            } else if rings.len() == 1 {
+                vec![false]
+            } else {
+                infer_hole_flags(&rings)
+            };
+            let roi_kind = if rings.len() == 1 && !hole_flags[0] {
+                ROI_POLYGON
+            } else {
+                ROI_WKB_GEOMETRY
+            };
+            Ok((roi_kind, rings, hole_flags, None))
         }
     }
-    Vec::new()
 }
 
 fn handle_slide_annotations_post(slide: &OpenedSlide, body: &[u8]) -> ApiResponse {
@@ -1542,13 +1787,36 @@ fn handle_slide_annotations_post(slide: &OpenedSlide, body: &[u8]) -> ApiRespons
     let mut live = slide.live.write();
     match action {
         "add" => {
-            let rings = parse_rings_from_json(&val);
-            if rings.is_empty() {
-                return ApiResponse::err_json(
-                    "400 Bad Request",
-                    "Annotation `add` requires non-empty `rings` or `polygon` with >= 3 points",
-                );
-            }
+            let requested_kind = match val.get("roi_type") {
+                None | Some(Value::Null) => ROI_POLYGON,
+                Some(Value::String(s)) => match parse_roi_type_str(s) {
+                    Some(k) => k,
+                    None => {
+                        return ApiResponse::err_json(
+                            "400 Bad Request",
+                            format!("Unsupported `roi_type` '{s}'"),
+                        );
+                    }
+                },
+                Some(_) => {
+                    return ApiResponse::err_json("400 Bad Request", "`roi_type` must be a string");
+                }
+            };
+            let raw_rings = match parse_raw_rings_from_json(&val) {
+                Ok(Some(r)) => r,
+                Ok(None) => {
+                    return ApiResponse::err_json(
+                        "400 Bad Request",
+                        "Annotation `add` requires non-empty `rings`, `polygon`, or `points`",
+                    );
+                }
+                Err(e) => return ApiResponse::err_json("400 Bad Request", e),
+            };
+            let (roi_kind, rings, hole_flags, roi_bounds) =
+                match build_roi_geometry(requested_kind, raw_rings, parse_hole_flags_from_json(&val)) {
+                    Ok(g) => g,
+                    Err(e) => return ApiResponse::err_json("400 Bad Request", e),
+                };
             let name = val.get("name").and_then(|v| v.as_str()).map(ToString::to_string);
             let class_name = val
                 .get("class_name")
@@ -1568,7 +1836,6 @@ fn handle_slide_annotations_post(slide: &OpenedSlide, body: &[u8]) -> ApiRespons
             let locked = val.get("locked").and_then(|v| v.as_bool()).unwrap_or(false);
             let z = val.get("z").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
             let t = val.get("t").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
-            let hole_flags = vec![false; rings.len()];
             let (hi, lo, id) = generate_uuid();
             let mut ann = LiveAnnotation {
                 id,
@@ -1580,17 +1847,14 @@ fn handle_slide_annotations_post(slide: &OpenedSlide, body: &[u8]) -> ApiRespons
                 locked,
                 z,
                 t,
+                roi_kind,
                 rings,
                 hole_flags,
-                area_px: 0.0,
-                bbox: [0.0; 4],
-                centroid: [0.0; 2],
-                measurements: Vec::new(),
+                roi_bounds,
+                ..LiveAnnotation::default()
             };
             ann.recompute_metrics();
-            live.annotations.push(ann);
-            live.dirty = true;
-            live.edit_gen = live.edit_gen.wrapping_add(1);
+            live.append_annotation(ann);
             let (object_counts, class_counts) = slide.cached_counts(store_guard.as_ref(), &live);
             #[derive(serde::Serialize)]
             struct AddResp<'a> {
@@ -1625,6 +1889,43 @@ fn handle_slide_annotations_post(slide: &OpenedSlide, body: &[u8]) -> ApiRespons
             let Some(pos) = live.annotations.iter().position(|a| a.id == id) else {
                 return ApiResponse::err_json("404 Not Found", format!("Annotation '{id}' not found"));
             };
+            let new_roi_type = match val.get("roi_type") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) => match parse_roi_type_str(s) {
+                    Some(k) => Some(k),
+                    None => {
+                        return ApiResponse::err_json(
+                            "400 Bad Request",
+                            format!("Unsupported `roi_type` '{s}'"),
+                        );
+                    }
+                },
+                Some(_) => {
+                    return ApiResponse::err_json("400 Bad Request", "`roi_type` must be a string");
+                }
+            };
+            let raw_rings_opt = match parse_raw_rings_from_json(&val) {
+                Ok(r) => r,
+                Err(e) => return ApiResponse::err_json("400 Bad Request", e),
+            };
+            let explicit_holes = parse_hole_flags_from_json(&val);
+            let updated_geom = if let Some(raw_rings) = raw_rings_opt {
+                let target_kind = new_roi_type.unwrap_or(live.annotations[pos].roi_kind);
+                match build_roi_geometry(target_kind, raw_rings, explicit_holes) {
+                    Ok(g) => Some(g),
+                    Err(e) => return ApiResponse::err_json("400 Bad Request", e),
+                }
+            } else if let Some(target_kind) = new_roi_type {
+                let cur_rings = live.annotations[pos].rings.clone();
+                let cur_holes = explicit_holes.or_else(|| Some(live.annotations[pos].hole_flags.clone()));
+                match build_roi_geometry(target_kind, cur_rings, cur_holes) {
+                    Ok(g) => Some(g),
+                    Err(e) => return ApiResponse::err_json("400 Bad Request", e),
+                }
+            } else {
+                None
+            };
+            let previous = live.annotations[pos].clone();
             {
                 let ann = &mut live.annotations[pos];
                 if let Some(v) = val.get("name") {
@@ -1638,19 +1939,28 @@ fn handle_slide_annotations_post(slide: &OpenedSlide, body: &[u8]) -> ApiRespons
                 }
                 if let Some(c) = val.get("color").and_then(|v| v.as_i64()) {
                     ann.color = c as i32;
+                    ann.has_custom_color = true;
                 }
                 if let Some(l) = val.get("locked").and_then(|v| v.as_bool()) {
                     ann.locked = l;
                 }
-                let new_rings = parse_rings_from_json(&val);
-                if !new_rings.is_empty() {
-                    ann.hole_flags = vec![false; new_rings.len()];
-                    ann.rings = new_rings;
+                if let Some(z) = val.get("z").and_then(|v| v.as_i64()) {
+                    ann.z = z as i32;
+                }
+                if let Some(t) = val.get("t").and_then(|v| v.as_i64()) {
+                    ann.t = t as i32;
+                }
+                if let Some((roi_kind, rings, hole_flags, roi_bounds)) = updated_geom {
+                    ann.roi_kind = roi_kind;
+                    ann.rings = rings;
+                    ann.hole_flags = hole_flags;
+                    ann.roi_bounds = roi_bounds;
+                    ann.raw_wkb = None;
                     ann.recompute_metrics();
                 }
             }
-            live.dirty = true;
-            live.edit_gen = live.edit_gen.wrapping_add(1);
+            live.history.record(Edit::Restore(vec![(pos, previous)]));
+            live.changed_annotations();
             let (object_counts, class_counts) = slide.cached_counts(store_guard.as_ref(), &live);
             #[derive(serde::Serialize)]
             struct UpdResp<'a> {
@@ -1680,13 +1990,12 @@ fn handle_slide_annotations_post(slide: &OpenedSlide, body: &[u8]) -> ApiRespons
             let Some(id) = val.get("id").and_then(|v| v.as_str()) else {
                 return ApiResponse::err_json("400 Bad Request", "Missing `id` for delete");
             };
-            let before = live.annotations.len();
-            live.annotations.retain(|a| a.id != id);
-            if live.annotations.len() == before {
+            let Some(pos) = live.annotations.iter().position(|a| a.id == id) else {
                 return ApiResponse::err_json("404 Not Found", format!("Annotation '{id}' not found"));
-            }
-            live.dirty = true;
-            live.edit_gen = live.edit_gen.wrapping_add(1);
+            };
+            let removed = live.annotations.remove(pos);
+            live.history.record(Edit::Insert(pos, removed));
+            live.changed_annotations();
             let (object_counts, class_counts) = slide.cached_counts(store_guard.as_ref(), &live);
             ApiResponse::ok_json(&json!({
                 "ok": true,
@@ -1700,13 +2009,17 @@ fn handle_slide_annotations_post(slide: &OpenedSlide, body: &[u8]) -> ApiRespons
         "subtract_artefact" => {
             let target_id = val.get("target_id").and_then(|v| v.as_str());
             let mut art_rings = if let Some(ar) = val.get("artefact_rings") {
-                parse_rings_from_json(&json!({ "rings": ar }))
+                parse_polygon_rings_from_json(&json!({ "rings": ar }))
             } else {
-                parse_rings_from_json(&val)
+                parse_polygon_rings_from_json(&val)
             };
             if art_rings.is_empty() {
                 if let Some(art_id) = val.get("artefact_id").and_then(|v| v.as_str()) {
-                    if let Some(src) = live.annotations.iter().find(|a| a.id == art_id) {
+                    if let Some(src) = live
+                        .annotations
+                        .iter()
+                        .find(|a| a.id == art_id && is_area_roi_kind(a.roi_kind))
+                    {
                         art_rings = src.rings.clone();
                     }
                 }
@@ -1717,11 +2030,14 @@ fn handle_slide_annotations_post(slide: &OpenedSlide, body: &[u8]) -> ApiRespons
                     "subtract_artefact requires `artefact_rings`, `rings`, `polygon`, or `artefact_id`",
                 );
             }
-            let updated_ids =
-                subtract_artefact_from_annotations(&mut live.annotations, target_id, &art_rings);
+            let plane = (val["z"].as_i64().unwrap_or(0) as i32, val["t"].as_i64().unwrap_or(0) as i32);
+            let mut previous = Vec::new();
+            let updated_ids = subtract_artefact_from_annotations(
+                &mut live.annotations, target_id, &art_rings, plane, &mut previous,
+            );
             if !updated_ids.is_empty() {
-                live.dirty = true;
-                live.edit_gen = live.edit_gen.wrapping_add(1);
+                live.history.record(Edit::Restore(previous));
+                live.changed_annotations();
             }
             let (object_counts, class_counts) = slide.cached_counts(store_guard.as_ref(), &live);
             #[derive(serde::Serialize)]
@@ -1739,6 +2055,7 @@ fn handle_slide_annotations_post(slide: &OpenedSlide, body: &[u8]) -> ApiRespons
                 annotations: live
                     .annotations
                     .iter()
+                    .filter(|a| (a.z, a.t) == plane)
                     .map(|a| annotation_wire(a, 1.0))
                     .collect(),
                 object_counts,
@@ -1770,6 +2087,16 @@ fn handle_slide_hit_test(slide: &OpenedSlide, query: &str) -> ApiResponse {
     }
     let z = query_i32(query, "z", 0);
     let t = query_i32(query, "t", 0);
+    let tol = query_param(query, "tol")
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .or_else(|| {
+            query_param(query, "ds")
+                .and_then(|s| s.parse::<f64>().ok())
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .map(|ds| (6.0 * ds).max(1.0))
+        })
+        .unwrap_or(6.0);
 
     let store_opt = slide.store.read().clone();
     let meta = slide.store_meta.read();
@@ -1787,10 +2114,18 @@ fn handle_slide_hit_test(slide: &OpenedSlide, query: &str) -> ApiResponse {
                 continue;
             }
             let (rings, _) = extract_object_rings(store, o);
-            let inside = if rings.is_empty() {
+            let inside = if rings.is_empty() && !matches!(o.roi_kind, ROI_RECTANGLE | ROI_ELLIPSE) {
                 true
             } else {
-                point_in_rings(x, y, &rings)
+                hit_test_roi(
+                    o.roi_kind,
+                    x,
+                    y,
+                    [o.min_x, o.min_y, o.max_x, o.max_y],
+                    &rings,
+                    0.0,
+                )
+                .is_some()
             };
             if inside {
                 let area = o.area.max((o.max_x - o.min_x) * (o.max_y - o.min_y));
@@ -1844,37 +2179,72 @@ fn handle_slide_hit_test(slide: &OpenedSlide, query: &str) -> ApiResponse {
         }
     }
 
-    // 2. Fallback: check live annotations (smallest containing annotation wins)
-    let mut best_ann: Option<(usize, &LiveAnnotation)> = None;
+    // 2. Fallback: check live annotations (exact ROI-kind-aware hit test; closest point/line/polyline
+    //    beats enclosing area ROIs, and smallest enclosing area ROI wins among area ROIs)
+    let mut best_ann: Option<(usize, u8, f64, f64, &LiveAnnotation)> = None;
     for (ai, ann) in live.annotations.iter().enumerate() {
         if (z >= 0 && ann.z != z) || (t >= 0 && ann.t != t) {
             continue;
         }
-        if x < ann.bbox[0] || x > ann.bbox[2] || y < ann.bbox[1] || y > ann.bbox[3] {
+        let Some(dist) = hit_test_roi(ann.roi_kind, x, y, ann.bbox, &ann.rings, tol) else {
             continue;
-        }
-        if point_in_rings(x, y, &ann.rings)
-            && best_ann.is_none_or(|(_, ba)| ann.area_px < ba.area_px)
-        {
-            best_ann = Some((ai, ann));
+        };
+        let tier = if !is_area_roi_kind(ann.roi_kind) || ann.area_px <= 0.0 {
+            0u8
+        } else {
+            1u8
+        };
+        let primary = if tier == 0 { dist } else { ann.area_px };
+        let secondary = if tier == 0 { ann.perimeter_px } else { dist };
+        let better = match best_ann {
+            None => true,
+            Some((_, bt, bp, bs, _)) => {
+                tier < bt
+                    || (tier == bt && (primary < bp || (primary == bp && secondary < bs)))
+            }
+        };
+        if better {
+            best_ann = Some((ai, tier, primary, secondary, ann));
         }
     }
-    if let Some((ai, ann)) = best_ann {
-        let measurements: Vec<Value> = ann
-            .measurements
-            .iter()
-            .map(|(m_name, m_val)| {
-                json!({
+    if let Some((ai, _, _, _, ann)) = best_ann {
+        let mut seen: HashSet<&str> = HashSet::new();
+        let mut measurements: Vec<Value> = Vec::with_capacity(ann.measurements.len() + 4);
+        for (m_name, m_val) in &ann.measurements {
+            seen.insert(m_name.as_str());
+            measurements.push(json!({
+                "name": m_name,
+                "value": if m_val.is_finite() { json!(m_val) } else { Value::Null },
+            }));
+        }
+        if is_area_roi_kind(ann.roi_kind) && !seen.contains("Area px") {
+            measurements.push(json!({ "name": "Area px", "value": ann.area_px }));
+        }
+        let s_meta = slide.meta();
+        for (m_name, m_val) in compute_roi_derived_measurements(
+            ann.roi_kind,
+            &ann.rings,
+            ann.roi_bounds,
+            ann.area_px,
+            ann.perimeter_px,
+            s_meta.pixel_width_microns,
+            s_meta.pixel_height_microns,
+        ) {
+            if !seen.contains(m_name) {
+                measurements.push(json!({
                     "name": m_name,
                     "value": if m_val.is_finite() { json!(m_val) } else { Value::Null },
-                })
-            })
-            .collect();
+                }));
+            }
+        }
         return ApiResponse::ok_json(&json!({
             "hit": {
                 "idx": ai,
                 "id": ann.id,
                 "kind": "annotation",
+                "roi_type": ann.roi_type_str(),
+                "z": ann.z,
+                "t": ann.t,
                 "name": ann.name,
                 "class_name": ann.class_name,
                 "color": ann.color,
@@ -1902,8 +2272,20 @@ fn handle_slide_measurements(slide: &OpenedSlide, query: &str) -> ApiResponse {
     let live = slide.live.read();
 
     if kind == "annotations" {
+        let s_meta = slide.meta();
         let mut meas_cols: BTreeSet<String> = BTreeSet::new();
         for ann in &live.annotations {
+            for (k, _) in compute_roi_derived_measurements(
+                ann.roi_kind,
+                &ann.rings,
+                ann.roi_bounds,
+                ann.area_px,
+                ann.perimeter_px,
+                s_meta.pixel_width_microns,
+                s_meta.pixel_height_microns,
+            ) {
+                meas_cols.insert(k.to_string());
+            }
             for (k, _) in &ann.measurements {
                 meas_cols.insert(k.clone());
             }
@@ -1911,6 +2293,7 @@ fn handle_slide_measurements(slide: &OpenedSlide, query: &str) -> ApiResponse {
         let mut columns = vec![
             "Object ID".to_string(),
             "Kind".to_string(),
+            "ROI".to_string(),
             "Name".to_string(),
             "Class".to_string(),
             "Centroid X px".to_string(),
@@ -1936,6 +2319,18 @@ fn handle_slide_measurements(slide: &OpenedSlide, query: &str) -> ApiResponse {
             .take(limit)
             .map(|(i, a)| {
                 let mut vals = serde_json::Map::new();
+                vals.insert("ROI".to_string(), json!(a.roi_type_str()));
+                for (k, v) in compute_roi_derived_measurements(
+                    a.roi_kind,
+                    &a.rings,
+                    a.roi_bounds,
+                    a.area_px,
+                    a.perimeter_px,
+                    s_meta.pixel_width_microns,
+                    s_meta.pixel_height_microns,
+                ) {
+                    vals.insert(k.to_string(), if v.is_finite() { json!(v) } else { Value::Null });
+                }
                 for (k, v) in &a.measurements {
                     vals.insert(k.clone(), if v.is_finite() { json!(v) } else { Value::Null });
                 }
@@ -1943,11 +2338,15 @@ fn handle_slide_measurements(slide: &OpenedSlide, query: &str) -> ApiResponse {
                     "idx": i,
                     "id": a.id,
                     "kind": "annotation",
+                    "roi_type": a.roi_type_str(),
+                    "z": a.z,
+                    "t": a.t,
                     "name": a.name,
                     "class_name": a.class_name,
                     "centroid_x": a.centroid[0],
                     "centroid_y": a.centroid[1],
                     "area_px": a.area_px,
+                    "perimeter_px": a.perimeter_px,
                     "values": vals,
                 })
             })
@@ -2246,27 +2645,50 @@ fn handle_slide_export_csv(slide: &OpenedSlide, query: &str) -> ApiResponse {
 
     let mut out = String::new();
     if kind == "annotations" {
+        let s_meta = slide.meta();
         let mut meas_cols: BTreeSet<String> = BTreeSet::new();
         for ann in &live.annotations {
+            for (k, _) in compute_roi_derived_measurements(
+                ann.roi_kind,
+                &ann.rings,
+                ann.roi_bounds,
+                ann.area_px,
+                ann.perimeter_px,
+                s_meta.pixel_width_microns,
+                s_meta.pixel_height_microns,
+            ) {
+                meas_cols.insert(k.to_string());
+            }
             for (k, _) in &ann.measurements {
                 meas_cols.insert(k.clone());
             }
         }
         let meas_vec: Vec<String> = meas_cols.into_iter().collect();
-        out.push_str("Object ID,Kind,Name,Class,Centroid X px,Centroid Y px,Area px");
+        out.push_str("Object ID,Kind,ROI,Name,Class,Centroid X px,Centroid Y px,Area px");
         for col in &meas_vec {
             out.push(',');
             out.push_str(&csv_escape(col));
         }
         out.push('\n');
         for ann in &live.annotations {
-            let map: HashMap<&str, f32> = ann
-                .measurements
-                .iter()
-                .map(|(k, v)| (k.as_str(), *v))
-                .collect();
+            let mut map: HashMap<&str, f64> = compute_roi_derived_measurements(
+                ann.roi_kind,
+                &ann.rings,
+                ann.roi_bounds,
+                ann.area_px,
+                ann.perimeter_px,
+                s_meta.pixel_width_microns,
+                s_meta.pixel_height_microns,
+            )
+            .into_iter()
+            .collect();
+            for (k, v) in &ann.measurements {
+                map.insert(k.as_str(), *v as f64);
+            }
             out.push_str(&csv_escape(&ann.id));
             out.push_str(",annotation,");
+            out.push_str(ann.roi_type_str());
+            out.push(',');
             out.push_str(&csv_escape(ann.name.as_deref().unwrap_or("")));
             out.push(',');
             out.push_str(&csv_escape(ann.class_name.as_deref().unwrap_or("")));
@@ -2467,6 +2889,16 @@ fn handle_slide_classify(state: &AppState, slide: &OpenedSlide, body: &[u8]) -> 
     }
 }
 
+fn analysis_plane(slide: &OpenedSlide, val: &Value) -> Result<(u32, u32), ApiResponse> {
+    let coordinate = |name: &str, count: u32| match val.get(name) {
+        None => Ok(0),
+        Some(number) => number.as_u64().filter(|&v| v < count as u64).map(|v| v as u32)
+            .ok_or_else(|| ApiResponse::err_json("400 Bad Request", format!("Invalid {name} plane"))),
+    };
+    let meta = slide.meta();
+    Ok((coordinate("z", meta.size_z)?, coordinate("t", meta.size_t)?))
+}
+
 fn handle_slide_threshold_tissue(
     state: &AppState,
     slide: &OpenedSlide,
@@ -2497,9 +2929,13 @@ fn handle_slide_threshold_tissue(
         .filter(|d| d.is_finite() && *d >= 1.0)
         .unwrap_or(1.0);
 
+    let plane = match analysis_plane(slide, &val) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
     match state
         .slides
-        .threshold_tissue(slide, channel, threshold, min_area_px, class_name)
+        .threshold_tissue(slide, channel, threshold, min_area_px, class_name, plane)
     {
         Ok((pushed_id, empty_ann, polygons_count, total_area_px)) => {
             let store_opt = slide.store.read().clone();
@@ -2554,6 +2990,10 @@ fn handle_slide_detect_cells(state: &AppState, slide: &OpenedSlide, body: &[u8])
         }
     };
     let mut req = CellDetectRequest::default();
+    (req.z, req.t) = match analysis_plane(slide, &val) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
     if let Some(c) = val.get("channel").and_then(|v| v.as_u64()) {
         req.channel = c as usize;
     }
@@ -2651,6 +3091,7 @@ fn handle_slide_save(state: &AppState, slide: &OpenedSlide) -> ApiResponse {
     match state.slides.save_slide(slide) {
         Ok((qpdata_path, qprust_path, n_objects)) => ApiResponse::ok_json(&json!({
             "ok": true,
+            "dirty": slide.live.read().dirty,
             "qpdata_path": qpdata_path,
             "qprust_path": qprust_path,
             "n_objects": n_objects,
@@ -2709,5 +3150,270 @@ fn handle_slide_display(state: &AppState, slide: &OpenedSlide, body: &[u8]) -> A
             "channels": channels,
         })),
         Err(e) => ApiResponse::err_json("500 Internal Server Error", e),
+    }
+}
+
+#[cfg(test)]
+mod roi_api_tests {
+    use super::*;
+    use crate::slides::SlideManager;
+
+    fn parse_resp_json(resp: ApiResponse) -> (&'static str, Value) {
+        let v: Value = serde_json::from_slice(&resp.body).unwrap();
+        (resp.status, v)
+    }
+
+    #[test]
+    fn http_exact_roi_lifecycle_hit_test_measurements_save_and_reload() {
+        let tmp = std::env::temp_dir().join(format!(
+            "qupath_api_roi_e2e_{}_{}",
+            std::process::id(),
+            generate_uuid().2
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let qpdata = tmp.join("data.qpdata");
+        let mgr = SlideManager::new(tmp.clone());
+        let slide = OpenedSlide::new_for_test(qpdata.clone());
+
+        assert_eq!(analysis_plane(&slide, &json!({"z":2,"t":3})).ok(), Some((2,3)));
+        assert!(analysis_plane(&slide, &json!({"z":4})).is_err());
+        assert!(analysis_plane(&slide, &json!({"t":-1})).is_err());
+
+        // 1. Validation rejects bad payloads (line != 2 pts, polyline < 2 pts, empty points, unknown roi_type)
+        let (st, _) = parse_resp_json(handle_slide_annotations_post(
+            &slide,
+            br#"{"action":"add","roi_type":"line","rings":[[[1,2],[3,4],[5,6]]]}"#,
+        ));
+        assert_eq!(st, "400 Bad Request");
+        let (st, _) = parse_resp_json(handle_slide_annotations_post(
+            &slide,
+            br#"{"action":"add","roi_type":"polyline","rings":[[[1,2]]]}"#,
+        ));
+        assert_eq!(st, "400 Bad Request");
+        let (st, _) = parse_resp_json(handle_slide_annotations_post(
+            &slide,
+            br#"{"action":"add","roi_type":"points","rings":[[]]}"#,
+        ));
+        assert_eq!(st, "400 Bad Request");
+        let (st, _) = parse_resp_json(handle_slide_annotations_post(
+            &slide,
+            br#"{"action":"add","roi_type":"bogus","rings":[[[0,0],[10,0],[10,10]]]}"#,
+        ));
+        assert_eq!(st, "400 Bad Request");
+
+        // 2. Add exact point (1 vertex!), line (2 vertices!), polyline, rectangle, ellipse, and polygon-with-hole
+        let (st, pt_v) = parse_resp_json(handle_slide_annotations_post(
+            &slide,
+            &serde_json::to_vec(&json!({
+                "action": "add",
+                "roi_type": "points",
+                "name": "Landmark",
+                "rings": [[[50.0, 50.0]]],
+                "z": 1,
+                "t": 2
+            }))
+            .unwrap(),
+        ));
+        assert_eq!(st, "200 OK");
+        assert_eq!(pt_v["annotation"]["roi_type"], "points");
+        assert_eq!(pt_v["annotation"]["z"], 1);
+        assert_eq!(pt_v["annotation"]["t"], 2);
+        assert_eq!(pt_v["annotation"]["area_px"], 0.0);
+        let pt_id = pt_v["annotation"]["id"].as_str().unwrap().to_string();
+
+        let (st, ln_v) = parse_resp_json(handle_slide_annotations_post(
+            &slide,
+            &serde_json::to_vec(&json!({
+                "action": "add",
+                "roi_type": "line",
+                "name": "Ruler",
+                "rings": [[[200.0, 100.0], [230.0, 140.0]]],
+                "z": 0,
+                "t": 0
+            }))
+            .unwrap(),
+        ));
+        assert_eq!(st, "200 OK");
+        assert_eq!(ln_v["annotation"]["roi_type"], "line");
+        assert_eq!(ln_v["annotation"]["area_px"], 0.0);
+        let ln_id = ln_v["annotation"]["id"].as_str().unwrap().to_string();
+
+        let (st, pl_v) = parse_resp_json(handle_slide_annotations_post(
+            &slide,
+            &serde_json::to_vec(&json!({
+                "action": "add",
+                "roi_type": "polyline",
+                "name": "Vessel",
+                "rings": [[[300.0, 100.0], [300.0, 200.0], [400.0, 200.0], [400.0, 100.0]]],
+                "z": 0,
+                "t": 0
+            }))
+            .unwrap(),
+        ));
+        assert_eq!(st, "200 OK");
+        assert_eq!(pl_v["annotation"]["roi_type"], "polyline");
+        let pl_id = pl_v["annotation"]["id"].as_str().unwrap().to_string();
+
+        let (st, rc_v) = parse_resp_json(handle_slide_annotations_post(
+            &slide,
+            &serde_json::to_vec(&json!({
+                "action": "add",
+                "roi_type": "rectangle",
+                "name": "Box",
+                "rings": [[[10.0, 20.0], [50.0, 20.0], [50.0, 80.0], [10.0, 80.0]]],
+                "z": 0,
+                "t": 0
+            }))
+            .unwrap(),
+        ));
+        assert_eq!(st, "200 OK");
+        assert_eq!(rc_v["annotation"]["roi_type"], "rectangle");
+        assert!((rc_v["annotation"]["area_px"].as_f64().unwrap() - 2400.0).abs() < 1e-6);
+        let rc_id = rc_v["annotation"]["id"].as_str().unwrap().to_string();
+
+        let (st, el_v) = parse_resp_json(handle_slide_annotations_post(
+            &slide,
+            &serde_json::to_vec(&json!({
+                "action": "add",
+                "roi_type": "ellipse",
+                "name": "Oval",
+                "rings": [[[500.0, 500.0], [600.0, 600.0]]],
+                "z": 0,
+                "t": 0
+            }))
+            .unwrap(),
+        ));
+        assert_eq!(st, "200 OK");
+        assert_eq!(el_v["annotation"]["roi_type"], "ellipse");
+        assert!((el_v["annotation"]["area_px"].as_f64().unwrap() - std::f64::consts::PI * 2500.0).abs() < 1e-3);
+        let el_id = el_v["annotation"]["id"].as_str().unwrap().to_string();
+
+        let (st, hole_v) = parse_resp_json(handle_slide_annotations_post(
+            &slide,
+            &serde_json::to_vec(&json!({
+                "action": "add",
+                "roi_type": "polygon",
+                "name": "Donut",
+                "rings": [
+                    [[700.0, 700.0], [800.0, 700.0], [800.0, 800.0], [700.0, 800.0]],
+                    [[730.0, 730.0], [770.0, 730.0], [770.0, 770.0], [730.0, 770.0]]
+                ],
+                "z": 0,
+                "t": 0
+            }))
+            .unwrap(),
+        ));
+        assert_eq!(st, "200 OK");
+        assert_eq!(hole_v["annotation"]["roi_type"], "polygon");
+        assert!((hole_v["annotation"]["area_px"].as_f64().unwrap() - 8400.0).abs() < 1e-3);
+        let hole_id = hole_v["annotation"]["id"].as_str().unwrap().to_string();
+
+        // 3. Metadata-only update preserves hole & plane & roi_type
+        let (st, upd_v) = parse_resp_json(handle_slide_annotations_post(
+            &slide,
+            &serde_json::to_vec(&json!({
+                "action": "update",
+                "id": hole_id,
+                "class_name": "Tumor"
+            }))
+            .unwrap(),
+        ));
+        assert_eq!(st, "200 OK");
+        assert_eq!(upd_v["annotation"]["class_name"], "Tumor");
+        assert!((upd_v["annotation"]["area_px"].as_f64().unwrap() - 8400.0).abs() < 1e-3);
+
+        // 4. GET /annotations includes roi_type, z, t and does NOT decimate points/line/ellipse/rect
+        let (_, get_z1) = parse_resp_json(handle_slide_annotations_get(&slide, "z=1&t=2&ds=8.0"));
+        assert_eq!(get_z1["annotations"].as_array().unwrap().len(), 1);
+        assert_eq!(get_z1["annotations"][0]["roi_type"], "points");
+        assert_eq!(get_z1["annotations"][0]["z"], 1);
+        assert_eq!(get_z1["annotations"][0]["t"], 2);
+        assert_eq!(get_z1["annotations"][0]["rings"][0].as_array().unwrap().len(), 1);
+
+        // 5. Hit testing across all ROI types + planes
+        let (_, h_pt) = parse_resp_json(handle_slide_hit_test(&slide, "x=52&y=51&z=1&t=2&tol=5"));
+        assert_eq!(h_pt["hit"]["id"], pt_id);
+        assert_eq!(h_pt["hit"]["roi_type"], "points");
+
+        let (_, h_pt_wrong_plane) = parse_resp_json(handle_slide_hit_test(&slide, "x=50&y=50&z=0&t=0&tol=5"));
+        // At (50, 50) on z=0,t=0 lies the right boundary of Rectangle "Box" ([10..50, 20..80])!
+        assert_eq!(h_pt_wrong_plane["hit"]["id"], rc_id);
+        assert_eq!(h_pt_wrong_plane["hit"]["roi_type"], "rectangle");
+
+        let (_, h_ln) = parse_resp_json(handle_slide_hit_test(&slide, "x=215&y=120&z=0&t=0&tol=4"));
+        assert_eq!(h_ln["hit"]["id"], ln_id);
+        assert_eq!(h_ln["hit"]["roi_type"], "line");
+
+        // Polyline open gap (350, 100) must MISS; bottom segment (350, 200) must HIT
+        let (_, h_pl_gap) = parse_resp_json(handle_slide_hit_test(&slide, "x=350&y=100&z=0&t=0&tol=4"));
+        assert!(h_pl_gap["hit"].is_null());
+        let (_, h_pl_seg) = parse_resp_json(handle_slide_hit_test(&slide, "x=350&y=198&z=0&t=0&tol=4"));
+        assert_eq!(h_pl_seg["hit"]["id"], pl_id);
+        assert_eq!(h_pl_seg["hit"]["roi_type"], "polyline");
+
+        // Ellipse center hits; ellipse bbox corner (505, 505) misses!
+        let (_, h_el_in) = parse_resp_json(handle_slide_hit_test(&slide, "x=550&y=550&z=0&t=0"));
+        assert_eq!(h_el_in["hit"]["id"], el_id);
+        assert_eq!(h_el_in["hit"]["roi_type"], "ellipse");
+        let (_, h_el_corner) = parse_resp_json(handle_slide_hit_test(&slide, "x=505&y=505&z=0&t=0"));
+        assert!(h_el_corner["hit"].is_null());
+
+        // Polygon-with-hole: interior hole misses, outer rim hits
+        let (_, h_hole) = parse_resp_json(handle_slide_hit_test(&slide, "x=750&y=750&z=0&t=0"));
+        assert!(h_hole["hit"].is_null());
+        let (_, h_rim) = parse_resp_json(handle_slide_hit_test(&slide, "x=710&y=710&z=0&t=0"));
+        assert_eq!(h_rim["hit"]["id"], hole_id);
+
+        // 6. Measurements table & CSV export reflect exact per-ROI metrics (0.5 um/px calibration)
+        let (_, meas_v) = parse_resp_json(handle_slide_measurements(&slide, "kind=annotations&offset=0&limit=50"));
+        assert_eq!(meas_v["total"], 6);
+        let rows = meas_v["rows"].as_array().unwrap();
+        let row_of = |id: &str| rows.iter().find(|r| r["id"] == id).unwrap();
+        assert_eq!(row_of(&pt_id)["values"]["ROI"], "points");
+        assert_eq!(row_of(&pt_id)["values"]["Num points"], 1.0);
+        assert_eq!(row_of(&ln_id)["values"]["ROI"], "line");
+        assert!((row_of(&ln_id)["values"]["Length px"].as_f64().unwrap() - 50.0).abs() < 1e-4);
+        assert!((row_of(&ln_id)["values"]["Length µm"].as_f64().unwrap() - 25.0).abs() < 1e-4);
+        assert_eq!(row_of(&pl_id)["values"]["ROI"], "polyline");
+        assert!((row_of(&pl_id)["values"]["Length px"].as_f64().unwrap() - 300.0).abs() < 1e-4);
+        assert_eq!(row_of(&el_id)["values"]["ROI"], "ellipse");
+        assert!((row_of(&el_id)["values"]["Area µm^2"].as_f64().unwrap() - std::f64::consts::PI * 625.0).abs() < 1e-2);
+
+        let csv_resp = handle_slide_export_csv(&slide, "kind=annotations");
+        let csv_text = String::from_utf8(csv_resp.body).unwrap();
+        assert!(csv_text.lines().next().unwrap().contains(",ROI,"));
+        assert!(csv_text.contains(",points,Landmark,"));
+        assert!(csv_text.contains(",line,Ruler,"));
+        assert!(csv_text.contains(",polyline,Vessel,"));
+        assert!(csv_text.contains(",rectangle,Box,"));
+        assert!(csv_text.contains(",ellipse,Oval,"));
+
+        // 7. Save to .qpdata, remove cached .qprust sidecar, drop store, force full .qpdata
+        //    transcode reload, and verify every ROI type + plane + hole + hit test!
+        let (_, qprust_path, _) = mgr.save_slide(&slide).unwrap();
+        assert!(slide.unload_store_if_clean());
+        let _ = std::fs::remove_file(&qprust_path);
+        let (_, reloaded_all) = parse_resp_json(handle_slide_annotations_get(&slide, "z=-1&t=-1&ds=1.0"));
+        let r_anns = reloaded_all["annotations"].as_array().unwrap();
+        assert_eq!(r_anns.len(), 6);
+        let find_r = |id: &str| r_anns.iter().find(|a| a["id"] == id).unwrap();
+        assert_eq!(find_r(&pt_id)["roi_type"], "points");
+        assert_eq!(find_r(&pt_id)["z"], 1);
+        assert_eq!(find_r(&pt_id)["t"], 2);
+        assert_eq!(find_r(&ln_id)["roi_type"], "line");
+        assert_eq!(find_r(&pl_id)["roi_type"], "polyline");
+        assert_eq!(find_r(&rc_id)["roi_type"], "rectangle");
+        assert_eq!(find_r(&el_id)["roi_type"], "ellipse");
+        assert_eq!(find_r(&hole_id)["roi_type"], "polygon");
+        assert!((find_r(&hole_id)["area_px"].as_f64().unwrap() - 8400.0).abs() < 1e-2);
+
+        // Hit-test after full .qpdata reload
+        let (_, rh_ln) = parse_resp_json(handle_slide_hit_test(&slide, "x=215&y=120&z=0&t=0&tol=4"));
+        assert_eq!(rh_ln["hit"]["id"], ln_id);
+        let (_, rh_hole) = parse_resp_json(handle_slide_hit_test(&slide, "x=750&y=750&z=0&t=0"));
+        assert!(rh_hole["hit"].is_null());
+
+        let _ = std::fs::remove_file(&qprust_path);
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

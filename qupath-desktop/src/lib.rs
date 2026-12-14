@@ -7,12 +7,20 @@ pub mod api;
 pub mod bundle;
 pub mod cell_detect_runner;
 pub mod classifier;
+mod documents;
+mod extensions;
 pub mod geometry;
+mod history;
 pub mod png_enc;
 mod portable_tiff;
+mod preferences;
 pub mod project;
+mod project_edit;
+mod sidecar;
 pub mod slides;
 pub mod stream;
+mod layers;
+mod tma;
 pub mod updater;
 pub mod webview;
 
@@ -701,6 +709,7 @@ pub fn run_cli(args: &[String]) -> i32 {
         &data_dir,
         state.window.clone(),
         Arc::new(AtomicBool::new(false)),
+        state.slides.clone(),
         Box::new(move || request_shutdown(&closing)),
     );
     if let Err(e) = res {
@@ -1418,6 +1427,23 @@ mod tests {
         assert_eq!(r_del.status, 200);
         let del_v: Value = serde_json::from_slice(&r_del.body).unwrap();
         assert_eq!(del_v["annotations_count"], 1);
+
+        // Restore the original IDs and exact (undecimated) paths, even after a delete.
+        let history = |action: &str| http_call(port, "POST", &format!("/api/slide/0/{action}"), &auth_hdr, &[]);
+        let annotations = || -> Value {
+            let r = http_call(port, "GET", "/api/slide/0/annotations", &auth_hdr, &[]);
+            serde_json::from_slice(&r.body).unwrap()
+        };
+        assert_eq!(history("undo").status, 200);
+        assert_eq!(annotations()["annotations"][1], add_v["annotation"]);
+        assert_eq!(history("undo").status, 200);
+        assert_eq!(annotations()["annotations"], anns_1_v["annotations"]);
+        assert_eq!(history("undo").status, 409);
+        assert_eq!(history("redo").status, 200);
+        assert_eq!(annotations()["annotations"][1]["id"], new_id);
+        assert_eq!(history("redo").status, 200);
+        assert_eq!(annotations()["annotations"], anns_1_v["annotations"]);
+        assert_eq!(history("redo").status, 409);
 
         // 13. POST /api/slide/0/classify (RTrees classifier on 20 cells: 10 CD3-, 10 CD3+)
         let cls_body = json!({ "classifier_name": "CD3_RTrees" }).to_string();
@@ -2318,6 +2344,7 @@ mod tests {
                         bbox: [10.0, 10.0, 20.0, 20.0],
                         centroid: [15.0, 15.0],
                         measurements: Vec::new(),
+                        ..Default::default()
                     });
                 }
                 live.dirty = true;

@@ -399,7 +399,7 @@ fn resolve_file_uri_body(decoded: &str) -> PathBuf {
 }
 
 /// Extract the primary image URI and optional Bio-Formats series index from a QuPath `serverBuilder` JSON.
-fn extract_uri_and_series(builder: &Value) -> (Option<String>, usize) {
+pub(crate) fn extract_uri_and_series(builder: &Value) -> (Option<String>, usize) {
     let mut series = 0usize;
     // Check Bio-Formats args array: `["--series", "2"]`
     if let Some(args) = builder.get("args").and_then(|v| v.as_array()) {
@@ -818,7 +818,7 @@ fn open_project_or_slide_inner(
     }
 }
 
-fn open_qpproj(qpproj_path: &Path, eager_scan: bool) -> Result<LoadedProject, String> {
+pub(crate) fn open_qpproj(qpproj_path: &Path, eager_scan: bool) -> Result<LoadedProject, String> {
     let raw = fs::read(qpproj_path)
         .map_err(|e| format!("Failed to read {}: {e}", qpproj_path.display()))?;
     let val: Value = serde_json::from_slice(&raw)

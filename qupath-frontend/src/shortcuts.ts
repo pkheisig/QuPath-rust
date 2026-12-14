@@ -1,4 +1,5 @@
 import {
+  pickProject,
   saveSlide,
   setTool,
   stepSlide,
@@ -7,7 +8,10 @@ import {
   toggleSelectionMode,
   toggleWindow,
 } from './state/actions';
+import { handleLayerOverlayToggle } from './layers';
 import { type OverlayToggles, type Tool, getState, setState } from './state/store';
+
+import { restoreEdit, saveAll, utility } from './state/desktop';
 
 // Accelerators as declared in QuPath's ToolManager / OverlayActions / CommonActions.
 const TOOL_KEYS: Record<string, Tool> = {
@@ -47,13 +51,32 @@ export function installShortcuts(): () => void {
   const onKey = (e: KeyboardEvent) => {
     if (e.defaultPrevented) return;
     const mod = e.metaKey || e.ctrlKey;
-    if (mod && e.key.toLowerCase() === 's') {
+    if (getState().confirm || e.isComposing || isTyping(e.target)) return;
+    if (e.key === 'F1') {
       e.preventDefault();
-      void saveSlide();
+      utility('help');
       return;
     }
-    if (mod || e.altKey || isTyping(e.target)) return;
-    if (getState().confirm) return;
+    if (mod && !e.altKey) {
+      const key = e.key.toLowerCase();
+      if (key === 'z' || key === 'y') {
+        e.preventDefault();
+        if (!e.repeat) void restoreEdit(key === 'y' || e.shiftKey ? 'redo' : 'undo');
+        return;
+      }
+      if (key === 'o') {
+        e.preventDefault();
+        if (!e.repeat) void pickProject();
+        return;
+      }
+    }
+    if (mod && e.key.toLowerCase() === 's') {
+      e.preventDefault();
+      if (e.shiftKey) void saveAll();
+      else void saveSlide();
+      return;
+    }
+    if (mod || e.altKey || (e.target as HTMLElement)?.closest?.('[role="dialog"], [role="menu"], [role="menubar"]')) return;
     const key = e.key;
     const lower = key.length === 1 ? key.toLowerCase() : key;
 
@@ -82,7 +105,9 @@ export function installShortcuts(): () => void {
     if (lower in TOOL_KEYS) {
       setTool(TOOL_KEYS[lower]);
     } else if (lower in OVERLAY_KEYS) {
-      toggleOverlay(OVERLAY_KEYS[lower]);
+      const overlay = OVERLAY_KEYS[lower];
+      if (overlay === 'connections' || overlay === 'pixelClassification') handleLayerOverlayToggle(overlay);
+      else toggleOverlay(overlay);
     } else {
       return;
     }

@@ -12,7 +12,7 @@ use qupath_rust_core::compositor::composite_overview_subregion;
 use qupath_rust_core::qpdata::{
     patch_store_source_meta, write_store_file_segmented_rust, CompactObject, QpRustStore,
     SegmentedSlice, KIND_ANNOTATION, KIND_CELL, KIND_DETECTION, KIND_ROOT, KIND_TILE, ROI_ELLIPSE,
-    ROI_NONE, ROI_POLYGON, ROI_RECTANGLE, ROI_WKB_GEOMETRY,
+    ROI_LINE, ROI_NONE, ROI_POINTS, ROI_POLYGON, ROI_POLYLINE, ROI_RECTANGLE, ROI_WKB_GEOMETRY,
 };
 use rayon::prelude::*;
 use qupath_rust_core::qpdata_transcode::transcode_qpdata_to_qprust;
@@ -33,8 +33,10 @@ use std::time::{Instant, UNIX_EPOCH};
 
 use crate::classifier::{deterministic_class_color, run_classifier_on_store, ClassSpec, ParsedClassifier};
 use crate::geometry::{
-    encode_wkb_rings, flat_verts_to_ring, parse_wkb_all_rings, point_in_rings, ring_area,
-    ring_perimeter, rings_area_and_bbox, threshold_overview_contours, Ring,
+    compute_roi_metrics, ellipse_ring_from_bounds, encode_wkb_rings, flat_verts_to_ring,
+    is_area_roi_kind, parse_wkb_all_rings, rect_ring_from_bounds,
+    rings_area_and_bbox, roi_kind_to_wire_str, threshold_overview_contours, Ring,
+    ELLIPSE_RING_SEGMENTS,
 };
 use crate::png_enc::encode_argb_to_png_rgb8;
 use crate::project::{LoadedProject, ProjectEntry};
@@ -184,20 +186,77 @@ pub struct LiveAnnotation {
     pub locked: bool,
     pub z: i32,
     pub t: i32,
+    pub roi_kind: u8,
     pub rings: Vec<Ring>,
     pub hole_flags: Vec<bool>,
     pub area_px: f64,
+    pub perimeter_px: f64,
     pub bbox: [f32; 4],
     pub centroid: [f32; 2],
     pub measurements: Vec<(String, f32)>,
+    /// Exact `[x, y, width, height]` preserved for `ROI_RECTANGLE` / `ROI_ELLIPSE` so unrelated
+    /// saves never introduce `f32` `(x + w) - x` or polygonization drift.
+    pub roi_bounds: Option<[f32; 4]>,
+    /// Exact raw OGC WKB bytes preserved for unmodified `ROI_WKB_GEOMETRY` annotations so
+    /// unrelated edits never suffer `f64 -> f32 -> f64` precision loss or lose holes/geometry.
+    pub raw_wkb: Option<Vec<u8>>,
+    /// Preserved index into `StoreMetaParsed::metadatas` (`-1` if none).
+    pub metadata_idx: i32,
+    /// Whether `CompactObject::obj_flags` bit 1 (explicit custom color) is set.
+    pub has_custom_color: bool,
+    /// Preserved slice pointer into `QpRustStore::meas_seg()` (`-1` if none).
+    pub meas_schema_idx: i32,
+    pub meas_off: u32,
+    pub meas_len: u32,
+}
+
+impl Default for LiveAnnotation {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            uuid_hi: 0,
+            uuid_lo: 0,
+            name: None,
+            class_name: None,
+            color: 0xFFFF_D700u32 as i32,
+            locked: false,
+            z: 0,
+            t: 0,
+            roi_kind: ROI_POLYGON,
+            rings: Vec::new(),
+            hole_flags: Vec::new(),
+            area_px: 0.0,
+            perimeter_px: 0.0,
+            bbox: [0.0; 4],
+            centroid: [0.0; 2],
+            measurements: Vec::new(),
+            roi_bounds: None,
+            raw_wkb: None,
+            metadata_idx: -1,
+            has_custom_color: true,
+            meas_schema_idx: -1,
+            meas_off: 0,
+            meas_len: 0,
+        }
+    }
 }
 
 impl LiveAnnotation {
+    pub fn roi_type_str(&self) -> &'static str {
+        roi_kind_to_wire_str(self.roi_kind)
+    }
+
     pub fn recompute_metrics(&mut self) {
-        let (area, bbox, centroid) = rings_area_and_bbox(&self.rings, Some(&self.hole_flags));
-        self.area_px = area;
-        self.bbox = bbox;
-        self.centroid = centroid;
+        let m = compute_roi_metrics(
+            self.roi_kind,
+            &self.rings,
+            Some(&self.hole_flags),
+            self.roi_bounds,
+        );
+        self.area_px = m.area_px;
+        self.perimeter_px = m.perimeter_px;
+        self.bbox = m.bbox;
+        self.centroid = m.centroid;
     }
 }
 
@@ -234,6 +293,7 @@ pub struct StoreClassEntry {
 }
 
 pub struct LiveSlideState {
+    pub(crate) history: crate::history::History,
     pub classes: Vec<ClassSpec>,
     /// Per-object live `class_idx` matching `store.objects()` length (or empty if no store).
     pub object_class_overrides: Vec<i32>,
@@ -430,6 +490,7 @@ impl OpenedSlide {
                 self.store_loaded.store(true, Ordering::SeqCst);
                 return false;
             }
+            live.history = Default::default();
             live.annotations.clear();
             live.annotations.shrink_to_fit();
             live.classes.clear();
@@ -444,6 +505,74 @@ impl OpenedSlide {
         *self.qprust_path.write() = None;
         drop(old_store);
         true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_for_test(qpdata_path: PathBuf) -> Arc<Self> {
+        Arc::new(Self {
+            index: 0,
+            entry: ProjectEntry {
+                index: 0,
+                id: "test-slide".to_string(),
+                name: "TestSlide".to_string(),
+                image_path: String::new(),
+                series: 0,
+                qpdata_path: Some(qpdata_path.to_string_lossy().into_owned()),
+                has_qpdata: qpdata_path.is_file(),
+                metadata: std::collections::BTreeMap::new(),
+                channel_names: Vec::new(),
+                expected_width: None,
+                expected_height: None,
+            },
+            handle_id: next_tiff_handle_id(),
+            fast_meta: SlideFastMeta {
+                width: 1000,
+                height: 1000,
+                tile_width: 256,
+                tile_height: 256,
+                pixel_width_microns: Some(0.5),
+                pixel_height_microns: Some(0.5),
+                size_c: 1,
+                size_z: 4,
+                size_t: 4,
+                pixel_type: "UINT8".to_string(),
+                is_rgb: false,
+                levels: vec![FastLevelMeta {
+                    level: 0,
+                    downsample: 1.0,
+                    width: 1000,
+                    height: 1000,
+                    tiles_x: 4,
+                    tiles_y: 4,
+                }],
+                overview_level: 0,
+                file_len: 0,
+                mtime_nanos: 0,
+                file_identity_hash: "test-slide-hash".to_string(),
+                default_channels: Vec::new(),
+            },
+            tiff_slot: RwLock::new(None),
+            tiff_load_lock: Mutex::new(()),
+            store: RwLock::new(None),
+            store_meta: RwLock::new(StoreMetaParsed::default()),
+            qprust_path: RwLock::new(None),
+            store_loaded: AtomicBool::new(false),
+            store_load_lock: Mutex::new(()),
+            store_mutate_lock: Mutex::new(()),
+            store_pins: AtomicU64::new(0),
+            live: RwLock::new(LiveSlideState {
+                history: Default::default(),
+                classes: Vec::new(),
+                object_class_overrides: Vec::new(),
+                annotations: Vec::new(),
+                channels: Vec::new(),
+                dirty: false,
+                edit_gen: 0,
+            }),
+            counts_cache: RwLock::new(None),
+            stats_applied: AtomicBool::new(true),
+            last_used: AtomicU64::new(1),
+        })
     }
 }
 
@@ -470,10 +599,23 @@ enum PrefetchJob {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProjectCommitError {
+    Superseded,
+    DirtySlides,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProjectAppendError {
+    ProjectChanged,
+    EntryCountMismatch,
+}
+
 pub struct SlideManager {
     pub(crate) data_dir: PathBuf,
     project: RwLock<Option<LoadedProject>>,
     project_open_gen: AtomicU64,
+    active_project_gen: AtomicU64,
     client_open_seq: Mutex<(Option<String>, u64)>,
     slides: Mutex<HashMap<usize, Arc<OpenedSlide>>>,
     lru_tick: AtomicU64,
@@ -558,6 +700,7 @@ impl SlideManager {
             data_dir,
             project: RwLock::new(None),
             project_open_gen: AtomicU64::new(0),
+            active_project_gen: AtomicU64::new(0),
             client_open_seq: Mutex::new((None, 0)),
             slides: Mutex::new(HashMap::new()),
             lru_tick: AtomicU64::new(1),
@@ -569,13 +712,34 @@ impl SlideManager {
         }
     }
 
+    pub(crate) fn foreground_index(&self) -> Option<usize> {
+        let index = self.last_fg_slide.load(Ordering::Acquire);
+        (index != u64::MAX).then_some(index as usize)
+    }
+
     pub fn current_project(&self) -> Option<LoadedProject> {
         self.project.read().clone()
+    }
+
+    /// Snapshot the currently active project together with its monotonic commit generation.
+    /// Reading both under the project read lock guarantees a consistent `(active_project_gen, LoadedProject)`
+    /// identity pair across concurrent project switches.
+    pub fn current_project_with_gen(&self) -> Option<(u64, LoadedProject)> {
+        let guard = self.project.read();
+        let proj = guard.as_ref()?.clone();
+        let proj_gen = self.active_project_gen.load(Ordering::Acquire);
+        Some((proj_gen, proj))
     }
 
     /// Returns `true` if any currently open slide has unsaved annotation or classification edits.
     pub fn has_dirty_slides(&self) -> bool {
         self.slides.lock().values().any(|s| s.live.read().dirty)
+    }
+
+    pub(crate) fn dirty_slides(&self) -> Vec<Arc<OpenedSlide>> {
+        let mut slides: Vec<_> = self.slides.lock().values().filter(|s| s.live.read().dirty).cloned().collect();
+        slides.sort_by_key(|s| s.index);
+        slides
     }
 
     /// Ensure at most `max_loaded_stores_lru()` non-dirty slides retain heavy `.qprust` stores,
@@ -635,23 +799,95 @@ impl SlideManager {
         Some(self.project_open_gen.fetch_add(1, Ordering::AcqRel) + 1)
     }
 
-    /// Commit `proj` only if `open_gen` is still the latest project-open generation (checked under
-    /// the project write lock so overlapping opens can never overwrite a newer project).
-    pub fn commit_project_if_latest(&self, open_gen: u64, proj: LoadedProject) -> bool {
+    /// Commit `proj` only if `open_gen` is still the latest project-open generation AND no open
+    /// slide currently has unsaved edits (checked atomically under `project` write + `slides` lock
+    /// so concurrent edits or overlapping opens can never silently discard unsaved work or clobber
+    /// a newer project).
+    pub fn commit_project_if_latest_clean(
+        &self,
+        open_gen: u64,
+        proj: LoadedProject,
+    ) -> Result<(), ProjectCommitError> {
         let old: Vec<Arc<OpenedSlide>> = {
             let mut p = self.project.write();
             if self.project_open_gen.load(Ordering::Acquire) != open_gen {
-                return false;
+                return Err(ProjectCommitError::Superseded);
+            }
+            let mut map = self.slides.lock();
+            if map.values().any(|s| s.live.read().dirty) {
+                return Err(ProjectCommitError::DirtySlides);
             }
             *p = Some(proj);
-            let mut map = self.slides.lock();
+            self.active_project_gen.fetch_add(1, Ordering::AcqRel);
             map.drain().map(|(_, v)| v).collect()
         };
         self.last_fg_slide.store(u64::MAX, Ordering::Release);
         self.preloading_set.lock().clear();
         self.preloaded_done.lock().clear();
         drop(old);
-        true
+        Ok(())
+    }
+
+    /// Commit `proj` only if `open_gen` is still the latest project-open generation and no open
+    /// slide has unsaved edits.
+    pub fn commit_project_if_latest(&self, open_gen: u64, proj: LoadedProject) -> bool {
+        self.commit_project_if_latest_clean(open_gen, proj).is_ok()
+    }
+
+    /// Safely append newly added entries to the currently active project in-place without draining
+    /// `self.slides`, retaining all existing live `OpenedSlide` handles, dirty edits, foreground
+    /// index, and accurate metadata (`classes`, `classifiers`, `has_qpdata`).
+    ///
+    /// Rechecks project identity (`expected_project_gen`, `expected_path`, non-standalone) and the
+    /// existing entry prefix atomically under the project write lock, then bumps `project_open_gen`
+    /// so any stale background warmer exits before caching superseded project state.
+    pub fn append_project_entries(
+        &self,
+        expected_project_gen: u64,
+        expected_path: &str,
+        expected_prev_count: usize,
+        reloaded: LoadedProject,
+    ) -> Result<(u64, LoadedProject), ProjectAppendError> {
+        let mut guard = self.project.write();
+        let Some(cur) = guard.as_mut() else {
+            return Err(ProjectAppendError::ProjectChanged);
+        };
+        if self.active_project_gen.load(Ordering::Acquire) != expected_project_gen
+            || cur.is_standalone
+            || cur.path != expected_path
+        {
+            return Err(ProjectAppendError::ProjectChanged);
+        }
+        if cur.entries.len() != expected_prev_count || reloaded.entries.len() < expected_prev_count {
+            return Err(ProjectAppendError::EntryCountMismatch);
+        }
+        for (existing, reloaded_existing) in cur.entries.iter().zip(reloaded.entries.iter()) {
+            if existing.index != reloaded_existing.index || existing.id != reloaded_existing.id {
+                return Err(ProjectAppendError::EntryCountMismatch);
+            }
+        }
+
+        let project_dir = Path::new(&cur.dir);
+        let classes_on_disk = project_dir.join("classifiers").join("classes.json").is_file();
+        let classifiers_dir_on_disk = project_dir
+            .join("classifiers")
+            .join("object_classifiers")
+            .is_dir();
+        if classes_on_disk || cur.classes.is_empty() {
+            cur.classes = reloaded.classes;
+        }
+        if classifiers_dir_on_disk || cur.classifiers.is_empty() {
+            cur.classifiers = reloaded.classifiers;
+        }
+        for (dst, src) in cur.entries.iter_mut().zip(reloaded.entries.iter()) {
+            dst.has_qpdata = src.has_qpdata;
+        }
+        cur.entries
+            .extend(reloaded.entries.into_iter().skip(expected_prev_count));
+        cur.legacy_tiff_hash = reloaded.legacy_tiff_hash;
+
+        let warm_gen = self.project_open_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        Ok((warm_gen, cur.clone()))
     }
 
     /// Update enriched metadata (`classifiers`, `classes`, `has_qpdata`) on the active project
@@ -666,7 +902,9 @@ impl SlideManager {
                 cur.classifiers = enriched.classifiers;
                 cur.classes = enriched.classes;
                 for (dst, src) in cur.entries.iter_mut().zip(enriched.entries.iter()) {
-                    dst.has_qpdata = src.has_qpdata;
+                    if dst.id == src.id {
+                        dst.has_qpdata = src.has_qpdata;
+                    }
                 }
             }
         }
@@ -751,8 +989,18 @@ impl SlideManager {
     }
 
     pub fn set_project(&self, proj: LoadedProject) {
-        let open_gen = self.project_open_gen.fetch_add(1, Ordering::AcqRel) + 1;
-        let _ = self.commit_project_if_latest(open_gen, proj);
+        let _open_gen = self.project_open_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        let old: Vec<Arc<OpenedSlide>> = {
+            let mut p = self.project.write();
+            *p = Some(proj);
+            self.active_project_gen.fetch_add(1, Ordering::AcqRel);
+            let mut map = self.slides.lock();
+            map.drain().map(|(_, v)| v).collect()
+        };
+        self.last_fg_slide.store(u64::MAX, Ordering::Release);
+        self.preloading_set.lock().clear();
+        self.preloaded_done.lock().clear();
+        drop(old);
     }
 
     /// Lazily open slide `idx`, reusing an already-opened handle or loading from NVMe fast-meta
@@ -946,6 +1194,7 @@ impl SlideManager {
                 store_mutate_lock: Mutex::new(()),
                 store_pins: AtomicU64::new(0),
                 live: RwLock::new(LiveSlideState {
+                history: Default::default(),
                     classes: Vec::new(),
                     object_class_overrides: Vec::new(),
                     annotations: Vec::new(),
@@ -997,6 +1246,7 @@ impl SlideManager {
             store_mutate_lock: Mutex::new(()),
             store_pins: AtomicU64::new(0),
             live: RwLock::new(LiveSlideState {
+                history: Default::default(),
                 classes: Vec::new(),
                 object_class_overrides: Vec::new(),
                 annotations: Vec::new(),
@@ -1589,9 +1839,10 @@ impl SlideManager {
         threshold: f64,
         min_area_px: f64,
         class_name: Option<String>,
+        (z, t): (u32, u32),
     ) -> Result<(Option<String>, Option<LiveAnnotation>, usize, f64), String> {
         let _pin = slide.pin_store();
-        let ov = self.load_overview(slide, 0, 0)?;
+        let ov = self.load_overview(slide, z, t)?;
         let downsample = slide
             .fast_meta
             .levels
@@ -1608,6 +1859,11 @@ impl SlideManager {
             deterministic_class_color(&cls)
         };
         let (hi, lo, id) = generate_uuid();
+        let roi_kind = if rings.len() == 1 && !hole_flags.first().copied().unwrap_or(false) {
+            ROI_POLYGON
+        } else {
+            ROI_WKB_GEOMETRY
+        };
         let mut ann = LiveAnnotation {
             id: id.clone(),
             uuid_hi: hi,
@@ -1616,23 +1872,19 @@ impl SlideManager {
             class_name: Some(cls),
             color,
             locked: false,
-            z: 0,
-            t: 0,
+            z: z as i32,
+            t: t as i32,
+            roi_kind,
             rings,
             hole_flags,
-            area_px: 0.0,
-            bbox: [0.0; 4],
-            centroid: [0.0; 2],
-            measurements: Vec::new(),
+            ..LiveAnnotation::default()
         };
         ann.recompute_metrics();
         let total_area = ann.area_px;
 
         if !ann.rings.is_empty() {
             let mut live = slide.live.write();
-            live.annotations.push(ann);
-            live.dirty = true;
-            live.edit_gen = live.edit_gen.wrapping_add(1);
+            live.append_annotation(ann);
             Ok((Some(id), None, poly_count, total_area))
         } else {
             Ok((None, Some(ann), poly_count, total_area))
@@ -2014,25 +2266,72 @@ pub fn extract_object_rings(store: &QpRustStore, o: &CompactObject) -> (Vec<Ring
             (Vec::new(), Vec::new())
         }
         ROI_RECTANGLE => {
-            let ring = vec![
-                [o.min_x, o.min_y],
-                [o.max_x, o.min_y],
-                [o.max_x, o.max_y],
-                [o.min_x, o.max_y],
-            ];
-            (vec![ring], vec![false])
+            let (x0, y0, x1, y1) = if o.roi_len >= 4 {
+                if let Some(s) = verts.get_range(o.roi_off as usize, 4) {
+                    (s[0], s[1], s[0] + s[2], s[1] + s[3])
+                } else {
+                    (o.min_x, o.min_y, o.max_x, o.max_y)
+                }
+            } else {
+                (o.min_x, o.min_y, o.max_x, o.max_y)
+            };
+            (vec![rect_ring_from_bounds(x0, y0, x1, y1)], vec![false])
         }
         ROI_ELLIPSE => {
-            let cx = 0.5 * (o.min_x + o.max_x);
-            let cy = 0.5 * (o.min_y + o.max_y);
-            let rx = 0.5 * (o.max_x - o.min_x);
-            let ry = 0.5 * (o.max_y - o.min_y);
-            let mut ring = Vec::with_capacity(24);
-            for k in 0..24 {
-                let ang = (k as f32) * (std::f32::consts::TAU / 24.0);
-                ring.push([cx + rx * ang.cos(), cy + ry * ang.sin()]);
+            let (x0, y0, x1, y1) = if o.roi_len >= 4 {
+                if let Some(s) = verts.get_range(o.roi_off as usize, 4) {
+                    (s[0], s[1], s[0] + s[2], s[1] + s[3])
+                } else {
+                    (o.min_x, o.min_y, o.max_x, o.max_y)
+                }
+            } else {
+                (o.min_x, o.min_y, o.max_x, o.max_y)
+            };
+            (
+                vec![ellipse_ring_from_bounds(x0, y0, x1, y1, ELLIPSE_RING_SEGMENTS)],
+                vec![false],
+            )
+        }
+        ROI_LINE => {
+            let off = o.roi_off as usize;
+            let len = o.roi_len as usize;
+            if len >= 4 {
+                if let Some(s) = verts.get_range(off, 4) {
+                    return (vec![vec![[s[0], s[1]], [s[2], s[3]]]], vec![false]);
+                }
             }
-            (vec![ring], vec![false])
+            if o.min_x.is_finite()
+                && o.max_x.is_finite()
+                && o.min_y.is_finite()
+                && o.max_y.is_finite()
+            {
+                (
+                    vec![vec![[o.min_x, o.min_y], [o.max_x, o.max_y]]],
+                    vec![false],
+                )
+            } else {
+                (Vec::new(), Vec::new())
+            }
+        }
+        ROI_POINTS => {
+            let off = o.roi_off as usize;
+            let len = o.roi_len as usize;
+            if len >= 2 {
+                if let Some(slice) = verts.get_range(off, len) {
+                    return (vec![flat_verts_to_ring(slice)], vec![false]);
+                }
+            }
+            (Vec::new(), Vec::new())
+        }
+        ROI_POLYLINE => {
+            let off = o.roi_off as usize;
+            let len = o.roi_len as usize;
+            if len >= 4 {
+                if let Some(slice) = verts.get_range(off, len) {
+                    return (vec![flat_verts_to_ring(slice)], vec![false]);
+                }
+            }
+            (Vec::new(), Vec::new())
         }
         ROI_WKB_GEOMETRY => {
             let off = o.roi_off as usize;
@@ -2065,13 +2364,23 @@ pub fn extract_nucleus_ring(store: &QpRustStore, o: &CompactObject) -> Option<Ri
                 None
             }
         }
-        ROI_RECTANGLE | ROI_ELLIPSE => {
+        ROI_RECTANGLE => {
             let off = o.nuc_off as usize;
             let len = o.nuc_len as usize;
             if len >= 4 {
                 verts.get_range(off, 4).map(|s| {
-                    let (x0, y0, x1, y1) = (s[0], s[1], s[2], s[3]);
-                    vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1]]
+                    rect_ring_from_bounds(s[0], s[1], s[0] + s[2], s[1] + s[3])
+                })
+            } else {
+                None
+            }
+        }
+        ROI_ELLIPSE => {
+            let off = o.nuc_off as usize;
+            let len = o.nuc_len as usize;
+            if len >= 4 {
+                verts.get_range(off, 4).map(|s| {
+                    ellipse_ring_from_bounds(s[0], s[1], s[0] + s[2], s[1] + s[3], 32)
                 })
             } else {
                 None
@@ -2123,16 +2432,18 @@ fn extract_annotations_from_store(
     meta: &StoreMetaParsed,
     classes: &[ClassSpec],
 ) -> Vec<LiveAnnotation> {
+    let verts = store.verts_seg();
+    let wkb = store.wkb_seg();
     let mut out = Vec::new();
     for o in store.objects() {
         if o.kind != KIND_ANNOTATION {
             continue;
         }
         let (rings, hole_flags) = extract_object_rings(store, o);
-        let id = if o.uuid_hi != 0 || o.uuid_lo != 0 {
-            format_uuid(o.uuid_hi, o.uuid_lo)
+        let (uuid_hi, uuid_lo, id) = if o.uuid_hi != 0 || o.uuid_lo != 0 {
+            (o.uuid_hi, o.uuid_lo, format_uuid(o.uuid_hi, o.uuid_lo))
         } else {
-            generate_uuid().2
+            generate_uuid()
         };
         let name = if o.name_idx >= 0 {
             meta.names.get(o.name_idx as usize).cloned()
@@ -2144,7 +2455,8 @@ fn extract_annotations_from_store(
         } else {
             None
         };
-        let color = if (o.obj_flags & 2) != 0 {
+        let has_custom_color = (o.obj_flags & 2) != 0;
+        let color = if has_custom_color {
             o.color
         } else if o.class_idx >= 0 {
             classes
@@ -2156,24 +2468,75 @@ fn extract_annotations_from_store(
         };
         let locked = (o.obj_flags & 1) != 0;
         let measurements = extract_object_measurements(store, meta, o);
+        let roi_bounds = if matches!(o.roi_kind, ROI_RECTANGLE | ROI_ELLIPSE) {
+            if o.roi_len >= 4 {
+                verts
+                    .get_range(o.roi_off as usize, 4)
+                    .map(|s| [s[0], s[1], s[2], s[3]])
+            } else {
+                None
+            }
+            .or_else(|| {
+                (o.min_x.is_finite()
+                    && o.max_x.is_finite()
+                    && o.min_y.is_finite()
+                    && o.max_y.is_finite())
+                .then(|| {
+                    [
+                        o.min_x,
+                        o.min_y,
+                        (o.max_x - o.min_x).max(0.0),
+                        (o.max_y - o.min_y).max(0.0),
+                    ]
+                })
+            })
+        } else {
+            None
+        };
+        let raw_wkb = if o.roi_kind == ROI_WKB_GEOMETRY && o.roi_len > 0 {
+            wkb.get_range(o.roi_off as usize, o.roi_len as usize)
+                .map(|s| s.to_vec())
+        } else {
+            None
+        };
         let mut ann = LiveAnnotation {
             id,
-            uuid_hi: o.uuid_hi,
-            uuid_lo: o.uuid_lo,
+            uuid_hi,
+            uuid_lo,
             name,
             class_name,
             color,
             locked,
             z: o.z,
             t: o.t,
+            roi_kind: o.roi_kind,
             rings,
             hole_flags,
-            area_px: o.area as f64,
+            area_px: if o.area.is_finite() { o.area as f64 } else { 0.0 },
+            perimeter_px: if o.perimeter.is_finite() { o.perimeter as f64 } else { 0.0 },
             bbox: [o.min_x, o.min_y, o.max_x, o.max_y],
             centroid: [o.centroid_x, o.centroid_y],
             measurements,
+            roi_bounds,
+            raw_wkb,
+            metadata_idx: o.metadata_idx,
+            has_custom_color,
+            meas_schema_idx: o.meas_schema_idx,
+            meas_off: o.meas_off,
+            meas_len: o.meas_len,
         };
-        if ann.area_px <= 0.0 && !ann.rings.is_empty() {
+        let bbox_valid = o.min_x.is_finite()
+            && o.max_x.is_finite()
+            && o.min_y.is_finite()
+            && o.max_y.is_finite()
+            && o.centroid_x.is_finite()
+            && o.centroid_y.is_finite();
+        let needs_metrics = !ann.rings.is_empty()
+            && (!bbox_valid
+                || (is_area_roi_kind(ann.roi_kind) && ann.area_px <= 0.0)
+                || (matches!(ann.roi_kind, ROI_LINE | ROI_POLYLINE)
+                    && (!o.perimeter.is_finite() || o.perimeter < 0.0)));
+        if needs_metrics {
             ann.recompute_metrics();
         }
         out.push(ann);
@@ -2302,25 +2665,31 @@ pub fn compute_class_counts(store: Option<&Arc<QpRustStore>>, live: &LiveSlideSt
     out
 }
 
-/// Subtract an artefact polygon from matching annotations by inserting an interior hole ring
-/// (for annotations whose exterior contains or overlaps the artefact) and recomputing area.
+/// Clip the artefact to the target, preserving islands and pre-existing holes.
 pub fn subtract_artefact_from_annotations(
     annotations: &mut [LiveAnnotation],
     target_id: Option<&str>,
     artefact_rings: &[Ring],
+    plane: (i32, i32),
+    previous: &mut Vec<(usize, LiveAnnotation)>,
 ) -> Vec<String> {
     if artefact_rings.is_empty() {
         return Vec::new();
     }
-    let (_, art_bbox, art_centroid) = rings_area_and_bbox(artefact_rings, None);
+    use i_overlay::{core::{fill_rule::FillRule, overlay_rule::OverlayRule}, float::single::SingleFloatOverlay};
+    let (_, art_bbox, _) = rings_area_and_bbox(artefact_rings, None);
+    let clip = artefact_rings.to_vec();
     let mut updated_ids = Vec::new();
 
-    for ann in annotations.iter_mut() {
+    for (pos, ann) in annotations.iter_mut().enumerate() {
+        if (ann.z, ann.t) != plane || ann.locked || !is_area_roi_kind(ann.roi_kind) {
+            continue;
+        }
         if let Some(tid) = target_id {
             if ann.id != tid {
                 continue;
             }
-        } else if ann.locked || ann.rings.is_empty() {
+        } else if ann.rings.is_empty() {
             continue;
         }
         // Check bbox intersection + centroid/vertex containment
@@ -2331,20 +2700,24 @@ pub fn subtract_artefact_from_annotations(
         if !overlaps {
             continue;
         }
-        let inside = point_in_rings(art_centroid[0], art_centroid[1], &ann.rings)
-            || artefact_rings.iter().any(|r| {
-                r.iter()
-                    .any(|&[x, y]| point_in_rings(x, y, &ann.rings))
-            });
-        if !inside && target_id.is_none() {
+        if ann.rings.overlay(&clip, OverlayRule::Intersect, FillRule::EvenOdd).is_empty() {
             continue;
         }
-        for ar in artefact_rings {
-            if ar.len() >= 3 && ring_area(ar) > 0.0 {
-                ann.rings.push(ar.clone());
-                ann.hole_flags.push(true);
+        let shapes = ann.rings.overlay(&clip, OverlayRule::Difference, FillRule::EvenOdd);
+        // Removing the entire target requires the separate confirmed delete command.
+        if shapes.is_empty() { continue; }
+        previous.push((pos, ann.clone()));
+        ann.rings.clear();
+        ann.hole_flags.clear();
+        for shape in shapes {
+            for (index, ring) in shape.into_iter().enumerate() {
+                ann.rings.push(ring);
+                ann.hole_flags.push(index != 0);
             }
         }
+        ann.roi_kind = ROI_WKB_GEOMETRY;
+        ann.roi_bounds = None;
+        ann.raw_wkb = None;
         ann.recompute_metrics();
         updated_ids.push(ann.id.clone());
     }
@@ -2391,7 +2764,11 @@ fn build_updated_qprust_payload(slide: &OpenedSlide) -> Result<UpdatedStorePaylo
     let ann_verts_est: usize = live
         .annotations
         .iter()
-        .map(|a| a.rings.first().map_or(0, |r| r.len() * 2))
+        .map(|a| match a.roi_kind {
+            ROI_RECTANGLE | ROI_ELLIPSE | ROI_LINE => 4,
+            ROI_WKB_GEOMETRY | ROI_NONE => 0,
+            _ => a.rings.first().map_or(0, |r| r.len() * 2),
+        })
         .sum();
     let raw_base_verts_len = store_opt.as_ref().map_or(0, |s| s.verts_seg().total_len());
     let raw_base_wkb_len = store_opt.as_ref().map_or(0, |s| s.wkb_seg().total_len());
@@ -2487,42 +2864,47 @@ fn build_updated_qprust_payload(slide: &OpenedSlide) -> Result<UpdatedStorePaylo
             -1
         };
 
-        let (roi_kind, roi_off, roi_len) = if ann.rings.is_empty() {
-            (ROI_NONE, 0, 0)
-        } else if ann.rings.len() == 1 && !ann.hole_flags.first().copied().unwrap_or(false) {
-            let off_usize = base_verts_len
-                .checked_add(extra_verts.len())
-                .ok_or_else(|| "vertex buffer overflow".to_string())?;
-            let off = u32::try_from(off_usize)
-                .map_err(|_| "vertex buffer exceeds 4 GiB f32 offset limit".to_string())?;
-            for &[x, y] in &ann.rings[0] {
-                extra_verts.push(x);
-                extra_verts.push(y);
-            }
-            (ROI_POLYGON, off, (ann.rings[0].len() * 2) as u32)
+        let (roi_kind, roi_off, roi_len) = encode_live_annotation_roi(
+            ann,
+            base_verts_len,
+            base_wkb_len,
+            &mut extra_verts,
+            &mut extra_wkb,
+        )?;
+
+        let perimeter = if ann.perimeter_px.is_finite() {
+            ann.perimeter_px as f32
         } else {
-            let encoded = encode_wkb_rings(&ann.rings, &ann.hole_flags);
-            let off_usize = base_wkb_len
-                .checked_add(extra_wkb.len())
-                .ok_or_else(|| "WKB buffer overflow".to_string())?;
-            let off = u32::try_from(off_usize)
-                .map_err(|_| "WKB buffer exceeds 4 GiB offset limit".to_string())?;
-            let len = u32::try_from(encoded.len())
-                .map_err(|_| "WKB geometry exceeds 4 GiB limit".to_string())?;
-            extra_wkb.extend_from_slice(&encoded);
-            (ROI_WKB_GEOMETRY, off, len)
+            0.0
         };
 
-        let perimeter = ann
-            .rings
-            .iter()
-            .map(|r| ring_perimeter(r))
-            .sum::<f64>() as f32;
-
-        let mut obj_flags = 2u8; // custom color bit
+        let mut obj_flags = if ann.has_custom_color { 2u8 } else { 0u8 };
         if ann.locked {
             obj_flags |= 1;
         }
+
+        let metadata_idx = if ann.metadata_idx >= 0
+            && (ann.metadata_idx as usize) < old_meta.metadatas.len()
+        {
+            ann.metadata_idx
+        } else {
+            -1
+        };
+
+        let (meas_schema_idx, meas_off, meas_len) = if let Some(ref s) = store_opt {
+            if ann.meas_schema_idx >= 0
+                && (ann.meas_schema_idx as usize) < old_meta.measSchemas.len()
+                && s.meas_seg()
+                    .get_range(ann.meas_off as usize, ann.meas_len as usize)
+                    .is_some()
+            {
+                (ann.meas_schema_idx, ann.meas_off, ann.meas_len)
+            } else {
+                (-1, 0, 0)
+            }
+        } else {
+            (-1, 0, 0)
+        };
 
         objects.push(CompactObject {
             uuid_hi: ann.uuid_hi,
@@ -2536,9 +2918,9 @@ fn build_updated_qprust_payload(slide: &OpenedSlide) -> Result<UpdatedStorePaylo
             roi_len,
             nuc_off: 0,
             nuc_len: 0,
-            meas_schema_idx: -1,
-            meas_off: 0,
-            meas_len: 0,
+            meas_schema_idx,
+            meas_off,
+            meas_len,
             min_x: ann.bbox[0],
             min_y: ann.bbox[1],
             max_x: ann.bbox[2],
@@ -2552,7 +2934,7 @@ fn build_updated_qprust_payload(slide: &OpenedSlide) -> Result<UpdatedStorePaylo
             nuc_kind: ROI_NONE,
             obj_flags,
             name_idx,
-            metadata_idx: -1,
+            metadata_idx,
             _pad: 0,
         });
     }
@@ -2646,4 +3028,477 @@ fn build_updated_qprust_payload(slide: &OpenedSlide) -> Result<UpdatedStorePaylo
     new_meta.names = names;
     let meta_bytes = serde_json::to_vec(&new_meta).unwrap_or_else(|_| b"{}".to_vec());
     Ok((snap_gen, store_opt, use_base_geom, meta_bytes, objects, extra_verts, extra_wkb))
+}
+
+/// Encode a `LiveAnnotation`'s exact native ROI payload into `extra_verts` / `extra_wkb`
+/// matching the binary layout expected by `qupath-rust-core` (`qpdata_write.rs` / `qpdata.rs`).
+pub fn encode_live_annotation_roi(
+    ann: &LiveAnnotation,
+    base_verts_len: usize,
+    base_wkb_len: usize,
+    extra_verts: &mut Vec<f32>,
+    extra_wkb: &mut Vec<u8>,
+) -> Result<(u8, u32, u32), String> {
+    let push_verts_off = |ev: &Vec<f32>| -> Result<u32, String> {
+        let off_usize = base_verts_len
+            .checked_add(ev.len())
+            .ok_or_else(|| "vertex buffer overflow".to_string())?;
+        u32::try_from(off_usize)
+            .map_err(|_| "vertex buffer exceeds 4 GiB f32 offset limit".to_string())
+    };
+    let push_wkb_slice = |ew: &mut Vec<u8>, bytes: &[u8]| -> Result<(u8, u32, u32), String> {
+        if bytes.is_empty() {
+            return Ok((ROI_NONE, 0, 0));
+        }
+        let off_usize = base_wkb_len
+            .checked_add(ew.len())
+            .ok_or_else(|| "WKB buffer overflow".to_string())?;
+        let off = u32::try_from(off_usize)
+            .map_err(|_| "WKB buffer exceeds 4 GiB offset limit".to_string())?;
+        let len = u32::try_from(bytes.len())
+            .map_err(|_| "WKB geometry exceeds 4 GiB limit".to_string())?;
+        ew.extend_from_slice(bytes);
+        Ok((ROI_WKB_GEOMETRY, off, len))
+    };
+
+    match ann.roi_kind {
+        ROI_NONE => Ok((ROI_NONE, 0, 0)),
+        ROI_RECTANGLE | ROI_ELLIPSE => {
+            let [x, y, w, h] = ann
+                .roi_bounds
+                .filter(|b| b.iter().all(|v| v.is_finite()))
+                .unwrap_or_else(|| {
+                    [
+                        ann.bbox[0],
+                        ann.bbox[1],
+                        (ann.bbox[2] - ann.bbox[0]).max(0.0),
+                        (ann.bbox[3] - ann.bbox[1]).max(0.0),
+                    ]
+                });
+            let off = push_verts_off(extra_verts)?;
+            extra_verts.extend_from_slice(&[x, y, w.max(0.0), h.max(0.0)]);
+            Ok((ann.roi_kind, off, 4))
+        }
+        ROI_LINE => {
+            let Some(r) = ann.rings.first().filter(|r| r.len() >= 2) else {
+                return Ok((ROI_NONE, 0, 0));
+            };
+            let off = push_verts_off(extra_verts)?;
+            extra_verts.extend_from_slice(&[r[0][0], r[0][1], r[1][0], r[1][1]]);
+            Ok((ROI_LINE, off, 4))
+        }
+        ROI_POINTS => {
+            let n_pts: usize = ann.rings.iter().map(|r| r.len()).sum();
+            if n_pts == 0 {
+                return Ok((ROI_NONE, 0, 0));
+            }
+            let off = push_verts_off(extra_verts)?;
+            for r in &ann.rings {
+                for &[x, y] in r {
+                    extra_verts.push(x);
+                    extra_verts.push(y);
+                }
+            }
+            let len = u32::try_from(n_pts * 2)
+                .map_err(|_| "points vertex count exceeds u32 limit".to_string())?;
+            Ok((ROI_POINTS, off, len))
+        }
+        ROI_POLYLINE => {
+            let Some(r) = ann.rings.first().filter(|r| r.len() >= 2) else {
+                return Ok((ROI_NONE, 0, 0));
+            };
+            let off = push_verts_off(extra_verts)?;
+            for &[x, y] in r {
+                extra_verts.push(x);
+                extra_verts.push(y);
+            }
+            let len = u32::try_from(r.len() * 2)
+                .map_err(|_| "polyline vertex count exceeds u32 limit".to_string())?;
+            Ok((ROI_POLYLINE, off, len))
+        }
+        ROI_WKB_GEOMETRY => {
+            if let Some(ref raw) = ann.raw_wkb {
+                if !raw.is_empty() {
+                    return push_wkb_slice(extra_wkb, raw);
+                }
+            }
+            if ann.rings.is_empty() {
+                return Ok((ROI_NONE, 0, 0));
+            }
+            let encoded = encode_wkb_rings(&ann.rings, &ann.hole_flags);
+            push_wkb_slice(extra_wkb, &encoded)
+        }
+        _ => {
+            if ann.rings.is_empty() {
+                return Ok((ROI_NONE, 0, 0));
+            }
+            if ann.rings.len() == 1
+                && !ann.hole_flags.first().copied().unwrap_or(false)
+                && ann.rings[0].len() >= 3
+            {
+                let off = push_verts_off(extra_verts)?;
+                for &[x, y] in &ann.rings[0] {
+                    extra_verts.push(x);
+                    extra_verts.push(y);
+                }
+                let len = u32::try_from(ann.rings[0].len() * 2)
+                    .map_err(|_| "polygon vertex count exceeds u32 limit".to_string())?;
+                Ok((ROI_POLYGON, off, len))
+            } else {
+                let encoded = encode_wkb_rings(&ann.rings, &ann.hole_flags);
+                push_wkb_slice(extra_wkb, &encoded)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod roi_roundtrip_tests {
+    use super::*;
+
+    fn make_f64_wkb_polygon_with_hole() -> Vec<u8> {
+        let mut out = Vec::new();
+        out.push(1u8); // LE
+        out.extend_from_slice(&3u32.to_le_bytes()); // Polygon
+        out.extend_from_slice(&2u32.to_le_bytes()); // exterior + 1 hole
+        let ext: [(f64, f64); 5] = [
+            (10.123456789, 20.987654321),
+            (110.123456789, 20.987654321),
+            (110.123456789, 120.987654321),
+            (10.123456789, 120.987654321),
+            (10.123456789, 20.987654321),
+        ];
+        out.extend_from_slice(&(ext.len() as u32).to_le_bytes());
+        for (x, y) in ext {
+            out.extend_from_slice(&x.to_le_bytes());
+            out.extend_from_slice(&y.to_le_bytes());
+        }
+        let hole: [(f64, f64); 5] = [
+            (30.123456789, 40.987654321),
+            (50.123456789, 40.987654321),
+            (50.123456789, 60.987654321),
+            (30.123456789, 60.987654321),
+            (30.123456789, 40.987654321),
+        ];
+        out.extend_from_slice(&(hole.len() as u32).to_le_bytes());
+        for (x, y) in hole {
+            out.extend_from_slice(&x.to_le_bytes());
+            out.extend_from_slice(&y.to_le_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn all_roi_types_roundtrip_qpdata_preserving_uuid_metadata_planes_and_wkb_precision() {
+        let tmp = std::env::temp_dir().join(format!(
+            "qupath_roi_roundtrip_{}_{}",
+            std::process::id(),
+            generate_uuid().2
+        ));
+        fs::create_dir_all(&tmp).unwrap();
+        let qprust1 = tmp.join("step1.qprust");
+        let qpdata = tmp.join("data.qpdata");
+        let qprust2 = tmp.join("step2.qprust");
+
+        let exact_wkb = make_f64_wkb_polygon_with_hole();
+        let mut metadata_map = HashMap::new();
+        metadata_map.insert("author".to_string(), "tester".to_string());
+
+        let meta_in = StoreMetaParsed {
+            classes: vec![StoreClassEntry {
+                name: "Tumor".to_string(),
+                color: Some(0xFFC8_0000u32 as i32),
+            }],
+            measSchemas: vec![vec!["Custom Score".to_string()]],
+            names: vec![
+                "Pt".to_string(),
+                "Ln".to_string(),
+                "Pl".to_string(),
+                "Rc".to_string(),
+                "El".to_string(),
+                "HolePoly".to_string(),
+            ],
+            metadatas: vec![metadata_map],
+            ..Default::default()
+        };
+        let meta_bytes = serde_json::to_vec(&meta_in).unwrap();
+
+        let make_ann = |roi_kind: u8,
+                        name: &str,
+                        z: i32,
+                        t: i32,
+                        rings: Vec<Ring>,
+                        hole_flags: Vec<bool>,
+                        roi_bounds: Option<[f32; 4]>,
+                        raw_wkb: Option<Vec<u8>>,
+                        metadata_idx: i32| {
+            let (hi, lo, id) = generate_uuid();
+            let mut a = LiveAnnotation {
+                id,
+                uuid_hi: hi,
+                uuid_lo: lo,
+                name: Some(name.to_string()),
+                class_name: Some("Tumor".to_string()),
+                color: 0xFFC8_0000u32 as i32,
+                locked: name == "Rc",
+                z,
+                t,
+                roi_kind,
+                rings,
+                hole_flags,
+                roi_bounds,
+                raw_wkb,
+                metadata_idx,
+                has_custom_color: true,
+                meas_schema_idx: 0,
+                meas_off: 0,
+                meas_len: 1,
+                ..LiveAnnotation::default()
+            };
+            a.recompute_metrics();
+            a
+        };
+
+        let anns = vec![
+            make_ann(
+                ROI_POINTS,
+                "Pt",
+                2,
+                3,
+                vec![vec![[42.5, 99.25]]],
+                vec![false],
+                None,
+                None,
+                0,
+            ),
+            make_ann(
+                ROI_LINE,
+                "Ln",
+                1,
+                0,
+                vec![vec![[90.0, 80.0], [10.0, 20.0]]],
+                vec![false],
+                None,
+                None,
+                -1,
+            ),
+            make_ann(
+                ROI_POLYLINE,
+                "Pl",
+                0,
+                2,
+                vec![vec![[0.0, 0.0], [30.0, 0.0], [30.0, 40.0]]],
+                vec![false],
+                None,
+                None,
+                -1,
+            ),
+            make_ann(
+                ROI_RECTANGLE,
+                "Rc",
+                0,
+                0,
+                vec![rect_ring_from_bounds(50000.0, 40000.0, 50012.5, 40034.25)],
+                vec![false],
+                Some([50000.0, 40000.0, 12.5, 34.25]),
+                None,
+                -1,
+            ),
+            make_ann(
+                ROI_ELLIPSE,
+                "El",
+                0,
+                0,
+                vec![ellipse_ring_from_bounds(10.0, 20.0, 50.0, 80.0, ELLIPSE_RING_SEGMENTS)],
+                vec![false],
+                Some([10.0, 20.0, 40.0, 60.0]),
+                None,
+                -1,
+            ),
+            {
+                let (wr, wh) = parse_wkb_all_rings(&exact_wkb);
+                make_ann(
+                    ROI_WKB_GEOMETRY,
+                    "HolePoly",
+                    0,
+                    0,
+                    wr,
+                    wh,
+                    None,
+                    Some(exact_wkb.clone()),
+                    0,
+                )
+            },
+        ];
+
+        let mut objects = Vec::new();
+        let (rhi, rlo, _) = generate_uuid();
+        objects.push(CompactObject {
+            uuid_hi: rhi,
+            uuid_lo: rlo,
+            parent_idx: -1,
+            class_idx: -1,
+            meas_schema_idx: -1,
+            kind: KIND_ROOT,
+            roi_kind: ROI_NONE,
+            name_idx: -1,
+            metadata_idx: -1,
+            ..Zeroable::zeroed()
+        });
+        let mut verts = Vec::new();
+        let mut wkb_buf = Vec::new();
+        for (idx, a) in anns.iter().enumerate() {
+            let (rk, roff, rlen) =
+                encode_live_annotation_roi(a, 0, 0, &mut verts, &mut wkb_buf).unwrap();
+            objects.push(CompactObject {
+                uuid_hi: a.uuid_hi,
+                uuid_lo: a.uuid_lo,
+                parent_idx: 0,
+                class_idx: 0,
+                color: a.color,
+                z: a.z,
+                t: a.t,
+                roi_off: roff,
+                roi_len: rlen,
+                nuc_off: 0,
+                nuc_len: 0,
+                meas_schema_idx: 0,
+                meas_off: 0,
+                meas_len: 1,
+                min_x: a.bbox[0],
+                min_y: a.bbox[1],
+                max_x: a.bbox[2],
+                max_y: a.bbox[3],
+                centroid_x: a.centroid[0],
+                centroid_y: a.centroid[1],
+                area: a.area_px as f32,
+                perimeter: a.perimeter_px as f32,
+                kind: KIND_ANNOTATION,
+                roi_kind: rk,
+                nuc_kind: ROI_NONE,
+                obj_flags: 2 | if a.locked { 1 } else { 0 },
+                name_idx: idx as i32,
+                metadata_idx: a.metadata_idx,
+                _pad: 0,
+            });
+        }
+
+        let meas_vals = [7.5f32];
+        write_store_file_segmented_rust(
+            &qprust1,
+            0,
+            0,
+            &meta_bytes,
+            &objects,
+            SegmentedSlice::flat(&[]),
+            &verts,
+            SegmentedSlice::flat(&[]),
+            &wkb_buf,
+            SegmentedSlice::flat(&meas_vals),
+        )
+        .unwrap();
+
+        let s1 = QpRustStore::open(&qprust1, 0, 0).unwrap();
+        write_store_to_qpdata(&s1, &qpdata, None, false).unwrap();
+        transcode_qpdata_to_qprust(&qpdata, &qprust2, 0, 0).unwrap();
+
+        let s2 = QpRustStore::open(&qprust2, 0, 0).unwrap();
+        let m2: StoreMetaParsed = serde_json::from_slice(s2.meta_json()).unwrap();
+        let classes: Vec<ClassSpec> = m2
+            .classes
+            .iter()
+            .map(|c| ClassSpec {
+                name: c.name.clone(),
+                color: c.color.unwrap_or(0),
+            })
+            .collect();
+        let reloaded = extract_annotations_from_store(&s2, &m2, &classes);
+        assert_eq!(reloaded.len(), anns.len());
+
+        // 0: Single-point ROI_POINTS on z=2, t=3 with metadata & measurement preserved
+        assert_eq!(reloaded[0].roi_kind, ROI_POINTS);
+        assert_eq!(reloaded[0].id, anns[0].id);
+        assert_eq!((reloaded[0].z, reloaded[0].t), (2, 3));
+        assert_eq!(reloaded[0].rings, vec![vec![[42.5, 99.25]]]);
+        assert!(reloaded[0].metadata_idx >= 0);
+        assert_eq!(
+            m2.metadatas[reloaded[0].metadata_idx as usize].get("author").map(String::as_str),
+            Some("tester")
+        );
+        assert_eq!(reloaded[0].measurements, vec![("Custom Score".to_string(), 7.5)]);
+
+        // 1: Reversed-direction ROI_LINE keeps exact endpoints & length 100 px
+        assert_eq!(reloaded[1].roi_kind, ROI_LINE);
+        assert_eq!((reloaded[1].z, reloaded[1].t), (1, 0));
+        assert_eq!(reloaded[1].rings, vec![vec![[90.0, 80.0], [10.0, 20.0]]]);
+        assert_eq!(reloaded[1].area_px, 0.0);
+        assert!((reloaded[1].perimeter_px - 100.0).abs() < 1e-4);
+
+        // 2: Open ROI_POLYLINE keeps exact vertices & open length 70 px
+        assert_eq!(reloaded[2].roi_kind, ROI_POLYLINE);
+        assert_eq!((reloaded[2].z, reloaded[2].t), (0, 2));
+        assert_eq!(reloaded[2].rings, vec![vec![[0.0, 0.0], [30.0, 0.0], [30.0, 40.0]]]);
+        assert_eq!(reloaded[2].area_px, 0.0);
+        assert!((reloaded[2].perimeter_px - 70.0).abs() < 1e-4);
+
+        // 3: ROI_RECTANGLE preserves exact [x, y, w, h] & locked flag
+        assert_eq!(reloaded[3].roi_kind, ROI_RECTANGLE);
+        assert!(reloaded[3].locked);
+        assert_eq!(reloaded[3].roi_bounds, Some([50000.0, 40000.0, 12.5, 34.25]));
+        assert!((reloaded[3].area_px - (12.5 * 34.25)).abs() < 1e-2);
+
+        // 4: ROI_ELLIPSE preserves exact [x, y, w, h] & analytical area
+        assert_eq!(reloaded[4].roi_kind, ROI_ELLIPSE);
+        assert_eq!(reloaded[4].roi_bounds, Some([10.0, 20.0, 40.0, 60.0]));
+        assert!((reloaded[4].area_px - std::f64::consts::PI * 20.0 * 30.0).abs() < 1e-2);
+
+        // 5: ROI_WKB_GEOMETRY preserves exact raw f64 WKB bytes & interior hole!
+        assert_eq!(reloaded[5].roi_kind, ROI_WKB_GEOMETRY);
+        assert_eq!(reloaded[5].raw_wkb.as_deref(), Some(exact_wkb.as_slice()));
+        assert_eq!(reloaded[5].hole_flags, vec![false, true]);
+        assert!((reloaded[5].area_px - 9600.0).abs() < 1e-2);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn subtract_artefact_skips_non_area_and_promotes_rect_to_wkb_with_hole() {
+        let mut line = LiveAnnotation {
+            id: "line-1".into(),
+            roi_kind: ROI_LINE,
+            rings: vec![vec![[0.0, 0.0], [100.0, 100.0]]],
+            hole_flags: vec![false],
+            ..LiveAnnotation::default()
+        };
+        line.recompute_metrics();
+        let mut rect = LiveAnnotation {
+            id: "rect-1".into(),
+            roi_kind: ROI_RECTANGLE,
+            rings: vec![rect_ring_from_bounds(0.0, 0.0, 100.0, 100.0)],
+            hole_flags: vec![false],
+            roi_bounds: Some([0.0, 0.0, 100.0, 100.0]),
+            ..LiveAnnotation::default()
+        };
+        rect.recompute_metrics();
+
+        let mut anns = vec![line, rect];
+        let hole = vec![rect_ring_from_bounds(20.0, 20.0, 40.0, 40.0)];
+        let mut prev = Vec::new();
+        let updated = subtract_artefact_from_annotations(&mut anns, None, &hole, (0, 0), &mut prev);
+
+        assert_eq!(updated, vec!["rect-1".to_string()]);
+        assert_eq!(anns[0].roi_kind, ROI_LINE);
+        assert_eq!(anns[0].rings.len(), 1);
+        assert_eq!(anns[1].roi_kind, ROI_WKB_GEOMETRY);
+        assert_eq!(anns[1].hole_flags, vec![false, true]);
+        assert!((anns[1].area_px - 9600.0).abs() < 1e-3);
+        assert!(anns[1].roi_bounds.is_none());
+
+        // Crossing the image edge removes only the intersection, never an outside hole.
+        let edge = vec![rect_ring_from_bounds(90.0, 0.0, 160.0, 100.0)];
+        let first = subtract_artefact_from_annotations(&mut anns, None, &edge, (0, 0), &mut prev);
+        assert_eq!(first, vec!["rect-1"]);
+        assert!((anns[1].area_px - 8600.0).abs() < 1e-3);
+        assert!(subtract_artefact_from_annotations(&mut anns, None, &edge, (0, 0), &mut prev).is_empty());
+    }
 }
