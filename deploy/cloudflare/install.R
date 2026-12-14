@@ -70,7 +70,7 @@ local({
     if (nzchar(curl_bin)) {
       rc <- suppressWarnings(system2(
         curl_bin,
-        c("-fL", "--retry", "3", "--retry-delay", "2", "--progress-bar", "-o", dest, url)
+        c("-fL", "--retry", "3", "--retry-delay", "2", "--progress-bar", "-o", shQuote(dest), shQuote(url))
       ))
       if (identical(as.integer(rc), 0L) && file.exists(dest) && file.info(dest)$size > 0) {
         return(invisible(TRUE))
@@ -147,7 +147,7 @@ local({
 
   if (os == "darwin") {
     message("Extracting QuPath-Rust.app...")
-    rc <- system2("tar", c("-xzf", archive_path, "-C", stage_dir))
+    rc <- system2("tar", c("-xzf", shQuote(archive_path), "-C", shQuote(stage_dir)))
     if (!identical(as.integer(rc), 0L)) stop("Failed extracting ", artifact, call. = FALSE)
 
     apps <- list.files(stage_dir, pattern = "\\.app$", full.names = TRUE, include.dirs = TRUE)
@@ -169,7 +169,7 @@ local({
     }
     moved <- file.rename(src_app, dest_app)
     if (!isTRUE(moved)) {
-      rc_cp <- system2("cp", c("-R", src_app, dest_app))
+      rc_cp <- system2("cp", c("-R", shQuote(src_app), shQuote(dest_app)))
       if (!identical(as.integer(rc_cp), 0L)) {
         if (dir.exists(backup_app)) file.rename(backup_app, dest_app)
         stop("Failed installing ", dest_app, call. = FALSE)
@@ -178,13 +178,7 @@ local({
     unlink(backup_app, recursive = TRUE, force = TRUE)
     suppressWarnings(system2("xattr", c("-dr", "com.apple.quarantine", dest_app), stdout = FALSE, stderr = FALSE))
 
-    # Apply custom bundle icon via NSWorkspace so macOS 26+ keeps the freeform icon in the Dock without a grey tile
-    icns_file <- file.path(dest_app, "Contents", "Resources", "QuPath-0.7.0-arm64.icns")
-    if (file.exists(icns_file)) {
-      jxa <- 'ObjC.import("AppKit"); function run(argv) { var img = $.NSImage.alloc.initWithContentsOfFile(argv[1]); if (img) $.NSWorkspace.sharedWorkspace.setIconForFileOptions(img, argv[0], 0); }'
-      suppressWarnings(system2("/usr/bin/osascript", c("-l", "JavaScript", "-e", jxa, dest_app, icns_file), stdout = FALSE, stderr = FALSE))
-    }
-
+    # The signed app declares its icon in Info.plist. A Finder icon override breaks strict signature verification.
     # Smoke-test version
     macos_dir <- file.path(dest_app, "Contents", "MacOS")
     bins <- list.files(macos_dir, full.names = TRUE)

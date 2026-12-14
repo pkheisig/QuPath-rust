@@ -119,7 +119,9 @@ def windows(work, cache, meta):
     # Both legacy Java and standalone updaters need to be able to relaunch.
     shutil.copyfile(root / 'QuPath-0.7.0.exe', root / 'QuPath-Rust.exe')
     shutil.copyfile(app / 'QuPath-0.7.0.cfg', app / 'QuPath-Rust.cfg')
-    shutil.copyfile(ROOT / 'jpackage/windows/QuPath.ico', root / 'QuPath-Rust.ico')
+    # The standalone updater reads the root icon, the Java updater reads app/.
+    for directory in (root, app):
+        shutil.copyfile(ROOT / 'jpackage/windows/QuPath.ico', directory / 'QuPath-Rust.ico')
     populate(app, NATIVE / 'x86_64-pc-windows-msvc/release/qupath_rust_core.dll', meta)
     archive = work / 'QuPath-Rust-windows-x64.zip'
     with zipfile.ZipFile(archive, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=3) as z:
