@@ -8,15 +8,15 @@
 
 ## What is QuPath-Rust?
 
-The standalone desktop application runs a Rust image server and a WebGL viewer. It opens supported TIFF-based images and QuPath projects. This repository also contains the Java QuPath fork, which can use the native Rust library through Java 25. The Java build accepts `-Dqupath.rust=false` to turn off the Rust engine.
+QuPath-Rust 0.3.0 packages the QuPath 0.7.0 desktop, its Java runtime and extensions, and this fork’s native Rust library together. Users keep QuPath’s original menus, tools, Script Editor, Groovy interpreter, keyboard shortcuts and project formats. No second QuPath installation or system Java is needed. The JavaFX application uses Rust for supported image and object processing and keeps the original QuPath implementations available for other operations.
 
-### Standalone desktop
+**Classify** includes **Object classification**, **Pixel classification** and **Training images**. **Automate → Script editor** runs Groovy directly. Only run scripts you trust. Groovy can read and write files with your account’s permissions.
 
-- **File** creates projects and adds supported TIFF, OME-TIFF and TIFF-backed slides. **Save all** writes all modified slides. Keep the project and its data directory together.
-- **Tools** and **Objects** draw, edit, classify, import and export annotations. Selection mode selects objects without drawing new ones. **Edit** undoes and redoes annotation edits within the open slide. Cell detection replaces the object store and clears annotation undo history.
-- **Automate** opens a script editor, interpreter and workflow history. The built-in interpreter validates a subset of QuPath commands before running them. For example, try `println(getCurrentImageName())` and `println(getAnnotationCount())`. A script writes image data only when it calls a save command. Validation errors stop execution before the first command. A runtime error can leave earlier edits in memory. Full Groovy and Java plug-ins require a separate Classic QuPath installation.
-- **TMA** creates and edits manual grids. The app saves the grid in `data/<entry>/tma-grid.json` or in local application data for a standalone image. Use `.qptma` to exchange grid data with Classic. Grid edits are separate from binary `.qpdata` and the annotation undo history.
-- **Analyze** computes object connections. **Classify** previews channel thresholds on the current viewport. Both overlays are temporary. **Extensions** configures Classic QuPath and ImageJ or Fiji. ImageJ transfers use files. Edits in ImageJ do not automatically return to the viewer.
+### Upgrading from 0.2.0
+
+Save edits and export scripts before updating. The 0.2.0 viewer’s local editor tabs, preferences and command interpreter are separate from the QuPath Script Editor. Scripts using commands specific to that interpreter may need edits to use QuPath’s Groovy API.
+
+When opening a project image without a native TMA grid, the desktop imports its 0.2.0 grid from `data/<entry>/tma-grid.json` into memory. Saving the image stores the grid in the image data and leaves the original JSON in place. For a standalone image, export the grid as `.qptma` in 0.2.0 before switching.
 
 ### Summary of modifications vs. upstream QuPath v0.7.0
 - **Native Rust computational core (`qupath-rust-core`):** Parallel OME-TIFF / BigTIFF decoding (LZW, Deflate/zlib, JPEG), SIMD/Rayon multi-channel compositing, off-heap channel histograms, off-heap R*-tree spatial indexing, and direct overlay rasterization.
@@ -52,7 +52,25 @@ The stable Windows ZIP must contain the same native binary as both
 `QuPath-Rust/QuPath-Rust.exe` and `QuPath-Rust/QuPath-0.7.0.exe`.
 The original Java updater checks the second name before installing and relaunching.
 
-## Building the standalone desktop app
+## Building the 0.3.0 desktop archives
+
+On an Apple Silicon Mac, use JDK 25, Python 3.11 or newer, Rust, cargo-xwin and LLVM with lld. Set JAVA_HOME to the JDK and put LLVM on PATH. Use an empty output directory.
+
+```bash
+python3 tools/desktop/package.py /path/to/output --cache /path/to/cache --candidate
+```
+
+This verifies pinned upstream 0.7.0 distributions, reuses their platform launchers, runtimes and third-party dependencies, and replaces all ten application modules with the fork built from this checkout. Both packages include the matching native Rust library. Omit `--candidate` for a release from a clean checkout of origin/main.
+
+Run [the desktop comparison](tools/parity-ui/README.md) against the extracted app and original QuPath 0.7.0. Run the synthetic object and pixel classifier tests with the packaged launcher.
+
+```bash
+tools/parity-classify/run.sh /path/to/QuPath-Rust.app/Contents/MacOS/QuPath-Rust
+```
+
+## Building the legacy 0.2.0 standalone viewer
+
+The separate Rust/WebGL viewer remains available for development. It has a limited script interpreter and a smaller command set.
 
 Build the frontend first so the executable embeds the current interface. The frontend tests use Node 24. The menu smoke test requires Python Playwright and Chromium.
 
@@ -68,7 +86,7 @@ cd ..
 python3 qupath-frontend/tests/menu-smoke.py qupath-desktop/target/release/qupath-desktop
 ```
 
-## Building the Java fork from source
+## Building the QuPath modules from source
 
 Requirements: **JDK 25**, **Rust toolchain (2024 edition / cargo)**, and Gradle (via `./gradlew`).
 

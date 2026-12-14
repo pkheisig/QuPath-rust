@@ -475,6 +475,7 @@ pub struct LevelMeta {
 
 #[derive(Clone, Debug, Serialize)]
 pub struct TiffMetaJson {
+    pub multiple_series: bool,
     pub width: u32,
     pub height: u32,
     pub size_c: u32,
@@ -1080,6 +1081,7 @@ fn parse_ifd(
 
 #[derive(Default, Debug)]
 struct OmeSeriesMeta {
+    multiple_series: bool,
     size_x: u32,
     size_y: u32,
     size_z: u32,
@@ -1102,6 +1104,21 @@ fn unit_to_microns(val: f64, unit: &str) -> f64 {
         "cm" => val * 1e4,
         "m" => val * 1e6,
         _ => val, // µm / um default
+    }
+}
+
+// ImageJ writes ResolutionUnit=None and stores the physical unit in its description.
+// Without an explicit known unit, a TIFF resolution is not a physical calibration.
+fn imagej_unit_microns(description: &str) -> Option<f64> {
+    let mut lines = description.lines();
+    if !lines.next()?.starts_with("ImageJ=") {
+        return None;
+    }
+    let unit = lines.find_map(|line| line.strip_prefix("unit="))?.trim();
+    match unit {
+        "µm" | "μm" | "um" | "micron" | "microns" | r"\u00B5m" | r"\u00b5m" => Some(1.0),
+        "nm" | "mm" | "cm" | "m" => Some(unit_to_microns(1.0, unit)),
+        _ => None,
     }
 }
 
@@ -1148,6 +1165,12 @@ fn parse_ome_xml(xml: &str, target_series: usize) -> Option<OmeSeriesMeta> {
                 let name = local.as_ref();
                 if name == b"Image" {
                     current_series += 1;
+                    if current_series > 0 {
+                        meta.multiple_series = true;
+                        if found {
+                            break;
+                        }
+                    }
                     in_target = current_series as usize == target_series;
                     if in_target {
                         found = true;
@@ -1220,7 +1243,11 @@ fn parse_ome_xml(xml: &str, target_series: usize) -> Option<OmeSeriesMeta> {
             }
             Ok(Event::End(ref e)) => {
                 if e.local_name().as_ref() == b"Image" && in_target {
-                    break;
+                    // For series zero, look ahead to detect a second image for the series chooser.
+                    in_target = false;
+                    if meta.multiple_series {
+                        break;
+                    }
                 }
             }
             Ok(Event::Eof) => break,
@@ -1404,6 +1431,11 @@ impl TiffHandle {
             .as_deref()
             .and_then(|d| parse_ome_xml(d, series));
 
+        // An absent or unmapped series must never silently open the first plane instead.
+        if series > 0 && ome.as_ref().and_then(|o| o.tiff_data_first_ifd).is_none() {
+            return Err("Missing TIFF series or explicit IFD mapping".into());
+        }
+
         let (size_c, size_z, size_t, dim_order, phys_x, phys_y, phys_z, mut channels, format) =
             if let Some(ref o) = ome {
                 (
@@ -1456,6 +1488,10 @@ impl TiffHandle {
                     }
                     (Some(xr), Some(yr), 2) if xr > 0.0 && yr > 0.0 => {
                         (Some(25400.0 / xr), Some(25400.0 / yr))
+                    }
+                    (Some(xr), Some(yr), 1) if xr > 0.0 && yr > 0.0 => {
+                        let scale = ifds[0].description.as_deref().and_then(imagej_unit_microns);
+                        (scale.map(|s| s / xr), scale.map(|s| s / yr))
                     }
                     _ => (None, None),
                 };
@@ -1612,6 +1648,7 @@ impl TiffHandle {
 
         let level_metas: Vec<LevelMeta> = levels.iter().map(|l| l.meta.clone()).collect();
         let meta = TiffMetaJson {
+            multiple_series: ome.as_ref().is_some_and(|o| o.multiple_series),
             width: base_w,
             height: base_h,
             size_c,
@@ -6566,6 +6603,30 @@ mod tests {
     use super::*;
     use std::ffi::{CStr, CString};
     use std::io::Write;
+
+    #[test]
+    fn imagej_calibration_requires_an_explicit_physical_unit() {
+        for unit in ["µm", "μm", r"\u00B5m", "um", "micron"] {
+            let desc = format!("ImageJ=1.53f\r\nunit={unit}\r\n");
+            assert_eq!(imagej_unit_microns(&desc), Some(1.0));
+        }
+        assert_eq!(imagej_unit_microns("ImageJ=1\nunit=nm"), Some(0.001));
+        assert_eq!(imagej_unit_microns("ImageJ=1\nunit=pixel"), None);
+        assert_eq!(imagej_unit_microns("TIFF\nunit=um"), None);
+    }
+
+    #[test]
+    fn ome_series_discovery_does_not_mix_plane_mappings() {
+        let xml = r#"<OME><Image><Pixels SizeX="11" SizeY="7"><TiffData IFD="0"/></Pixels></Image>
+            <Image><Pixels SizeX="22" SizeY="14"><TiffData IFD="2"/></Pixels></Image></OME>"#;
+        for (index, width, offset) in [(0, 11, 0), (1, 22, 2)] {
+            let series = parse_ome_xml(xml, index).unwrap();
+            assert!(series.multiple_series);
+            assert_eq!(series.size_x, width);
+            assert_eq!(series.tiff_data_first_ifd, Some(offset));
+        }
+        assert!(parse_ome_xml(xml, 2).is_none());
+    }
 
     fn make_req(idx: usize, off: u64, count: u64) -> BlockReq {
         BlockReq {

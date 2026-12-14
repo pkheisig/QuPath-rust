@@ -1072,6 +1072,13 @@ public class GeometryTools {
 	    }
 	    
 	    private Geometry areaToGeometry(ROI roi) {
+			// Keep polygon rings intact during anisotropic scaling, including legacy areas.
+			if (roi instanceof AreaROI || roi instanceof GeometryROI) {
+				var geometry = roi.getGeometry();
+				if (pixelWidth != 1 || pixelHeight != 1)
+					geometry = AffineTransformation.scaleInstance(pixelWidth, pixelHeight).transform(geometry);
+				return factory.createGeometry(geometry);
+			}
 //	    	if (roi.isEmpty())
 //	    		return factory.createPolygon();
 	    	if (roi instanceof EllipseROI || roi instanceof RectangleROI) {

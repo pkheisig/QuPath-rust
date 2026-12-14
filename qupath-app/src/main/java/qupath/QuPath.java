@@ -35,6 +35,8 @@ import picocli.CommandLine.Parameters;
 import picocli.CommandLine.ParseResult;
 import qupath.lib.common.GeneralTools;
 import qupath.lib.common.Version;
+import qupath.lib.rust.RustAppUpdater;
+import qupath.lib.rust.RustCore;
 import qupath.lib.gui.BuildInfo;
 import qupath.lib.gui.QuPathApp;
 import qupath.lib.gui.QuPathGUI;
@@ -195,9 +197,15 @@ public class QuPath {
 			if (qupath.quiet)
 				CLIArgs.add("--quiet=true");
 		
-			if (qupath.project != null && !qupath.project.isEmpty() && qupath.project.endsWith(ProjectIO.getProjectExtension()))
-				CLIArgs.add("--project=" + getEncodedPath(qupath.project));
-		
+			if (qupath.project != null && !qupath.project.isBlank()) {
+				String path = getEncodedPath(qupath.project);
+				if (path.toLowerCase(java.util.Locale.ROOT).endsWith("." + ProjectIO.getProjectExtension()))
+					CLIArgs.add("--project=" + path);
+				else if (qupath.image == null && new File(path).isFile())
+					// The 0.2 updater supplies --project for both standalone slides and projects.
+					CLIArgs.add("--image=" + path);
+			}
+
 			if (qupath.image != null && !qupath.image.isEmpty())
 				CLIArgs.add("--image=" + getEncodedPath(qupath.image));
 			
@@ -205,7 +213,14 @@ public class QuPath {
 			
 		} else {
 			// Parse and execute subcommand with args
-			int exitCode = cmd.execute(args);
+			int exitCode;
+			try {
+				exitCode = cmd.execute(args);
+			} catch (AssertionError e) {
+				// A failed Groovy assertion can otherwise leave the batch JVM running on image I/O threads.
+				logger.error("Command assertion failed", e);
+				exitCode = 1;
+			}
 			if (exitCode != 0)
 				logger.warn("Calling System.exit with exit code {}", exitCode);
 			System.exit(exitCode);
@@ -284,6 +299,11 @@ public class QuPath {
 			var version = BuildInfo.getInstance().getVersion();
 			var buildString = BuildInfo.getInstance().getBuildString();
 			var strings = new ArrayList<>();
+			var release = RustAppUpdater.getInstalledVersion();
+			if (!release.commit().isBlank()) {
+				strings.add("QuPath-Rust " + release.version() + " (" + release.commit() + ")");
+				strings.add(RustCore.isAvailable() ? "Rust core " + RustCore.getVersion() : "Rust core unavailable");
+			}
 			if (version != null && version != Version.UNKNOWN) {
 				var temp = version.toString();
 				if (!temp.startsWith("v"))

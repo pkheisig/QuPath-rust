@@ -24,6 +24,9 @@
 package qupath.lib.roi;
 
 import org.locationtech.jts.geom.Geometry;
+import org.locationtech.jts.geom.Coordinate;
+import org.locationtech.jts.geom.GeometryFactory;
+import org.locationtech.jts.operation.polygonize.Polygonizer;
 import org.locationtech.jts.operation.predicate.RectangleIntersects;
 import qupath.lib.common.GeneralTools;
 import qupath.lib.geom.Point2;
@@ -379,10 +382,32 @@ public class AreaROI extends AbstractPathROI implements Serializable {
 		if (geometry == null) {
 			synchronized(this) {
 				if (geometry == null)
-					geometry = super.getGeometry();
+					geometry = polygonizeRings();
 			}
 		}
 		return geometry;
+	}
+
+	// These legacy objects store the resolved rings of an AWT Area. A round trip through
+	// AWT paths can join holes to their shells. Polygonize the stored rings directly.
+	private Geometry polygonizeRings() {
+		var factory = new GeometryFactory();
+		var rings = new ArrayList<Geometry>();
+		for (var ring : vertices) {
+			int n = ring.size();
+			if (n < 3)
+				continue;
+			var points = new Coordinate[n + 1];
+			for (int i = 0; i < n; i++)
+				points[i] = new Coordinate(ring.getX(i), ring.getY(i));
+			points[n] = points[0].copy();
+			rings.add(factory.createLineString(points));
+		}
+		if (rings.isEmpty())
+			return factory.createPolygon();
+		var polygonizer = new Polygonizer(true);
+		polygonizer.add(factory.buildGeometry(rings).union());
+		return polygonizer.getGeometry().norm();
 	}
 
 	@Override

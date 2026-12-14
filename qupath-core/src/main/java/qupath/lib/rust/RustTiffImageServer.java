@@ -50,6 +50,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -67,6 +68,12 @@ public class RustTiffImageServer extends AbstractTileableImageServer {
     private final URI uri;
     private final String[] args;
     private final int series;
+    private final boolean openedByBioFormats;
+    private final boolean multipleSeries;
+
+    boolean hasMultipleSeries() {
+        return multipleSeries;
+    }
     private final long handle;
     private final ImageServerMetadata originalMetadata;
     private final ColorModel colorModel;
@@ -146,6 +153,7 @@ public class RustTiffImageServer extends AbstractTileableImageServer {
         String pixel_type;
         int bytes_per_sample;
         boolean is_rgb;
+        boolean multiple_series;
         int tile_width;
         int tile_height;
         Double pixel_width_microns;
@@ -176,9 +184,21 @@ public class RustTiffImageServer extends AbstractTileableImageServer {
     }
 
     public static RustTiffImageServer tryOpen(URI uri, String... args) {
+        return tryOpenInternal(uri, false, args);
+    }
+
+    /** Keep Bio-Formats as the project's reader when accelerating its TIFF reads. */
+    public static RustTiffImageServer tryOpenForBioFormats(URI uri, String... args) {
+        return tryOpenInternal(uri, true, args);
+    }
+
+    private static RustTiffImageServer tryOpenInternal(URI uri, boolean openedByBioFormats, String... args) {
         if (!RustCore.isAvailable() || uri == null)
             return null;
         if (!"file".equalsIgnoreCase(uri.getScheme()))
+            return null;
+        // Preserve exact Bio-Formats semantics for URIs carrying query or fragment selectors (e.g. #2, ?series=, ?name=)
+        if (uri.getRawQuery() != null || uri.getRawFragment() != null)
             return null;
         Path path = GeneralTools.toPath(uri);
         if (path == null)
@@ -186,24 +206,14 @@ public class RustTiffImageServer extends AbstractTileableImageServer {
         Path fileName = path.getFileName();
         if (fileName == null)
             return null;
-        String lower = fileName.toString().toLowerCase();
+        String lower = fileName.toString().toLowerCase(Locale.ROOT);
         if (!(lower.endsWith(".tif") || lower.endsWith(".tiff") || lower.endsWith(".qptiff") || lower.endsWith(".btf")))
             return null;
-        // Skip Bio-Formats special flags Rust doesn't mirror yet (e.g. dimension swapping)
-        int series = 0;
-        if (args != null) {
-            for (int i = 0; i < args.length; i++) {
-                if ("--series".equals(args[i]) && i + 1 < args.length) {
-                    try {
-                        series = Integer.parseInt(args[i + 1]);
-                    } catch (NumberFormatException e) {
-                        return null;
-                    }
-                } else if ("--swap-dimensions".equals(args[i]) || "--name".equals(args[i])) {
-                    return null;
-                }
-            }
-        }
+        // Only accept empty args or ["--series", "<non-negative-int>"]; decline any other Bio-Formats flags
+        // (e.g. --dims, --bfOptions, --name, -s, negative series, extra args) so Bio-Formats keeps exact semantics.
+        int series = RustTiffPortability.parseSupportedSeriesArgs(args);
+        if (series < 0)
+            return null;
         String absPath = path.toAbsolutePath().toString();
         String negKey = absPath + "#" + series;
         long now = System.nanoTime();
@@ -219,7 +229,11 @@ public class RustTiffImageServer extends AbstractTileableImageServer {
             return null;
         }
         try {
-            RustTiffImageServer server = new RustTiffImageServer(uri, absPath, series, args);
+            RustTiffImageServer server = new RustTiffImageServer(uri, absPath, series, openedByBioFormats, args);
+            if (openedByBioFormats && server.hasMultipleSeries() && server.args.length == 0) {
+                server.close();
+                return null; // Bio-Formats selects its default series when none was requested.
+            }
             NEGATIVE_CACHE.remove(negKey);
             return server;
         } catch (Exception e) {
@@ -229,11 +243,12 @@ public class RustTiffImageServer extends AbstractTileableImageServer {
         }
     }
 
-    private RustTiffImageServer(URI uri, String filePath, int series, String... args) throws IOException {
+    private RustTiffImageServer(URI uri, String filePath, int series, boolean openedByBioFormats, String... args) throws IOException {
         super();
         this.uri = uri;
         this.args = args == null ? new String[0] : args.clone();
         this.series = series;
+        this.openedByBioFormats = openedByBioFormats;
 
         long t0 = System.nanoTime();
         this.handle = RustCore.tiffOpen(filePath, series);
@@ -252,6 +267,7 @@ public class RustTiffImageServer extends AbstractTileableImageServer {
         this.pixelType = PixelType.valueOf(dto.pixel_type);
         this.bytesPerSample = dto.bytes_per_sample;
         this.isRGB = dto.is_rgb;
+        this.multipleSeries = dto.multiple_series;
 
         List<ImageChannel> channels = new ArrayList<>(dto.size_c);
         if (dto.channels != null && dto.channels.size() == dto.size_c) {
@@ -288,7 +304,7 @@ public class RustTiffImageServer extends AbstractTileableImageServer {
                 && dto.pixel_width_microns > 0 && dto.pixel_height_microns > 0) {
             metaBuilder.pixelSizeMicrons(dto.pixel_width_microns, dto.pixel_height_microns);
         }
-        if (dto.z_spacing_microns != null && dto.z_spacing_microns > 0) {
+        if (dto.size_z > 1 && dto.z_spacing_microns != null && dto.z_spacing_microns > 0) {
             metaBuilder.zSpacingMicrons(dto.z_spacing_microns);
         }
 
@@ -788,6 +804,32 @@ public class RustTiffImageServer extends AbstractTileableImageServer {
 
     @Override
     protected ServerBuilder<BufferedImage> createServerBuilder() {
+        if (openedByBioFormats) {
+            var bfProvider = RustTiffPortability.findInstalledBioFormatsProviderClass();
+            if (bfProvider != null) {
+                String[] builderArgs = (!isRGB && args.length == 0)
+                        ? new String[] { "--series", "0" }
+                        : args;
+                return DefaultImageServerBuilder.createInstance(
+                        bfProvider,
+                        getMetadata(),
+                        uri,
+                        builderArgs);
+            }
+        }
+        if (!isRGB && RustTiffPortability.isEligibleTiffUri(uri) && RustTiffPortability.isSupportedSeriesArgs(args)) {
+            var bfProvider = RustTiffPortability.findInstalledBioFormatsProviderClass();
+            if (bfProvider != null) {
+                String[] builderArgs = args.length == 0
+                        ? new String[] { "--series", "0" }
+                        : args;
+                return DefaultImageServerBuilder.createInstance(
+                        bfProvider,
+                        getMetadata(),
+                        uri,
+                        builderArgs);
+            }
+        }
         return DefaultImageServerBuilder.createInstance(
                 RustTiffServerBuilder.class,
                 getMetadata(),
