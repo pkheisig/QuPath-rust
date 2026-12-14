@@ -9,6 +9,7 @@ pub mod cell_detect_runner;
 pub mod classifier;
 pub mod geometry;
 pub mod png_enc;
+mod portable_tiff;
 pub mod project;
 pub mod slides;
 pub mod stream;
@@ -577,6 +578,11 @@ Usage: qupath-desktop [options]
   --help, -h              Show this help message
 ";
 
+fn legacy_project_arg(args: &[String]) -> Option<PathBuf> {
+    (args.get(1).is_some_and(|s| s == "-p") && args.len() > 2)
+        .then(|| PathBuf::from(args[2..].join(" ")))
+}
+
 pub fn run_cli(args: &[String]) -> i32 {
     if args.iter().any(|a| a == "--version" || a == "-V") {
         println!(
@@ -603,7 +609,8 @@ pub fn run_cli(args: &[String]) -> i32 {
     let port = opt("--port")
         .and_then(|s| s.parse::<u16>().ok())
         .unwrap_or(0);
-    let project_arg = opt("--project").map(PathBuf::from);
+    // The former Java updater relaunches with -p and PowerShell may split a spaced path.
+    let project_arg = opt("--project").map(PathBuf::from).or_else(|| legacy_project_arg(args));
     let frontend_dir = opt("--frontend-dir").map(PathBuf::from);
     let data_dir = opt("--data-dir")
         .map(PathBuf::from)
@@ -2167,6 +2174,66 @@ mod tests {
         request_shutdown(&state);
         let _ = server_thread.join();
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn java_updater_reopens_project_with_spaces() {
+        for tail in [vec![r"Z:\LN & PT\project.qpproj"], vec![r"Z:\LN", "&", r"PT\project.qpproj"]] {
+            let mut args = vec!["QuPath-0.7.0.exe".to_string(), "-p".to_string()];
+            args.extend(tail.into_iter().map(String::from));
+            assert_eq!(legacy_project_arg(&args), Some(PathBuf::from(r"Z:\LN & PT\project.qpproj")));
+        }
+    }
+
+    #[test]
+    fn save_makes_legacy_tiff_project_and_slide_portable() {
+        let root = std::env::temp_dir().join(format!("legacy-{}", random_token_hex()));
+        fs::create_dir_all(root.join("data/1")).unwrap();
+        write_synthetic_10ch_f32_bigtiff(&root.join("slide.ome.tif"));
+        let path = root.join("Tumor.qpproj");
+        let rust = "qupath.lib.rust.RustTiffServerBuilder";
+        let bio = "qupath.lib.images.servers.bioformats.BioFormatsServerBuilder";
+        let builder = json!({
+            "builderType":"uri", "providerClassName":rust, "uri":"slide.ome.tif",
+            "args":["--series","0"], "metadata":{"isRGB":false, "width":1088, "height":1024}
+        });
+        let mut other = builder.clone();
+        other["uri"] = json!("file:///Z:/LN%20&%20PT/other.ome.tif");
+        other["args"] = json!(["--series","2"]);
+        let mut rgb = builder.clone();
+        rgb["metadata"]["isRGB"] = json!(true);
+        let mut expected = json!({"images":[
+            {"entryID":1,"serverBuilder":builder,"imageName":rust},
+            {"entryID":2,"serverBuilder":other},
+            {"entryID":3,"serverBuilder":rgb}
+        ]});
+        let original = serde_json::to_string_pretty(&expected).unwrap();
+        fs::write(&path, &original).unwrap();
+        let data = root.join("local");
+        let manager = Arc::new(SlideManager::new(data.clone()));
+        let _ = project::open_project_or_slide_fast(&path, &data, false).unwrap();
+        manager.set_project(project::open_project_or_slide_fast(&path, &data, false).unwrap().0);
+        let slide = manager.get_or_open_slide(0).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        let _pin = slide.pin_store();
+        let qpdata = root.join("data/1/data.qpdata");
+        fs::write(&qpdata, b"unreadable").unwrap();
+        assert!(manager.save_slide(&slide).is_err());
+        assert_eq!(fs::read(&qpdata).unwrap(), b"unreadable");
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        fs::remove_file(qpdata).unwrap();
+        slide.store_meta.write().serverBuilderJson = Some(builder.to_string());
+        manager.save_slide(&slide).unwrap();
+        expected["images"][0]["serverBuilder"]["providerClassName"] = json!(bio);
+        expected["images"][1]["serverBuilder"]["providerClassName"] = json!(bio);
+        assert_eq!(fs::read_to_string(&path).unwrap(), serde_json::to_string_pretty(&expected).unwrap());
+        assert_eq!(fs::read_to_string(root.join("Tumor.qpproj.pre-bioformats.bak")).unwrap(), original);
+        let bytes = fs::read(root.join("data/1/data.qpdata")).unwrap();
+        assert!(bytes.windows(bio.len()).any(|w| w == bio.as_bytes()));
+        assert!(!bytes.windows(rust.len()).any(|w| w == rust.as_bytes()));
+        manager.save_slide(&slide).unwrap();
+        assert_eq!(fs::read_to_string(root.join("Tumor.qpproj.pre-bioformats.bak")).unwrap(), original);
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

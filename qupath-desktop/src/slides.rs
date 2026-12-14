@@ -1639,6 +1639,23 @@ impl SlideManager {
         }
     }
 
+    // Serialize the one-time migration across simultaneous saves of different slides.
+    fn update_project_reader(&self, slide: &OpenedSlide) -> Result<(), String> {
+        let mut active = self.project.write();
+        let Some(project) = active.as_mut() else { return Ok(()) };
+        let Some(hash) = &project.legacy_tiff_hash else { return Ok(()) };
+        if project.entries.get(slide.index).is_none_or(|e| {
+            e.qpdata_path != slide.entry.qpdata_path || e.image_path != slide.entry.image_path
+                || e.series != slide.entry.series
+        }) {
+            return Err("The active project changed before saving".to_string());
+        }
+        crate::portable_tiff::migrate(Path::new(&project.path), hash)
+            .map_err(|e| format!("Could not update project TIFF readers: {e}"))?;
+        project.legacy_tiff_hash = None;
+        Ok(())
+    }
+
     /// Save live annotations & cell classifications losslessly back to `data/<id>/data.qpdata`
     /// via `qpdata_write.rs` and refresh the `.qprust` cache + mmap handle.
     pub fn save_slide(&self, slide: &OpenedSlide) -> Result<(String, String, usize), String> {
@@ -1653,6 +1670,11 @@ impl SlideManager {
         if let Some(parent) = qpdata_path.parent() {
             fs::create_dir_all(parent)
                 .map_err(|e| format!("Failed to create {}: {e}", parent.display()))?;
+        }
+
+        // Never replace an unreadable hierarchy with a new, empty store.
+        if slide.store.read().is_none() && qpdata_path.try_exists().map_err(|e| e.to_string())? {
+            return Err("Existing image data could not be read. Save cancelled.".into());
         }
 
         // Assemble a fresh `.qprust` columnar store in a staging file combining:
@@ -1705,9 +1727,11 @@ impl SlideManager {
         drop(extra_wkb);
         drop(base_store);
 
-        let staged_store = QpRustStore::open(&stage_qprust, 0, 0)?;
-        let write_qp_res = write_store_to_qpdata(&staged_store, &qpdata_path, None, false);
-        drop(staged_store);
+        let write_qp_res = (|| {
+            let staged_store = QpRustStore::open(&stage_qprust, 0, 0)?;
+            self.update_project_reader(slide)?;
+            write_store_to_qpdata(&staged_store, &qpdata_path, None, false)
+        })();
         if let Err(e) = write_qp_res {
             let _ = fs::remove_file(&stage_qprust);
             return Err(e);
@@ -2613,6 +2637,11 @@ fn build_updated_qprust_payload(slide: &OpenedSlide) -> Result<UpdatedStorePaylo
     }
 
     let mut new_meta = old_meta;
+    if !slide.fast_meta.is_rgb {
+        if let Some(json) = &mut new_meta.serverBuilderJson {
+            crate::portable_tiff::convert_embedded(json)?;
+        }
+    }
     new_meta.classes = classes;
     new_meta.names = names;
     let meta_bytes = serde_json::to_vec(&new_meta).unwrap_or_else(|_| b"{}".to_vec());

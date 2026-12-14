@@ -33,6 +33,19 @@ Installs to `~/Applications/QuPath-Rust.app` on Apple Silicon macOS and `%LOCALA
 
 ---
 
+### Opening an older QuPath-Rust project in standard QuPath
+
+Open the project in the stable Rust desktop app and choose **File → Save** once.
+The app backs up the project as `<project>.qpproj.pre-bioformats.bak` and switches
+eligible non-RGB TIFF entries to Bio-Formats. It also updates the reader in the
+saved slide’s image data. Other slides’ image data and the original TIFFs stay untouched.
+Open the same project in QuPath 0.7.0 without installing an extension.
+RGB images, wrapped readers and unsupported reader arguments retain their original reader.
+
+The stable Windows ZIP must contain the same native binary as both
+`QuPath-Rust/QuPath-Rust.exe` and `QuPath-Rust/QuPath-0.7.0.exe`.
+The original Java updater checks the second name before installing and relaunching.
+
 ## Building from source
 
 Requirements: **JDK 25**, **Rust toolchain (2024 edition / cargo)**, and Gradle (via `./gradlew`).

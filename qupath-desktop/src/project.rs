@@ -48,6 +48,7 @@ pub struct LoadedProject {
     pub path: String,
     pub dir: String,
     pub is_standalone: bool,
+    pub(crate) legacy_tiff_hash: Option<String>,
     pub entries: Vec<ProjectEntry>,
     pub classifiers: Vec<ClassifierEntry>,
     pub classes: Vec<ProjectClass>,
@@ -673,11 +674,16 @@ pub fn enrich_and_cache_project(proj: &LoadedProject, data_dir: &Path) -> Option
         path: proj.path.clone(),
         dir: proj.dir.clone(),
         is_standalone: false,
+        legacy_tiff_hash: proj.legacy_tiff_hash.clone(),
         entries,
         classifiers,
         classes,
     };
-    save_cached_project(data_dir, qpproj_path, file_len, mtime_nanos, &enriched);
+    // A concurrent first save can replace the project before enrichment starts.
+    // Never cache a pending migration under the already-converted file's key.
+    if proj.legacy_tiff_hash.is_none() {
+        save_cached_project(data_dir, qpproj_path, file_len, mtime_nanos, &enriched);
+    }
     Some(enriched)
 }
 
@@ -727,7 +733,7 @@ fn enumerate_classifiers_parallel(project_dir: &Path) -> Vec<ClassifierEntry> {
 
 fn project_cache_file(data_dir: &Path, qpproj_path: &Path, file_len: u64, mtime_nanos: u128) -> (String, PathBuf) {
     let key = qupath_rust_core::cache::hash128_hex(&[
-        b"proj-v3|",
+        b"proj-v4|",
         qpproj_path.to_string_lossy().as_bytes(),
         &file_len.to_le_bytes(),
         &mtime_nanos.to_le_bytes(),
@@ -986,6 +992,8 @@ fn open_qpproj(qpproj_path: &Path, eager_scan: bool) -> Result<LoadedProject, St
         path: qpproj_path.to_string_lossy().into_owned(),
         dir: project_dir.to_string_lossy().into_owned(),
         is_standalone: false,
+        legacy_tiff_hash: images.iter().any(|item| crate::portable_tiff::eligible(&item["serverBuilder"]))
+            .then(|| crate::updater::sha256_bytes(&raw)),
         entries,
         classifiers,
         classes,
@@ -1027,6 +1035,7 @@ fn open_standalone_slide(image_path: &Path) -> Result<LoadedProject, String> {
         path: canonical.to_string_lossy().into_owned(),
         dir: dir.to_string_lossy().into_owned(),
         is_standalone: true,
+        legacy_tiff_hash: None,
         entries: vec![entry],
         classifiers: Vec::new(),
         classes: default_qupath_classes(),
@@ -1167,6 +1176,7 @@ mod tests {
             path: p.to_string_lossy().into_owned(),
             dir: p.parent().unwrap().to_string_lossy().into_owned(),
             is_standalone: false,
+            legacy_tiff_hash: None,
             entries: vec![],
             classifiers: vec![],
             classes: vec![],
