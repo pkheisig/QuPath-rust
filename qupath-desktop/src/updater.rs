@@ -284,6 +284,8 @@ pub fn resolve_install_target_from_exe(exe: &Path) -> Option<InstallTarget> {
         if exe_name == "qupath-rust.exe"
             || exe_name == "qupath-rust-dev.exe"
             || exe_name == "qupath-desktop.exe"
+            // The Java updater validates and relaunches this filename in the stable ZIP.
+            || (exe_name == "qupath-0.7.0.exe" && dir.join("QuPath-Rust.exe").is_file())
         {
             let writable = dir.parent().is_some_and(dir_is_writable);
             return Some(InstallTarget {

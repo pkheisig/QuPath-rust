@@ -11,7 +11,7 @@
 #   Inside R:   source("https://qupath-rust.pkheisig.workers.dev/install.R")
 #   Terminal:   Rscript -e "source('https://qupath-rust.pkheisig.workers.dev/install.R')"
 #
-# Installs a self-contained QuPath-Rust (QuPath v0.7.0 + Rust native core + bundled JDK 25):
+# Installs the native QuPath-Rust desktop app:
 #   macOS (Apple Silicon): ~/Applications/QuPath-Rust.app
 #   Windows (x64):         %LOCALAPPDATA%\QuPath-Rust\  (+ Desktop & Start Menu shortcuts)
 #
@@ -215,6 +215,9 @@ local({
     exes <- list.files(stage_dir, pattern = "\\.exe$", recursive = TRUE, full.names = TRUE)
     exes <- exes[!grepl("console", basename(exes), ignore.case = TRUE)]
     if (!length(exes)) stop("No QuPath-Rust executable found inside ", artifact, call. = FALSE)
+    # The Java updater also requires a QuPath-0.7.0.exe alias. Prefer the native launcher.
+    stable <- exes[tolower(basename(exes)) == "qupath-rust.exe"]
+    if (length(stable)) exes <- stable
     src_root <- dirname(exes[1L])
     exe_name <- basename(exes[1L])
 
@@ -258,7 +261,8 @@ local({
     suppressWarnings(system2("powershell.exe", c("-NoProfile", "-NonInteractive", "-Command", ps_unblock), stdout = FALSE, stderr = FALSE))
 
     exe_path_win <- normalizePath(file.path(install_dir, exe_name), winslash = "\\", mustWork = FALSE)
-    ico_path <- file.path(install_dir, "app", "QuPath-Rust.ico")
+    ico_path <- file.path(install_dir, "QuPath-Rust.ico")
+    if (!file.exists(ico_path)) ico_path <- file.path(install_dir, "app", "QuPath-Rust.ico")
     icon_target_win <- if (file.exists(ico_path)) {
       normalizePath(ico_path, winslash = "\\", mustWork = FALSE)
     } else {
