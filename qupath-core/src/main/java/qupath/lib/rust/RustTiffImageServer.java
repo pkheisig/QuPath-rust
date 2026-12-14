@@ -270,12 +270,14 @@ public class RustTiffImageServer extends AbstractTileableImageServer {
         this.multipleSeries = dto.multiple_series;
 
         List<ImageChannel> channels = new ArrayList<>(dto.size_c);
-        if (dto.channels != null && dto.channels.size() == dto.size_c) {
+        // Match BioFormatsImageServer for packed RGB. The native reader also
+        // supplies fallback channel names, which would mask Red, Green and Blue.
+        if (isRGB) {
+            channels.addAll(ImageChannel.getDefaultRGBChannels());
+        } else if (dto.channels != null && dto.channels.size() == dto.size_c) {
             for (ChannelDto ch : dto.channels) {
                 channels.add(ImageChannel.getInstance(ch.name, ch.color));
             }
-        } else if (isRGB) {
-            channels.addAll(ImageChannel.getDefaultRGBChannels());
         } else {
             channels.addAll(ImageChannel.getDefaultChannelList(dto.size_c));
         }

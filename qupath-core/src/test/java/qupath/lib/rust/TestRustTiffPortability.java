@@ -605,6 +605,20 @@ class TestRustTiffPortability {
     }
 
     @Test
+    void packedRgbUsesQuPathChannelNamesAndColors(@TempDir Path root) throws Exception {
+        Assumptions.assumeTrue(RustCore.isAvailable(), "Rust native core not loaded in test JVM");
+        Path tiff = root.resolve("rgb.tif");
+        var image = new BufferedImage(32, 32, BufferedImage.TYPE_INT_RGB);
+        assertTrue(javax.imageio.ImageIO.write(image, "TIFF", tiff.toFile()));
+        try (var server = RustTiffImageServer.tryOpenForBioFormats(tiff.toUri())) {
+            assertNotNull(server);
+            assertTrue(server.isRGB());
+            assertEquals(ImageChannel.getDefaultRGBChannels(), server.getMetadata().getChannels());
+            assertFalse(server.getPixelCalibration().hasPixelSizeMicrons());
+        }
+    }
+
+    @Test
     void syntheticNonRgbTiffOpensInRustAndSavesPortablyToProjectAndQpData(@TempDir Path root) throws Exception {
         Assumptions.assumeTrue(RustCore.isAvailable(), "Rust native core not loaded in test JVM");
 
