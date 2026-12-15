@@ -337,6 +337,82 @@ class TestRustTiffPortability {
     }
 
     @Test
+    void verifyWritableFallsBackToWriteOpenProbeWhenIsWritableFalseNegatives(@TempDir Path root) throws IOException {
+        Path projectPath = root.resolve("smb-project.qpproj");
+        String content = "{\"version\":\"0.6.0\",\"images\":[]}";
+        Files.writeString(projectPath, content, StandardCharsets.UTF_8);
+        var originalMtime = Files.getLastModifiedTime(projectPath);
+
+        // Simulate Windows SMB/UNC cross-domain -DL ACL where Files.isWritable() falsely returns false
+        // even though the file server grants write access.
+        RustTiffPortability.verifyWritableRegularFileAndReadPerms(projectPath, p -> false);
+        assertNull(RustTiffPortability.probeOpenForWrite(projectPath, false));
+        assertEquals(content, Files.readString(projectPath, StandardCharsets.UTF_8));
+        assertEquals(originalMtime, Files.getLastModifiedTime(projectPath));
+
+        // DOS read-only files must be rejected even when Files.isWritable() returns true.
+        IOException dosRoEx = assertThrows(IOException.class,
+                () -> RustTiffPortability.verifyWritableRegularFileAndReadPerms(projectPath, p -> true, p -> true));
+        assertEquals("Expected a writable regular project file", dosRoEx.getMessage());
+
+        try {
+            var dosView = Files.getFileAttributeView(projectPath, java.nio.file.attribute.DosFileAttributeView.class,
+                    java.nio.file.LinkOption.NOFOLLOW_LINKS);
+            if (dosView != null) {
+                dosView.setReadOnly(true);
+                try {
+                    IOException realDosEx = assertThrows(IOException.class,
+                            () -> RustTiffPortability.verifyWritableRegularFileAndReadPerms(projectPath, p -> true));
+                    assertEquals("Expected a writable regular project file", realDosEx.getMessage());
+                } finally {
+                    dosView.setReadOnly(false);
+                }
+            }
+        } catch (UnsupportedOperationException | IOException ignored) {
+            // DosFileAttributeView unavailable on this filesystem (e.g. macOS APFS)
+        }
+
+        // Directory and symlink must still be rejected even with the fallback check.
+        Path dirPath = root.resolve("subdir");
+        Files.createDirectory(dirPath);
+        assertThrows(IOException.class,
+                () -> RustTiffPortability.verifyWritableRegularFileAndReadPerms(dirPath, p -> false));
+        assertNotNull(RustTiffPortability.probeOpenForWrite(dirPath, false));
+
+        Path linkPath = root.resolve("link.qpproj");
+        try {
+            Files.createSymbolicLink(linkPath, projectPath);
+            assertThrows(IOException.class,
+                    () -> RustTiffPortability.verifyWritableRegularFileAndReadPerms(linkPath, p -> false));
+            assertNotNull(RustTiffPortability.probeOpenForWrite(linkPath, false));
+        } catch (UnsupportedOperationException | IOException ignored) {
+            // Symlinks may be unavailable on some platforms
+        }
+
+        // Genuinely unwritable file where write bits exist (e.g. group-writable 0464 owned by current user
+        // without owner-write) must fail the write-open probe with a preserved IOException cause.
+        try {
+            Path deniedPath = root.resolve("owner-denied.qpproj");
+            Files.writeString(deniedPath, content, StandardCharsets.UTF_8);
+            Files.setPosixFilePermissions(deniedPath, PosixFilePermissions.fromString("r--rw-r--"));
+            try {
+                if (!Files.isWritable(deniedPath)) {
+                    IOException ex = assertThrows(IOException.class,
+                            () -> RustTiffPortability.verifyWritableRegularFileAndReadPerms(deniedPath, p -> false));
+                    assertEquals("Expected a writable regular project file", ex.getMessage());
+                    assertNotNull(ex.getCause(), "Underlying write-probe IOException should be preserved as cause");
+                    assertNotNull(RustTiffPortability.probeOpenForWrite(deniedPath, false));
+                    assertEquals(content, Files.readString(deniedPath, StandardCharsets.UTF_8));
+                }
+            } finally {
+                Files.setPosixFilePermissions(deniedPath, PosixFilePermissions.fromString("rw-r--r--"));
+            }
+        } catch (UnsupportedOperationException ignored) {
+            // Non-POSIX filesystem
+        }
+    }
+
+    @Test
     void projectOpenMakesNoChangesAndSaveMigratesQpprojAndQpdataPortably(@TempDir Path root) throws Exception {
         Path projectPath = root.resolve("Tumor.qpproj");
         Path slide1UriPath = root.resolve("slide1.ome.tif");
