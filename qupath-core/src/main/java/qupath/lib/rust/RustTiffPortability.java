@@ -631,11 +631,16 @@ public final class RustTiffPortability {
     }
 
     private static Set<PosixFilePermission> verifyWritableRegularFileAndReadPerms(Path path) throws IOException {
-        return verifyWritableRegularFileAndReadPerms(path, Files::isWritable);
+        return verifyWritableRegularFileAndReadPerms(path, Files::isWritable, RustTiffPortability::isDosReadOnly);
     }
 
     static Set<PosixFilePermission> verifyWritableRegularFileAndReadPerms(
             Path path, Predicate<Path> isWritableCheck) throws IOException {
+        return verifyWritableRegularFileAndReadPerms(path, isWritableCheck, RustTiffPortability::isDosReadOnly);
+    }
+
+    static Set<PosixFilePermission> verifyWritableRegularFileAndReadPerms(
+            Path path, Predicate<Path> isWritableCheck, Predicate<Path> dosReadOnlyCheck) throws IOException {
         BasicFileAttributes attrs = Files.readAttributes(path, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
         if (!attrs.isRegularFile()) {
             throw new IOException("Expected a writable regular project file");
@@ -653,12 +658,8 @@ public final class RustTiffPortability {
                 throw new IOException("Expected a writable regular project file");
             }
         }
-        try {
-            DosFileAttributes dosAttrs = Files.readAttributes(path, DosFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
-            if (dosAttrs.isReadOnly()) {
-                throw new IOException("Expected a writable regular project file");
-            }
-        } catch (UnsupportedOperationException | IOException ignored) {
+        if (dosReadOnlyCheck.test(path)) {
+            throw new IOException("Expected a writable regular project file");
         }
         if (!isWritableCheck.test(path)) {
             IOException writeProbeError = probeOpenForWrite(path, posixPerms != null);
@@ -667,6 +668,15 @@ public final class RustTiffPortability {
             }
         }
         return posixPerms;
+    }
+
+    private static boolean isDosReadOnly(Path path) {
+        try {
+            DosFileAttributes dosAttrs = Files.readAttributes(path, DosFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+            return dosAttrs.isReadOnly();
+        } catch (UnsupportedOperationException | IOException ignored) {
+            return false;
+        }
     }
 
     /**

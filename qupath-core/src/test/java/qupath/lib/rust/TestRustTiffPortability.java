@@ -350,6 +350,28 @@ class TestRustTiffPortability {
         assertEquals(content, Files.readString(projectPath, StandardCharsets.UTF_8));
         assertEquals(originalMtime, Files.getLastModifiedTime(projectPath));
 
+        // DOS read-only files must be rejected even when Files.isWritable() returns true.
+        IOException dosRoEx = assertThrows(IOException.class,
+                () -> RustTiffPortability.verifyWritableRegularFileAndReadPerms(projectPath, p -> true, p -> true));
+        assertEquals("Expected a writable regular project file", dosRoEx.getMessage());
+
+        try {
+            var dosView = Files.getFileAttributeView(projectPath, java.nio.file.attribute.DosFileAttributeView.class,
+                    java.nio.file.LinkOption.NOFOLLOW_LINKS);
+            if (dosView != null) {
+                dosView.setReadOnly(true);
+                try {
+                    IOException realDosEx = assertThrows(IOException.class,
+                            () -> RustTiffPortability.verifyWritableRegularFileAndReadPerms(projectPath, p -> true));
+                    assertEquals("Expected a writable regular project file", realDosEx.getMessage());
+                } finally {
+                    dosView.setReadOnly(false);
+                }
+            }
+        } catch (UnsupportedOperationException | IOException ignored) {
+            // DosFileAttributeView unavailable on this filesystem (e.g. macOS APFS)
+        }
+
         // Directory and symlink must still be rejected even with the fallback check.
         Path dirPath = root.resolve("subdir");
         Files.createDirectory(dirPath);
