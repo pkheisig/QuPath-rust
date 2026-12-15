@@ -20,7 +20,7 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[2]
 LIB = ROOT / 'build/install/QuPath/lib'
 NATIVE = ROOT / 'qupath-rust-core/target'
-VERSION = '0.3.0'
+VERSION = '0.3.1'
 BASE = 'https://github.com/qupath/qupath/releases/download/v0.7.0/QuPath-v0.7.0-'
 SOURCES = {
     'Mac-arm64.pkg': '955c4cdaa239610feccd4d315a09df5bb13835407766009a56585f9504b9b2e1',

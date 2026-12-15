@@ -52,6 +52,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
 import java.util.Set;
+import java.util.function.Predicate;
 
 /**
  * Compatibility helpers for persisting eligible simple non-RGB TIFF {@link ServerBuilder}
@@ -630,6 +631,11 @@ public final class RustTiffPortability {
     }
 
     private static Set<PosixFilePermission> verifyWritableRegularFileAndReadPerms(Path path) throws IOException {
+        return verifyWritableRegularFileAndReadPerms(path, Files::isWritable);
+    }
+
+    static Set<PosixFilePermission> verifyWritableRegularFileAndReadPerms(
+            Path path, Predicate<Path> isWritableCheck) throws IOException {
         BasicFileAttributes attrs = Files.readAttributes(path, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
         if (!attrs.isRegularFile()) {
             throw new IOException("Expected a writable regular project file");
@@ -639,28 +645,66 @@ public final class RustTiffPortability {
             posixPerms = Files.getPosixFilePermissions(path, LinkOption.NOFOLLOW_LINKS);
         } catch (UnsupportedOperationException | IOException ignored) {
         }
-        boolean readOnly = !Files.isWritable(path);
-        if (!readOnly && posixPerms != null) {
+        if (posixPerms != null) {
             boolean anyWriteBit = posixPerms.contains(PosixFilePermission.OWNER_WRITE)
                     || posixPerms.contains(PosixFilePermission.GROUP_WRITE)
                     || posixPerms.contains(PosixFilePermission.OTHERS_WRITE);
             if (!anyWriteBit) {
-                readOnly = true;
+                throw new IOException("Expected a writable regular project file");
             }
         }
-        if (!readOnly) {
-            try {
-                DosFileAttributes dosAttrs = Files.readAttributes(path, DosFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
-                if (dosAttrs.isReadOnly()) {
-                    readOnly = true;
-                }
-            } catch (UnsupportedOperationException | IOException ignored) {
+        try {
+            DosFileAttributes dosAttrs = Files.readAttributes(path, DosFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+            if (dosAttrs.isReadOnly()) {
+                throw new IOException("Expected a writable regular project file");
             }
+        } catch (UnsupportedOperationException | IOException ignored) {
         }
-        if (readOnly) {
-            throw new IOException("Expected a writable regular project file");
+        if (!isWritableCheck.test(path)) {
+            IOException writeProbeError = probeOpenForWrite(path, posixPerms != null);
+            if (writeProbeError != null) {
+                throw new IOException("Expected a writable regular project file", writeProbeError);
+            }
         }
         return posixPerms;
+    }
+
+    /**
+     * Authoritative non-destructive write-access probe used when {@link Files#isWritable(Path)}
+     * returns {@code false} on a non-read-only regular file.
+     * <p>
+     * On Windows SMB/UNC shares granting write access through Active Directory domain-local
+     * groups (AGDLP), OpenJDK's {@code Files.isWritable(Path)} runs local Win32
+     * {@code AccessCheck} against the workstation token and returns false negatives
+     * (JDK-8034057 / JDK-8255250). Opening the existing file for write without modifying or
+     * truncating it delegates the permission check to the file server.
+     *
+     * @return {@code null} if the file can be opened for write, or the failing {@link IOException}.
+     */
+    static IOException probeOpenForWrite(Path path, boolean isPosix) {
+        // On POSIX, pass NOFOLLOW_LINKS (O_NOFOLLOW) so a concurrent symlink swap cannot be
+        // followed. On Windows, omit NOFOLLOW_LINKS here because it maps to
+        // FILE_FLAG_OPEN_REPARSE_POINT, which can break regular files backed by Windows Server
+        // Data Deduplication or Cloud Files / OneDrive filter drivers; symlinks and junctions
+        // are already rejected via NOFOLLOW_LINKS attribute checks.
+        try {
+            if (isPosix) {
+                try (FileChannel ignored = FileChannel.open(path, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS)) {
+                    return null;
+                } catch (UnsupportedOperationException ignored) {
+                    // Fall through to plain open after re-checking NOFOLLOW_LINKS attributes.
+                }
+            }
+            BasicFileAttributes attrs = Files.readAttributes(path, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+            if (!attrs.isRegularFile()) {
+                return new IOException("Not a regular file");
+            }
+            try (FileChannel ignored = FileChannel.open(path, StandardOpenOption.WRITE)) {
+                return null;
+            }
+        } catch (IOException e) {
+            return e;
+        }
     }
 
     private static void verifyExpectedHash(byte[] originalBytes, String expectedHash) throws IOException {
